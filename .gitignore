@@ -18,3 +18,5 @@ simple_run_log/
 generated_traces/
 log_comp/
 perf_comparison/
+generated_traces*/
+trace/

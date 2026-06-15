@@ -154,6 +154,7 @@ struct AccInst_Slot {
  *   6  S_RED      z = SUM(X)         Scalar reduction (X from DRAM)
  *   7  MAC        Z += X * Y         X from DRAM, Y from VMA buffer
  *   8  SCALE_ADD  Z = aX + Y         X from DRAM, Y from VMA buffer
+ *   9  SUB_MUL_S_RED z = SUM((X-Y)^2) Fused sub+square+scalar-reduce (X from DRAM, Y from VMA)
  *
  *   === NONE type: VMA-internal compute, no DRAM access ===
  *   === Latency = base_latency × opsize NMA ticks ===
@@ -162,6 +163,7 @@ struct AccInst_Slot {
  *  18  T_V_RED    Z += Y             Y from VMA buffer
  *  19  T_S_RED    z = SUM(Y)         Y from VMA buffer
  *  20  T_MAC      Z += Y * Y2        Both operands from VMA buffer
+ *  21  T_MUL_REC  z = SUM(Y * Y2)    Multiply then vector-reduce (both from VMA)
  *
  *   === WRITE type: VMA buffer → DRAM (WR_L × opsize) ===
  *  32  WBD        DRAM = Y           Write-back from VMA buffer to DRAM
@@ -191,11 +193,13 @@ struct NMAInst_Slot {
     S_RED     = 6,
     MAC       = 7,
     SCALE_ADD = 8,
+    SUB_MUL_S_RED = 9,  // z = SUM((X-Y)^2): fused sub + square + scalar-reduce (X from DRAM, Y from VMA)
     T_ADD     = 16,
     T_MUL     = 17,
     T_V_RED   = 18,
     T_S_RED   = 19,
     T_MAC     = 20,
+    T_MUL_REC = 21,   // z = SUM(Y * Y2): multiply then vector-reduce (VMA-internal)
     WBD       = 32,
     BARRIER   = 48,
     EXIT      = 49,
@@ -264,6 +268,7 @@ struct NMAInst_Slot {
    *   S_RED      z = SUM(X)
    *   MAC        Z += X * Y
    *   SCALE_ADD  Z = aX + Y
+   *   SUB_MUL_S_RED z = SUM((X-Y)^2)  (X: DRAM, Y: VMA) — fused sub+square+scalar-reduce
    *
    * Opcodes that write Y (VMA) back to DRAM → WRITE:
    *   WBD        X = Y          (Y: VMA → DRAM)
@@ -274,6 +279,7 @@ struct NMAInst_Slot {
    *   T_V_RED    Z += Y
    *   T_S_RED    z = SUM(Y)
    *   T_MAC      Z += Y * Y2
+   *   T_MUL_REC  z = SUM(Y * Y2)
    *
    * Control → CONTROL:
    *   BARRIER, EXIT, LOOP
@@ -284,6 +290,7 @@ struct NMAInst_Slot {
       case LOAD: case LOAD_ADD: case LOAD_MUL:
       case ADD:  case MUL:
       case V_RED: case S_RED: case MAC: case SCALE_ADD:
+      case SUB_MUL_S_RED:
         return MemAccessType::READ;
 
       // Write-back: Y (VMA) → DRAM
@@ -291,7 +298,7 @@ struct NMAInst_Slot {
         return MemAccessType::WRITE;
 
       // T_* ops: both operands in VMA; no DRAM access
-      case T_ADD: case T_MUL: case T_V_RED: case T_S_RED: case T_MAC:
+      case T_ADD: case T_MUL: case T_V_RED: case T_S_RED: case T_MAC: case T_MUL_REC:
         return MemAccessType::NONE;
 
       // Control
@@ -320,7 +327,7 @@ struct NMAInst_Slot {
    * T_* ops operate entirely on VMA data (Y, Y2); no DRAM access.
    */
   bool is_transposed() const {
-    return (comp_opcode >= T_ADD && comp_opcode <= T_MAC);
+    return (comp_opcode >= T_ADD && comp_opcode <= T_MUL_REC);
   }
 
   /**
