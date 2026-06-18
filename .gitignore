@@ -20,3 +20,9 @@ log_comp/
 perf_comparison/
 generated_traces*/
 trace/
+
+# experiment results / workspaces / deprecated code — keep untracked
+deprecated/
+replay_eval/
+results_exp3_gemv/
+results_exp3_gemv_console.txt

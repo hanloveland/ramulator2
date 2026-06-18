@@ -29,8 +29,8 @@ SKIP_SIM=false
 RUN_EXP=""   # empty = all
 
 BINARY="./ramulator2"
-TRACE_ROOT="./generated_traces_p"
-LOG_ROOT="./run/log_experiments_p3"
+TRACE_ROOT="./generated_traces_p4"
+LOG_ROOT="./run/log_experiments_p5"
 MAX_INST=500000000    # 500M — param<int> max is 2^31-1, 500M covers all traces
 
 # Configs
@@ -280,21 +280,21 @@ if [ "$SKIP_SIM" = false ]; then
             done
         done
 
-        for sz in "${GEMV_SZ[@]}"; do
-            for nd in "${DIMM_COUNTS[@]}"; do
-                dtag=""; [ "$nd" -gt 1 ] && dtag="_d${nd}"
-                ch=$((nd * 2))
-                trace="$TRACE_ROOT/exp3_scaling_dimm/pch_ndp/pch_ndp_x4${dtag}_${sz}_GEMV.txt"
-                run_one "E3_d${nd}_GEMV_${sz}" "$CFG_DBX_NDP" "$trace" "$EXP3_LOG/d${nd}_GEMV_${sz}.log" \
-                    -p "Frontend.core0_trace=$trace" \
-                    -p "Frontend.max_inst=$MAX_INST" \
-                    -p "MemorySystem.trace_core_enable=false" \
-                    -p "MemorySystem.DRAM.org.preset=DDR5_16Gb_DBX_x4" \
-                    -p "MemorySystem.DRAM.org.real_dq=4" \
-                    -p "MemorySystem.DRAM.org.channel=$ch" &
-                job_throttle
-            done
-        done
+        # for sz in "${GEMV_SZ[@]}"; do
+        #     for nd in "${DIMM_COUNTS[@]}"; do
+        #         dtag=""; [ "$nd" -gt 1 ] && dtag="_d${nd}"
+        #         ch=$((nd * 2))
+        #         trace="$TRACE_ROOT/exp3_scaling_dimm/pch_ndp/pch_ndp_x4${dtag}_${sz}_GEMV.txt"
+        #         run_one "E3_d${nd}_GEMV_${sz}" "$CFG_DBX_NDP" "$trace" "$EXP3_LOG/d${nd}_GEMV_${sz}.log" \
+        #             -p "Frontend.core0_trace=$trace" \
+        #             -p "Frontend.max_inst=$MAX_INST" \
+        #             -p "MemorySystem.trace_core_enable=false" \
+        #             -p "MemorySystem.DRAM.org.preset=DDR5_16Gb_DBX_x4" \
+        #             -p "MemorySystem.DRAM.org.real_dq=4" \
+        #             -p "MemorySystem.DRAM.org.channel=$ch" &
+        #         job_throttle
+        #     done
+        # done
 
         echo "Exp3: waiting for jobs..."
         wait
@@ -305,101 +305,102 @@ if [ "$SKIP_SIM" = false ]; then
     # Exp4: Concurrent — Host SPEC + tcore GEMV
     # Configs: base, base-T, dbx, dbx-T, dbx-N, async-N
     # ----------------------------------------------------------------
-    if [ -z "$RUN_EXP" ] || [ "$RUN_EXP" = "4" ]; then
-        EXP4_LOG="$LOG_ROOT/exp4"
-        mkdir -p "$EXP4_LOG"
-        echo ""
-        echo "========================================"
-        echo " Exp4: Concurrent (SPEC Host + GEMV)"
-        echo "========================================"
-
-        for bench in "${SPEC_BENCHMARKS[@]}"; do
-            spec_trace="${SPEC_TRACE_ROOT}/${bench}"
-            if [ ! -f "$spec_trace" ]; then
-                echo "[SKIP] SPEC trace not found: $spec_trace"
-                continue
-            fi
-            btag="${bench//./}"   # 429mcf
-
-            for gsz in "${E4_GEMV_SZ[@]}"; do
-
-                # --- base: Host SPEC only (baseline DDR5, no tcore) ---
-                run_one "E4_base_${btag}_G${gsz}" "$CFG_BASELINE" "$spec_trace" \
-                    "$EXP4_LOG/base_${btag}_G${gsz}.log" \
-                    -p "Frontend.core0_trace=$spec_trace" \
-                    -p "Frontend.max_inst=$MAX_INST" \
-                    -p "MemorySystem.trace_core_enable=false" &
-                job_throttle
-
-                # --- base-T: Host SPEC + tcore GEMV (baseline DDR5, non-NDP LD/ST) ---
-                tcore_trace="$TRACE_ROOT/exp1_base_standalone/baseline/baseline_${gsz}_GEMV.txt"
-                run_one "E4_baseT_${btag}_G${gsz}" "$CFG_BASELINE" "$spec_trace" \
-                    "$EXP4_LOG/baseT_${btag}_G${gsz}.log" \
-                    -p "Frontend.core0_trace=$spec_trace" \
-                    -p "Frontend.max_inst=$MAX_INST" \
-                    -p "MemorySystem.trace_core_enable=true" \
-                    -p "MemorySystem.trace_ndp_type=false" \
-                    -p "MemorySystem.trace_path=$tcore_trace" &
-                job_throttle
-
-                # --- dbx: Host SPEC only (DBX-DIMM pCH, no tcore) ---
-                run_one "E4_dbx_${btag}_G${gsz}" "$CFG_DBX_NDP" "$spec_trace" \
-                    "$EXP4_LOG/dbx_${btag}_G${gsz}.log" \
-                    -p "Frontend.core0_trace=$spec_trace" \
-                    -p "Frontend.core0_is_ndp_trace=false" \
-                    -p "Frontend.max_inst=$MAX_INST" \
-                    -p "MemorySystem.trace_core_enable=false" \
-                    -p "MemorySystem.DRAM.org.preset=DDR5_16Gb_DBX_x4" \
-                    -p "MemorySystem.DRAM.org.real_dq=4" &
-                job_throttle
-
-                # --- dbx-T: Host SPEC + tcore GEMV non-NDP (DBX host-side LD/ST) ---
-                tcore_trace="$TRACE_ROOT/exp1_base_standalone/pch_non_ndp/pch_non_ndp_x4_${gsz}_GEMV.txt"
-                run_one "E4_dbxT_${btag}_G${gsz}" "$CFG_DBX_NDP" "$spec_trace" \
-                    "$EXP4_LOG/dbxT_${btag}_G${gsz}.log" \
-                    -p "Frontend.core0_trace=$spec_trace" \
-                    -p "Frontend.core0_is_ndp_trace=false" \
-                    -p "Frontend.max_inst=$MAX_INST" \
-                    -p "MemorySystem.trace_core_enable=true" \
-                    -p "MemorySystem.trace_ndp_type=false" \
-                    -p "MemorySystem.trace_path=$tcore_trace" \
-                    -p "MemorySystem.DRAM.org.preset=DDR5_16Gb_DBX_x4" \
-                    -p "MemorySystem.DRAM.org.real_dq=4" &
-                job_throttle
-
-                # --- dbx-N: Host SPEC + tcore GEMV NDP (DBX NDP concurrent) ---
-                tcore_trace="$TRACE_ROOT/exp1_base_standalone/pch_ndp/pch_ndp_x4_${gsz}_GEMV.txt"
-                run_one "E4_dbxN_${btag}_G${gsz}" "$CFG_DBX_NDP" "$spec_trace" \
-                    "$EXP4_LOG/dbxN_${btag}_G${gsz}.log" \
-                    -p "Frontend.core0_trace=$spec_trace" \
-                    -p "Frontend.core0_is_ndp_trace=false" \
-                    -p "Frontend.max_inst=$MAX_INST" \
-                    -p "MemorySystem.trace_core_enable=true" \
-                    -p "MemorySystem.trace_ndp_type=true" \
-                    -p "MemorySystem.trace_path=$tcore_trace" \
-                    -p "MemorySystem.DRAM.org.preset=DDR5_16Gb_DBX_x4" \
-                    -p "MemorySystem.DRAM.org.real_dq=4" &
-                job_throttle
-
-                # --- async-N: Host SPEC + tcore GEMV NDP (AsyncDIMM Concurrent Mode) ---
-                tcore_trace="$TRACE_ROOT/exp1_base_standalone/asyncdimm_nma/asyncdimm_nma_${gsz}_GEMV.txt"
-                run_one "E4_asyncN_${btag}_G${gsz}" "$CFG_ASYNCDIMM" "$spec_trace" \
-                    "$EXP4_LOG/asyncN_${btag}_G${gsz}.log" \
-                    -p "Frontend.core0_trace=$spec_trace" \
-                    -p "Frontend.max_inst=$MAX_INST" \
-                    -p "MemorySystem.trace_core_enable=true" \
-                    -p "MemorySystem.trace_nma_type=true" \
-                    -p "MemorySystem.trace_path=$tcore_trace" \
-                    -p "MemorySystem.concurrent_mode_enable=true" &
-                job_throttle
-
-            done
-        done
-
-        echo "Exp4: waiting for jobs..."
-        wait
-        echo "Exp4: all simulations complete."
-    fi
+    # [DISABLED] Exp4: Concurrent — requires SPEC traces
+    # if [ -z "$RUN_EXP" ] || [ "$RUN_EXP" = "4" ]; then
+    #     EXP4_LOG="$LOG_ROOT/exp4"
+    #     mkdir -p "$EXP4_LOG"
+    #     echo ""
+    #     echo "========================================"
+    #     echo " Exp4: Concurrent (SPEC Host + GEMV)"
+    #     echo "========================================"
+    #
+    #     for bench in "${SPEC_BENCHMARKS[@]}"; do
+    #         spec_trace="${SPEC_TRACE_ROOT}/${bench}"
+    #         if [ ! -f "$spec_trace" ]; then
+    #             echo "[SKIP] SPEC trace not found: $spec_trace"
+    #             continue
+    #         fi
+    #         btag="${bench//./}"   # 429mcf
+    #
+    #         for gsz in "${E4_GEMV_SZ[@]}"; do
+    #
+    #             # --- base: Host SPEC only (baseline DDR5, no tcore) ---
+    #             run_one "E4_base_${btag}_G${gsz}" "$CFG_BASELINE" "$spec_trace" \
+    #                 "$EXP4_LOG/base_${btag}_G${gsz}.log" \
+    #                 -p "Frontend.core0_trace=$spec_trace" \
+    #                 -p "Frontend.max_inst=$MAX_INST" \
+    #                 -p "MemorySystem.trace_core_enable=false" &
+    #             job_throttle
+    #
+    #             # --- base-T: Host SPEC + tcore GEMV (baseline DDR5, non-NDP LD/ST) ---
+    #             tcore_trace="$TRACE_ROOT/exp1_base_standalone/baseline/baseline_${gsz}_GEMV.txt"
+    #             run_one "E4_baseT_${btag}_G${gsz}" "$CFG_BASELINE" "$spec_trace" \
+    #                 "$EXP4_LOG/baseT_${btag}_G${gsz}.log" \
+    #                 -p "Frontend.core0_trace=$spec_trace" \
+    #                 -p "Frontend.max_inst=$MAX_INST" \
+    #                 -p "MemorySystem.trace_core_enable=true" \
+    #                 -p "MemorySystem.trace_ndp_type=false" \
+    #                 -p "MemorySystem.trace_path=$tcore_trace" &
+    #             job_throttle
+    #
+    #             # --- dbx: Host SPEC only (DBX-DIMM pCH, no tcore) ---
+    #             run_one "E4_dbx_${btag}_G${gsz}" "$CFG_DBX_NDP" "$spec_trace" \
+    #                 "$EXP4_LOG/dbx_${btag}_G${gsz}.log" \
+    #                 -p "Frontend.core0_trace=$spec_trace" \
+    #                 -p "Frontend.core0_is_ndp_trace=false" \
+    #                 -p "Frontend.max_inst=$MAX_INST" \
+    #                 -p "MemorySystem.trace_core_enable=false" \
+    #                 -p "MemorySystem.DRAM.org.preset=DDR5_16Gb_DBX_x4" \
+    #                 -p "MemorySystem.DRAM.org.real_dq=4" &
+    #             job_throttle
+    #
+    #             # --- dbx-T: Host SPEC + tcore GEMV non-NDP (DBX host-side LD/ST) ---
+    #             tcore_trace="$TRACE_ROOT/exp1_base_standalone/pch_non_ndp/pch_non_ndp_x4_${gsz}_GEMV.txt"
+    #             run_one "E4_dbxT_${btag}_G${gsz}" "$CFG_DBX_NDP" "$spec_trace" \
+    #                 "$EXP4_LOG/dbxT_${btag}_G${gsz}.log" \
+    #                 -p "Frontend.core0_trace=$spec_trace" \
+    #                 -p "Frontend.core0_is_ndp_trace=false" \
+    #                 -p "Frontend.max_inst=$MAX_INST" \
+    #                 -p "MemorySystem.trace_core_enable=true" \
+    #                 -p "MemorySystem.trace_ndp_type=false" \
+    #                 -p "MemorySystem.trace_path=$tcore_trace" \
+    #                 -p "MemorySystem.DRAM.org.preset=DDR5_16Gb_DBX_x4" \
+    #                 -p "MemorySystem.DRAM.org.real_dq=4" &
+    #             job_throttle
+    #
+    #             # --- dbx-N: Host SPEC + tcore GEMV NDP (DBX NDP concurrent) ---
+    #             tcore_trace="$TRACE_ROOT/exp1_base_standalone/pch_ndp/pch_ndp_x4_${gsz}_GEMV.txt"
+    #             run_one "E4_dbxN_${btag}_G${gsz}" "$CFG_DBX_NDP" "$spec_trace" \
+    #                 "$EXP4_LOG/dbxN_${btag}_G${gsz}.log" \
+    #                 -p "Frontend.core0_trace=$spec_trace" \
+    #                 -p "Frontend.core0_is_ndp_trace=false" \
+    #                 -p "Frontend.max_inst=$MAX_INST" \
+    #                 -p "MemorySystem.trace_core_enable=true" \
+    #                 -p "MemorySystem.trace_ndp_type=true" \
+    #                 -p "MemorySystem.trace_path=$tcore_trace" \
+    #                 -p "MemorySystem.DRAM.org.preset=DDR5_16Gb_DBX_x4" \
+    #                 -p "MemorySystem.DRAM.org.real_dq=4" &
+    #             job_throttle
+    #
+    #             # --- async-N: Host SPEC + tcore GEMV NDP (AsyncDIMM Concurrent Mode) ---
+    #             tcore_trace="$TRACE_ROOT/exp1_base_standalone/asyncdimm_nma/asyncdimm_nma_${gsz}_GEMV.txt"
+    #             run_one "E4_asyncN_${btag}_G${gsz}" "$CFG_ASYNCDIMM" "$spec_trace" \
+    #                 "$EXP4_LOG/asyncN_${btag}_G${gsz}.log" \
+    #                 -p "Frontend.core0_trace=$spec_trace" \
+    #                 -p "Frontend.max_inst=$MAX_INST" \
+    #                 -p "MemorySystem.trace_core_enable=true" \
+    #                 -p "MemorySystem.trace_nma_type=true" \
+    #                 -p "MemorySystem.trace_path=$tcore_trace" \
+    #                 -p "MemorySystem.concurrent_mode_enable=true" &
+    #             job_throttle
+    #
+    #         done
+    #     done
+    #
+    #     echo "Exp4: waiting for jobs..."
+    #     wait
+    #     echo "Exp4: all simulations complete."
+    # fi
 fi
 
 # ============================================================================
@@ -570,89 +571,90 @@ if [ -z "$RUN_EXP" ] || [ "$RUN_EXP" = "3" ]; then
 fi
 
 # ---------- Exp4 Results ----------
-if [ -z "$RUN_EXP" ] || [ "$RUN_EXP" = "4" ]; then
-    EXP4_LOG="$LOG_ROOT/exp4"
-    echo ""
-    echo "--- Exp4: Concurrent (SPEC Host + GEMV) — Simulation Cycles ---"
-    echo ""
-
-    e4_err=0
-    E4_CFG_LABELS=("base" "base-T" "dbx" "dbx-T" "dbx-N" "async-N")
-    E4_CFG_TAGS=("base" "baseT" "dbx" "dbxT" "dbxN" "asyncN")
-
-    for bench in "${SPEC_BENCHMARKS[@]}"; do
-        btag="${bench//./}"
-        echo ""
-        echo "  [$bench]"
-        printf "  %-6s | %12s %12s %12s %12s %12s %12s\n" \
-            "GEMV" "${E4_CFG_LABELS[@]}"
-        printf "  %s\n" "$(printf '%.0s-' {1..90})"
-
-        for gsz in "${E4_GEMV_SZ[@]}"; do
-            vals=()
-            for ctag in "${E4_CFG_TAGS[@]}"; do
-                logf="$EXP4_LOG/${ctag}_${btag}_G${gsz}.log"
-                v=$(grep -oP 'memory_system_cycles: \K\d+' "$logf" 2>/dev/null | head -1) || v=""
-                [ -z "$v" ] && v="N/A" && e4_err=$((e4_err + 1))
-                vals+=("$v")
-            done
-            printf "  %-6s | %12s %12s %12s %12s %12s %12s\n" "$gsz" "${vals[@]}"
-        done
-    done
-
-    # Slowdown table
-    echo ""
-    echo "--- Exp4: Host Slowdown (cycles / base cycles) ---"
-    echo ""
-    for bench in "${SPEC_BENCHMARKS[@]}"; do
-        btag="${bench//./}"
-        echo ""
-        echo "  [$bench]"
-        printf "  %-6s | %10s %10s %10s %10s %10s\n" \
-            "GEMV" "base-T" "dbx" "dbx-T" "dbx-N" "async-N"
-        printf "  %s\n" "$(printf '%.0s-' {1..72})"
-
-        for gsz in "${E4_GEMV_SZ[@]}"; do
-            base_log="$EXP4_LOG/base_${btag}_G${gsz}.log"
-            base_cyc=$(grep -oP 'memory_system_cycles: \K\d+' "$base_log" 2>/dev/null | head -1) || base_cyc=""
-
-            vals=()
-            for ctag in "baseT" "dbx" "dbxT" "dbxN" "asyncN"; do
-                logf="$EXP4_LOG/${ctag}_${btag}_G${gsz}.log"
-                cyc=$(grep -oP 'memory_system_cycles: \K\d+' "$logf" 2>/dev/null | head -1) || cyc=""
-                if [ -n "$base_cyc" ] && [ -n "$cyc" ] && [ "$base_cyc" -gt 0 ] 2>/dev/null; then
-                    ratio=$(python3 -c "print(f'{${cyc}/${base_cyc}:.3f}x')")
-                    vals+=("$ratio")
-                else
-                    vals+=("N/A")
-                fi
-            done
-            printf "  %-6s | %10s %10s %10s %10s %10s\n" "$gsz" "${vals[@]}"
-        done
-    done
-
-    # Host stall detection
-    echo ""
-    echo "--- Exp4: Host Stall Terminations ---"
-    stall_count=0
-    for bench in "${SPEC_BENCHMARKS[@]}"; do
-        btag="${bench//./}"
-        for gsz in "${E4_GEMV_SZ[@]}"; do
-            for ctag in "${E4_CFG_TAGS[@]}"; do
-                logf="$EXP4_LOG/${ctag}_${btag}_G${gsz}.log"
-                if grep -q "Host stalled" "$logf" 2>/dev/null; then
-                    cyc=$(grep -oP 'memory_system_cycles: \K\d+' "$logf" 2>/dev/null | head -1) || cyc="?"
-                    echo "  [STALL] ${ctag} ${bench} G${gsz} — terminated at cycle $cyc"
-                    stall_count=$((stall_count + 1))
-                fi
-            done
-        done
-    done
-    [ $stall_count -eq 0 ] && echo "  (none)"
-
-    echo ""
-    [ $e4_err -gt 0 ] && echo "Exp4: $e4_err N/A entries (check logs)" || echo "Exp4: ALL OK"
-fi
+# [DISABLED] Exp4 parsing — requires SPEC traces
+# if [ -z "$RUN_EXP" ] || [ "$RUN_EXP" = "4" ]; then
+#     EXP4_LOG="$LOG_ROOT/exp4"
+#     echo ""
+#     echo "--- Exp4: Concurrent (SPEC Host + GEMV) — Simulation Cycles ---"
+#     echo ""
+#
+#     e4_err=0
+#     E4_CFG_LABELS=("base" "base-T" "dbx" "dbx-T" "dbx-N" "async-N")
+#     E4_CFG_TAGS=("base" "baseT" "dbx" "dbxT" "dbxN" "asyncN")
+#
+#     for bench in "${SPEC_BENCHMARKS[@]}"; do
+#         btag="${bench//./}"
+#         echo ""
+#         echo "  [$bench]"
+#         printf "  %-6s | %12s %12s %12s %12s %12s %12s\n" \
+#             "GEMV" "${E4_CFG_LABELS[@]}"
+#         printf "  %s\n" "$(printf '%.0s-' {1..90})"
+#
+#         for gsz in "${E4_GEMV_SZ[@]}"; do
+#             vals=()
+#             for ctag in "${E4_CFG_TAGS[@]}"; do
+#                 logf="$EXP4_LOG/${ctag}_${btag}_G${gsz}.log"
+#                 v=$(grep -oP 'memory_system_cycles: \K\d+' "$logf" 2>/dev/null | head -1) || v=""
+#                 [ -z "$v" ] && v="N/A" && e4_err=$((e4_err + 1))
+#                 vals+=("$v")
+#             done
+#             printf "  %-6s | %12s %12s %12s %12s %12s %12s\n" "$gsz" "${vals[@]}"
+#         done
+#     done
+#
+#     # Slowdown table
+#     echo ""
+#     echo "--- Exp4: Host Slowdown (cycles / base cycles) ---"
+#     echo ""
+#     for bench in "${SPEC_BENCHMARKS[@]}"; do
+#         btag="${bench//./}"
+#         echo ""
+#         echo "  [$bench]"
+#         printf "  %-6s | %10s %10s %10s %10s %10s\n" \
+#             "GEMV" "base-T" "dbx" "dbx-T" "dbx-N" "async-N"
+#         printf "  %s\n" "$(printf '%.0s-' {1..72})"
+#
+#         for gsz in "${E4_GEMV_SZ[@]}"; do
+#             base_log="$EXP4_LOG/base_${btag}_G${gsz}.log"
+#             base_cyc=$(grep -oP 'memory_system_cycles: \K\d+' "$base_log" 2>/dev/null | head -1) || base_cyc=""
+#
+#             vals=()
+#             for ctag in "baseT" "dbx" "dbxT" "dbxN" "asyncN"; do
+#                 logf="$EXP4_LOG/${ctag}_${btag}_G${gsz}.log"
+#                 cyc=$(grep -oP 'memory_system_cycles: \K\d+' "$logf" 2>/dev/null | head -1) || cyc=""
+#                 if [ -n "$base_cyc" ] && [ -n "$cyc" ] && [ "$base_cyc" -gt 0 ] 2>/dev/null; then
+#                     ratio=$(python3 -c "print(f'{${cyc}/${base_cyc}:.3f}x')")
+#                     vals+=("$ratio")
+#                 else
+#                     vals+=("N/A")
+#                 fi
+#             done
+#             printf "  %-6s | %10s %10s %10s %10s %10s\n" "$gsz" "${vals[@]}"
+#         done
+#     done
+#
+#     # Host stall detection
+#     echo ""
+#     echo "--- Exp4: Host Stall Terminations ---"
+#     stall_count=0
+#     for bench in "${SPEC_BENCHMARKS[@]}"; do
+#         btag="${bench//./}"
+#         for gsz in "${E4_GEMV_SZ[@]}"; do
+#             for ctag in "${E4_CFG_TAGS[@]}"; do
+#                 logf="$EXP4_LOG/${ctag}_${btag}_G${gsz}.log"
+#                 if grep -q "Host stalled" "$logf" 2>/dev/null; then
+#                     cyc=$(grep -oP 'memory_system_cycles: \K\d+' "$logf" 2>/dev/null | head -1) || cyc="?"
+#                     echo "  [STALL] ${ctag} ${bench} G${gsz} — terminated at cycle $cyc"
+#                     stall_count=$((stall_count + 1))
+#                 fi
+#             done
+#         done
+#     done
+#     [ $stall_count -eq 0 ] && echo "  (none)"
+#
+#     echo ""
+#     [ $e4_err -gt 0 ] && echo "Exp4: $e4_err N/A entries (check logs)" || echo "Exp4: ALL OK"
+# fi
 
 echo ""
 echo "========================================================================"
