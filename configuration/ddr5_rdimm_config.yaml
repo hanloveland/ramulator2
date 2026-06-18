@@ -1,0 +1,50 @@
+# ============================================================================
+# DDR5 RDIMM baseline (RCD-only, no data buffer) for MRDIMM energy/power eval.
+# Pair this with mrdimm_config.yaml: identical org / timing / mapper / trace,
+# the ONLY difference is the DRAM standard (DDR5 vs DDR5-MRDIMM).
+# ============================================================================
+Frontend:
+  impl: LoadStoreTrace
+  clock_ratio: 1
+  path: ./traces/stream_R8W2.trace
+  # path: ./traces/random_R8W2.trace
+
+  Translation:
+    impl: NoTranslation
+    max_addr: 137438953472       # 128 GiB (covers workload trace address range)
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+
+  DRAM:
+    impl: DDR5
+    org:
+      preset: DDR5_16Gb_x4
+      channel: 2
+      rank: 4
+    timing:
+      preset: DDR5_4800B
+    RFM:
+      BRC: 0
+    drampower_enable: true
+    voltage:
+      preset: Default
+    current:
+      preset: DDR5_4800x4
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: OpenRowPolicy
+      cap: 4
+    plugins:
+
+  AddrMapper:
+    # Must match NORMAL_ADDRESS_SCHEME in the trace generator and the MRDIMM config
+    # (RoBaCoRaCh: rank low-order). Identical mapper for a fair comparison.
+    impl: RoBaCoRaCh
