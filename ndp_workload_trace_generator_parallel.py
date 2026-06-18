@@ -202,6 +202,7 @@ IVF_VEC_BYTES       = 512   # 128 x FP32 (DRAM); NDP converts to FP16 (256B) on 
 IVF_VECTORS_PER_ROW = 64    # vectors packed per DRAM row (per PV-group BG: {PVj,PVj+1} x 64 = 128 cols)
 IVF_NUM_PV_GROUPS   = 4     # 8 partial vectors spread across 4 BG (2 PV per BG)
 IVF_NPROBE          = 1     # inverted lists scanned (per-list unit reproduces design-doc loop counts)
+IVF_NPROBE_EVAL     = 32    # nprobe for the Baseline/DBX_T eval traces (32 lists baked into one trace, no repeat)
 
 # -------------------------------------------------------------------------
 #  IVF FP16 variant — input vectors stored as FP16 in DRAM (vs FP32 above),
@@ -2158,23 +2159,31 @@ def ivf_scan_fp16_pch(f, dataset_label, num_dimm=1):
 
     bk         = NDP_TARGET_BK
     n_pv_grp   = IVF_NUM_PV_GROUPS                      # 4 BG hold the partial vectors
-    op_smsr    = IVF_FP16_OPSIZE_SMSR                   # 127 (full row = 128 vectors/BG)
-    op_tadd    = IVF_FP16_OPSIZE_TADD                   # 31  (T_ADD over a full row)
+    VPL          = IVF_FP16_L2_PER_LOOP                 # 128 vectors of DATA per full row (fixed)
 
-    # WORK-CONSERVING across DIMM: each PCH scans EXACTLY vectors_per_pch vectors
-    # (1 col/BG per FP16 vector) with NO full-row over-read. Full 128-vec rows keep the
-    # default opsize (127/31); the leftover (<128) is ONE partial row whose opsize is
-    # scaled down (SMSR = n-1, T_ADD = n//4-1). So num_pch × work stays ~constant per
-    # dataset regardless of DIMM count (e.g. 1M: d1 op≈124, d2≈62, d4≈31, d8≈15, d16≈7).
-    VPL          = IVF_FP16_L2_PER_LOOP                 # 128 vectors per full row
-    n_full_rows  = vectors_per_pch // VPL               # full 128-vec rows (opsize 127)
+    # DEVICE-WIDTH scaling (DBX_N x4/x8/x16 -> NDP_ACC_GRA = 1/2/4, set by config_scale_factor):
+    # a wider DRAM die transfers NDP_ACC_GRA× more FP16 per column access, so the SAME 128-vec
+    # row is scanned in 1/gra the column accesses. op_smsr/op_tadd (= #col accesses - 1) scale
+    # DOWN with width: x4->(127,31), x8->(63,15), x16->(31,7). VPL (vectors of data per row) and
+    # the DIMM-scaling/chunk structure are unchanged (work-conserving); only accesses-per-row drop.
+    # This mirrors gemv_pch's x4/x8/x16 (opsize halves with width); IVF keeps all 4 PV-group BG
+    # (the T_ADD tree needs 4) instead of gemv's BG-halving, so x16 reaches op_smsr=31.
+    gra        = int(NDP_ACC_GRA)                       # 1 (x4) / 2 (x8) / 4 (x16)
+    op_smsr    = (VPL // gra) - 1                       # 127 / 63 / 31 col accesses per BG
+    op_tadd    = max(0, (VPL // gra) // 4 - 1)          # 31 / 15 / 7
+
+    # WORK-CONSERVING across DIMM: each PCH scans EXACTLY vectors_per_pch vectors. Full 128-vec
+    # rows use op_smsr above; the leftover (<128) is ONE partial row whose opsize is scaled down
+    # (by vector count AND device width). num_pch × work stays ~constant per dataset per DIMM.
+    n_full_rows  = vectors_per_pch // VPL               # full 128-vec rows
     rem_vecs     = vectors_per_pch %  VPL               # leftover vectors -> 1 partial row
     inner_iters  = n_full_rows + (1 if rem_vecs else 0) # informational
 
     def _opsizes(n_vec):
-        """(SMSR, T_ADD) opsize for an iteration scanning n_vec vectors (T_ADD keeps the
-        full-row ratio: 128->31, 64->15, ...)."""
-        return n_vec - 1, max(0, n_vec // 4 - 1)
+        """(SMSR, T_ADD) opsize = column accesses-1 for n_vec vectors at this device width
+        (eff accesses = ceil(n_vec / gra); T_ADD keeps the /4 reduce ratio)."""
+        eff = max(1, math.ceil(n_vec / gra))
+        return eff - 1, max(0, eff // 4 - 1)
 
     # Full rows are chunked by P_LOOP_MAX (=11) for VMA-buffered batched WBD flush.
     P          = IVF_FP16_P_LOOP_MAX
@@ -2188,10 +2197,11 @@ def ivf_scan_fp16_pch(f, dataset_label, num_dimm=1):
               f"Reduce IVF_FP16_P_LOOP_MAX.")
         exit(1)
 
-    print(f"  IVF Scan FP16 {dataset_label}: N={N}, nlist={nlist}, list_size={list_size}, "
-          f"nprobe={IVF_NPROBE}, num_pch={num_pch}, vec/pch={vectors_per_pch}, "
-          f"full_rows={n_full_rows}(chunks={chunks}), partial_vecs={rem_vecs}"
-          + (f" [partial op_smsr={rem_vecs-1}, op_tadd={max(0, rem_vecs//4-1)}]" if rem_vecs else ""))
+    _rem_os = _opsizes(rem_vecs) if rem_vecs else (None, None)
+    print(f"  IVF Scan FP16 {dataset_label} (x{4*gra}, gra={gra}): N={N}, nlist={nlist}, "
+          f"list_size={list_size}, nprobe={IVF_NPROBE}, num_pch={num_pch}, vec/pch={vectors_per_pch}, "
+          f"full_rows={n_full_rows}(op_smsr={op_smsr},op_tadd={op_tadd}; chunks={chunks}), partial_vecs={rem_vecs}"
+          + (f" [partial op_smsr={_rem_os[0]}, op_tadd={_rem_os[1]}]" if rem_vecs else ""))
 
     LIST_ROW, OUT_ROW = 5000, 7000
 
@@ -4388,22 +4398,29 @@ def generate_ivf_trace(dataset_label, output_path=''):
     print(f"-> Generated IVF Scan trace in '{file_name}'.")
 
 
-def generate_ivf_trace_fp16(dataset_label, output_path='', num_dimm=1):
-    """Generate DBX-DIMM FP16 IVF Scan trace (fused SUB_MUL_S_RED) for a dataset size, x4.
+def generate_ivf_trace_fp16(dataset_label, output_path='', num_dimm=1, scaling_factor=1):
+    """Generate DBX-DIMM FP16 IVF Scan trace (fused SUB_MUL_S_RED) for a dataset size.
 
     num_dimm scales the channel count (2 CH/DIMM); the fixed inverted list is spread across
-    more PCH units, shrinking per-PCH inner_iters. dimm_tag (_dN) added when num_dimm>1."""
+    more PCH units, shrinking per-PCH inner_iters. dimm_tag (_dN) added when num_dimm>1.
+    scaling_factor 1/2/4 = DBX device width x4/x8/x16 (NDP_ACC_GRA 1/2/4): wider device packs
+    more FP16 per column access -> op_smsr/op_tadd scale down (fewer/wider NDP reads, same data).
+    Device tag: x4 keeps the legacy untagged name; x8/x16 get '_x8'/'_x16'."""
     if dataset_label not in ivf_dataset_list:
         print(f"Error: Invalid IVF dataset '{dataset_label}'. Available: {ivf_dataset_list}")
         return
+    if scaling_factor not in (1, 2, 4):
+        print(f"Error: scaling_factor must be 1(x4)/2(x8)/4(x16), got {scaling_factor}")
+        return
     global NUM_DIMM
     NUM_DIMM = num_dimm
-    config_scale_factor(1)   # x4 device + NUM_CHANNEL = 2*num_dimm (FP16 in DRAM)
+    config_scale_factor(scaling_factor)   # x4/x8/x16 -> NDP_ACC_GRA + NUM_CHANNEL = 2*num_dimm
+    dev_tag  = {1: "", 2: "_x8", 4: "_x16"}[scaling_factor]
     dimm_tag = f"_d{num_dimm}" if num_dimm > 1 else ""
-    file_name = output_path + "/" + f"ivf_scan_fp16{dimm_tag}_{dataset_label}.txt"
+    file_name = output_path + "/" + f"ivf_scan_fp16{dev_tag}{dimm_tag}_{dataset_label}.txt"
     with open(file_name, 'w') as f:
         ivf_scan_fp16_pch(f, dataset_label, num_dimm)
-    print(f"-> Generated IVF Scan FP16 trace in '{file_name}'.")
+    print(f"-> Generated IVF Scan FP16 trace (x{4*scaling_factor}) in '{file_name}'.")
 
 
 def generate_ivf_trace_fp16_asyncdimm(dataset_label, output_path='', num_dimm=1):
@@ -4417,6 +4434,70 @@ def generate_ivf_trace_fp16_asyncdimm(dataset_label, output_path='', num_dimm=1)
     with open(file_name, 'w') as f:
         ivf_scan_fp16_asyncdimm(f, dataset_label, num_dimm)
     print(f"-> Generated AsyncDIMM IVF Scan FP16 trace in '{file_name}'.")
+
+
+# -------------------------------------------------------------------------
+#  IVF FP16 BASELINE / DBX_T scan trace  (conventional CPU scan, NO offload)
+#
+#  The host CPU streams EVERY scanned vector from DRAM, computes the L2 distance,
+#  and writes the per-vector result back to DRAM. Unlike the NDP/NMA traces this is
+#  plain LD/ST host traffic (served by the GenericDRAM host path, or the DDR5-pCH
+#  host path for DBX_T). Used as:
+#    - Baseline : GenericDRAM  (GEN_PCH_NORMAL_MODE=False)  — standard DDR5
+#    - DBX_T     : DDR5-pCH     (GEN_PCH_NORMAL_MODE=True)   — DBX-DIMM org, host scan
+#
+#  nprobe is BAKED INTO the trace: it reads nprobe×list_size vectors as ONE
+#  contiguous sweep (the 32 probed lists are concatenated, NOT a 32× repeat).
+#  Sized by dataset (list_size≈sqrt(N)) and laid out across all 2×num_dimm channels
+#  (more DIMMs -> the fixed read set spreads over more channels = more host BLP).
+# -------------------------------------------------------------------------
+def ivf_scan_fp16_baseline(f, dataset_label, num_dimm=1, nprobe=IVF_NPROBE_EVAL):
+    N         = ivf_dataset_N[dataset_label]
+    nlist     = round(math.sqrt(N))
+    list_size = round(N / nlist)                       # ~sqrt(N) vectors per inverted list
+    total_vectors = nprobe * list_size                 # 32 probed lists concatenated
+    # FP16 vector = 256 B = 4 cache lines (64 B); read X for every scanned vector.
+    vec_bytes      = IVF_VEC_BYTES // 2                 # 256 B (FP16) vs 512 B (FP32)
+    lines_per_vec  = vec_bytes // 64                    # 4
+    num_rd = total_vectors * lines_per_vec             # all-vector reads (size-fixed; dimm only spreads)
+    # Write back one FP16 L2-distance per vector (2 B), packed 32/cache-line.
+    num_wr = max(1, math.ceil(total_vectors * 2 / 64))
+    IVF_BASE_RD_ROW, IVF_BASE_WR_ROW = 5000, 7000
+    print(f"[IVF-BASELINE{'(pch)' if GEN_PCH_NORMAL_MODE else ''}] {dataset_label} d{num_dimm}: "
+          f"nprobe={nprobe}, list_size={list_size}, vectors={total_vectors}, "
+          f"RD={num_rd} lines ({num_rd*64/1e6:.1f} MB), WR={num_wr} lines")
+    if GEN_PCH_NORMAL_MODE:                            # DBX_T (DDR5-pCH host path)
+        gen_normal_req_from_row_pch(f, IVF_BASE_RD_ROW, num_rd, 'LD')
+        gen_normal_req_from_row_pch(f, IVF_BASE_WR_ROW, num_wr, 'ST')
+    else:                                              # Baseline (GenericDRAM)
+        gen_normal_req_from_row(f, IVF_BASE_RD_ROW, num_rd, 'LD')
+        gen_normal_req_from_row(f, IVF_BASE_WR_ROW, num_wr, 'ST')
+
+
+def generate_ivf_baseline_trace(dataset_label, output_path='', num_dimm=1, pch=False, nprobe=IVF_NPROBE_EVAL):
+    """Generate the IVF FP16 baseline/DBX_T CPU scan trace (read-all + write-back).
+    pch=False -> Baseline (GenericDRAM);  pch=True -> DBX_T (DDR5-pCH host path).
+    num_dimm scales NUM_CHANNEL (=2×num_dimm); nprobe (=32) is baked into the trace."""
+    if dataset_label not in ivf_dataset_list:
+        print(f"Error: Invalid IVF dataset '{dataset_label}'. Available: {ivf_dataset_list}")
+        return
+    global NUM_DIMM, GEN_PCH_NORMAL_MODE
+    NUM_DIMM = num_dimm
+    config_scale_factor(1)                              # x4 device + NUM_CHANNEL = 2*num_dimm + NORMAL dims
+    GEN_PCH_NORMAL_MODE = pch
+    dimm_tag = f"_d{num_dimm}" if num_dimm > 1 else ""
+    tag = "dbxt" if pch else "baseline"                 # DBX_T (pch) vs Baseline (generic)
+    file_name = output_path + "/" + f"ivf_scan_fp16_{tag}{dimm_tag}_{dataset_label}.txt"
+    with open(file_name, 'w') as f:
+        ivf_scan_fp16_baseline(f, dataset_label, num_dimm, nprobe)
+    print(f"-> Generated IVF {'DBX_T' if pch else 'Baseline'} scan trace in '{file_name}'.")
+
+
+def _worker_ivf_fp16_baseline_trace(args):
+    """Worker — IVF FP16 baseline/DBX_T scan trace.
+    args: (dataset_label, output_path, num_dimm, pch)."""
+    dataset_label, output_path, num_dimm, pch = args
+    generate_ivf_baseline_trace(dataset_label, output_path, num_dimm, pch)
 
 
 def crete_folder(folder_path):
