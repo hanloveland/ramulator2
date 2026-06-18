@@ -87,7 +87,7 @@ NDP_INST_WILDCARD = 1
 SPLIT_HIGH_BANK = False
 LINEAR_ACCESS = False
 GEN_BGCH = False
-FIX_BANK=False
+FIX_BANK=True
 if SPLIT_HIGH_BANK:
     PCH_ADDRESS_SCHEME = "BhRoBlBgCoRaPcCH"
 else:
@@ -116,11 +116,13 @@ ndp_inst_opcode = {
     "S_RED"          :6,
     "MAC"            :7,
     "SCALE_ADD"      :8,
+    "SUB_MUL_S_RED"  :9,
     "T_ADD"          :16,
     "T_MUL"          :17,
     "T_V_RED"        :18,
     "T_S_RED"        :19,
     "T_MAC"          :20,
+    "T_MUL_REC"      :21,
     "WBD"            :32,
     "BARRIER"        :48,
     "EXIT"           :49,
@@ -181,6 +183,53 @@ mat_input_size_list = [
     "64K",
     "128K",
 ]
+
+# =========================================================================
+#  IVF (Inverted File) Scan — ANN search, L2 distance to inverted-list vectors
+#  d_L2(x,y) = sum_i (x_i - y_i)^2   (squared L2, sqrt omitted)
+#  IVF rule of thumb: nlist = sqrt(N), inverted list size = N/nlist = sqrt(N).
+#  One inverted list is distributed across all DBX (PCH) units; 64 vectors/row.
+# =========================================================================
+ivf_dataset_list = ["1M", "10M", "100M", "1B"]
+ivf_dataset_N = {
+    "1M":   10**6,
+    "10M":  10**7,
+    "100M": 10**8,
+    "1B":   10**9,
+}
+IVF_DIM             = 128   # vector dimensionality
+IVF_VEC_BYTES       = 512   # 128 x FP32 (DRAM); NDP converts to FP16 (256B) on read
+IVF_VECTORS_PER_ROW = 64    # vectors packed per DRAM row (per PV-group BG: {PVj,PVj+1} x 64 = 128 cols)
+IVF_NUM_PV_GROUPS   = 4     # 8 partial vectors spread across 4 BG (2 PV per BG)
+IVF_NPROBE          = 1     # inverted lists scanned (per-list unit reproduces design-doc loop counts)
+IVF_NPROBE_EVAL     = 32    # nprobe for the Baseline/DBX_T eval traces (32 lists baked into one trace, no repeat)
+
+# -------------------------------------------------------------------------
+#  IVF FP16 variant — input vectors stored as FP16 in DRAM (vs FP32 above),
+#  using the fused SUB_MUL_S_RED NDP instruction (sub → square → scalar-reduce).
+#
+#  Per inner-loop iteration (one full DRAM row per BG, 128 cols, opsize=127):
+#    - SUB_MUL_S_RED on each of 4 BG: read X (list-vector slice) from DRAM,
+#      subtract host-written query (VMA), square, then reduce every 4 FP16 → 1
+#      → 32 partial-L2 per BG.
+#    - SELF_EXEC: T_ADD tree across the 4 BG (BG0+BG1, BG2+BG3, then combine)
+#      → 32 final-L2 per iteration.
+#  Results accumulate in NMA data memory (VMA) across up to IVF_FP16_P_LOOP_MAX
+#  iterations, then 4 batched WBD flush them (one per BG). The P_LOOP cap comes
+#  from VMA budget: 4 input IPVs + 128 partial-L2 working set + 32 final-L2 per
+#  iteration → at most 11 iterations buffered before write-back.
+# -------------------------------------------------------------------------
+IVF_FP16_VEC_BYTES        = 256   # 128 × FP16 (no FP32→FP16 conversion on read); HALF of FP32 512B
+IVF_FP16_L2_PER_LOOP      = 128   # final-L2 per inner-loop iteration (128 vectors/loop)
+IVF_FP16_OPSIZE_SMSR      = 127   # SUB_MUL_S_RED: 128 col-accesses per BG → 128 partial-L2/BG
+                                  #   (each 64B col = one 32-dim partial vector → 1 scalar-reduced partial-L2)
+IVF_FP16_OPSIZE_TADD      = 31    # T_ADD reduce over 128 partial-L2/BG, but NDP ALU computes
+                                  #   FP16×4 per op → 128/4 = 32 ops → opsize=31.
+                                  #   (was 127: counted 1 op/FP16 → reduce ran 4× too long →
+                                  #    self_exec idle dominated → DQ BW capped ~77 → fix targets ~130)
+IVF_FP16_WBD_COL_PER_LOOP = 1     # 128 final-L2 / 4 BG = 32 FP16 = 64B = exactly 1 col per BG per loop
+IVF_FP16_P_LOOP_MAX       = 11    # max inner iterations buffered in VMA before WBD flush
+# Per-vector reads: 4 PV (32-dim each = 1 col) over 4 BG = 4 col = 256B/vec = HALF of FP32 (8 col/512B).
 
 workload_list = {
     "AXPBY",
@@ -805,44 +854,67 @@ def dump_ndp_acc_inst_to_dram(f, acc_inst_list):
 
 
 def dump_ndp_acc_inst_per_pch(f, acc_inst_list):
-    """Write AccInst descriptors as per-PCH sequential streams.
+    """Write AccInst descriptors with channel-interleaved ordering.
 
-    Each PCH's descriptors written contiguously to DRAM magic-path address:
+    Each PCH's descriptors written to DRAM magic-path address:
       (ch, pch, HSNU_CTR_BUF_BG, HSNU_CTR_BUF_BK, NDP_ROW, col=0..127)
     Max 128 cols × 8 entries/col = 1024 descriptors per PCH.
     HSNC intercepts all writes → desc_store[pch][col][idx] 저장.
     Col 0~7은 추가로 pch_desc_buffer (Descriptor Cache)에 적재.
 
+    Write order: column-major, channel-first within each column.
+    This distributes writes across Host MC write buffers, avoiding
+    single-channel buffer stalls that block all subsequent writes.
+      col0: ch0/pch0, ch1/pch0, ..., ch0/pch1, ch1/pch1, ...
+      col1: ch0/pch0, ch1/pch0, ...
+
     Returns: list of descriptor counts per (ch*NUM_PCH+pch).
     """
+    num_ch = int(NUM_CHANNEL)
+    num_pch = int(NUM_PSEUDOCHANNEL)
+
+    # Pre-compute per-PCH column layout
     desc_counts = []
-    for ch in range(int(NUM_CHANNEL)):
-        for pch in range(int(NUM_PSEUDOCHANNEL)):
-            idx = ch * int(NUM_PSEUDOCHANNEL) + pch
+    pch_info = []   # (full_cols, remainder, total_cols) per flat PCH index
+    max_cols = 0
+    for ch in range(num_ch):
+        for pch in range(num_pch):
+            idx = ch * num_pch + pch
             inst_list = acc_inst_list[idx]
             num_inst = len(inst_list)
             desc_counts.append(num_inst)
-            if num_inst == 0:
-                continue
 
             if num_inst > 1024:
                 print(f"Error: ch={ch} pch={pch} desc_count={num_inst} exceeds max 1024")
                 exit(1)
 
-            it = int(num_inst / 8)
-            remain = num_inst % 8
+            full = num_inst // 8
+            rem = num_inst % 8
+            total = full + (1 if rem > 0 else 0)
+            pch_info.append((full, rem, total))
+            if total > max_cols:
+                max_cols = total
 
-            for i in range(it):
-                data_array = [0] * 8
-                for j in range(8):
-                    data_array[j] = inst_list[i * 8 + j]
-                write_trace(f, 'ST', encode_address(ch, pch, 0, HSNU_CTR_BUF_BG, HSNU_CTR_BUF_BK, NDP_ROW, i), data_array)
+    # Interleaved write: iterate columns first, then channels, then PCHs
+    for col_idx in range(max_cols):
+        for ch in range(num_ch):
+            for pch in range(num_pch):
+                flat_idx = ch * num_pch + pch
+                inst_list = acc_inst_list[flat_idx]
+                full_cols, rem, total_cols = pch_info[flat_idx]
 
-            if remain > 0:
+                if col_idx >= total_cols:
+                    continue  # This PCH has no data at this column
+
                 data_array = [0] * 8
-                for j in range(remain):
-                    data_array[j] = inst_list[it * 8 + j]
-                write_trace(f, 'ST', encode_address(ch, pch, 0, HSNU_CTR_BUF_BG, HSNU_CTR_BUF_BK, NDP_ROW, it), data_array)
+                if col_idx < full_cols:
+                    for j in range(8):
+                        data_array[j] = inst_list[col_idx * 8 + j]
+                else:
+                    for j in range(rem):
+                        data_array[j] = inst_list[col_idx * 8 + j]
+
+                write_trace(f, 'ST', encode_address(ch, pch, 0, HSNU_CTR_BUF_BG, HSNU_CTR_BUF_BK, NDP_ROW, col_idx), data_array)
 
     return desc_counts
 
@@ -888,6 +960,45 @@ def dump_ndp_inst(f, inst_list, ch, pch):
         for j in range(remain):
             data_array[j] = inst_list[it*8+j]       
         write_trace(f,'ST',encode_address(ch, pch, 0, NDP_INS_MEM_BG, NDP_INS_MEM_BK, NDP_ROW, it),data_array)
+
+def dump_ndp_inst_interleaved(f, all_inst_lists):
+    """Write NDP Inst_Slot with channel-interleaved ordering.
+
+    all_inst_lists: list indexed by [ch * NUM_PCH + pch], each element is an inst_list.
+    Write order: column-major, channel-first within each column.
+    """
+    num_ch = int(NUM_CHANNEL)
+    num_pch = int(NUM_PSEUDOCHANNEL)
+
+    pch_info = []
+    max_cols = 0
+    for idx in range(num_ch * num_pch):
+        inst_list = all_inst_lists[idx]
+        num_inst = len(inst_list)
+        full = num_inst // 8
+        rem = num_inst % 8
+        total = full + (1 if rem > 0 else 0)
+        pch_info.append((full, rem, total))
+        if total > max_cols:
+            max_cols = total
+
+    for col_idx in range(max_cols):
+        for ch in range(num_ch):
+            for pch in range(num_pch):
+                flat_idx = ch * num_pch + pch
+                inst_list = all_inst_lists[flat_idx]
+                full_cols, rem, total_cols = pch_info[flat_idx]
+
+                if col_idx >= total_cols:
+                    continue
+
+                data_array = [0] * 8
+                count = 8 if col_idx < full_cols else rem
+                for j in range(count):
+                    data_array[j] = inst_list[col_idx * 8 + j]
+
+                write_trace(f, 'ST', encode_address(ch, pch, 0, NDP_INS_MEM_BG, NDP_INS_MEM_BK, NDP_ROW, col_idx), data_array)
+
 
 def gen_normal_req_from_row(f,start_row,num_req,req_type):
     cnt_req = 0
@@ -1412,7 +1523,8 @@ def axpby_pch(f, per_pch_bytes, scaling):
     print(f"Working Bank Group: {num_working_bg}")
     print(f"Iteration: {iteration}, iter_per_bk: {iterations_per_bk}")
 
-    # Inst (NDP Unit) — BK-unrolled
+    # Inst (NDP Unit) — BK-unrolled, channel-interleaved
+    all_ndp_inst_lists = []
     for ch in range(int(NUM_CHANNEL)):
         for pch in range(int(NUM_PSEUDOCHANNEL)):
             ndp_inst_list = []
@@ -1432,7 +1544,8 @@ def axpby_pch(f, per_pch_bytes, scaling):
             if len(ndp_inst_list) >= 1024:
                 print("Error: Over NDP Instruction Memory")
                 exit(1)
-            dump_ndp_inst(f,ndp_inst_list,ch,pch)
+            all_ndp_inst_lists.append(ndp_inst_list)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
 
     # AccInst (Host DRAM access) — BK-unrolled
     acc_inst_list = [[]]
@@ -1484,6 +1597,7 @@ def axpbypcz_pch(f, per_pch_bytes, scaling):
     print(f"Working Bank Group: {num_working_bg}")
     print(f"Iteration: {iteration}, iter_per_bk: {iterations_per_bk}")
 
+    all_ndp_inst_lists = []
     for ch in range(int(NUM_CHANNEL)):
         for pch in range(int(NUM_PSEUDOCHANNEL)):
             ndp_inst_list = []
@@ -1505,7 +1619,8 @@ def axpbypcz_pch(f, per_pch_bytes, scaling):
             if len(ndp_inst_list) >= 1024:
                 print("Error: Over NDP Instruction Memory")
                 exit(1)
-            dump_ndp_inst(f,ndp_inst_list,ch,pch)
+            all_ndp_inst_lists.append(ndp_inst_list)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
 
     acc_inst_list = [[]]
     acc_inst_list_num = [[]]
@@ -1561,6 +1676,7 @@ def axpy_pch(f, per_pch_bytes, scaling):
     print(f"Working Bank Group: {num_working_bg}")
     print(f"Iteration: {iteration}, iter_per_bk: {iterations_per_bk}")
 
+    all_ndp_inst_lists = []
     for ch in range(int(NUM_CHANNEL)):
         for pch in range(int(NUM_PSEUDOCHANNEL)):
             ndp_inst_list = []
@@ -1580,7 +1696,8 @@ def axpy_pch(f, per_pch_bytes, scaling):
             if len(ndp_inst_list) >= 1024:
                 print("Error: Over NDP Instruction Memory")
                 exit(1)
-            dump_ndp_inst(f,ndp_inst_list,ch,pch)
+            all_ndp_inst_lists.append(ndp_inst_list)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
 
     acc_inst_list = [[]]
     acc_inst_list_num = [[]]
@@ -1631,6 +1748,7 @@ def copy_pch(f, per_pch_bytes, scaling):
     print(f"Working Bank Group: {num_working_bg}")
     print(f"Iteration: {iteration}, iter_per_bk: {iterations_per_bk}")
 
+    all_ndp_inst_lists = []
     for ch in range(int(NUM_CHANNEL)):
         for pch in range(int(NUM_PSEUDOCHANNEL)):
             ndp_inst_list = []
@@ -1648,7 +1766,8 @@ def copy_pch(f, per_pch_bytes, scaling):
             if len(ndp_inst_list) >= 1024:
                 print("Error: Over NDP Instruction Memory")
                 exit(1)
-            dump_ndp_inst(f,ndp_inst_list,ch,pch)
+            all_ndp_inst_lists.append(ndp_inst_list)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
 
     acc_inst_list = [[]]
     acc_inst_list_num = [[]]
@@ -1695,6 +1814,7 @@ def xmy_pch(f, per_pch_bytes, scaling):
     print(f"Working Bank Group: {num_working_bg}")
     print(f"Iteration: {iteration}, iter_per_bk: {iterations_per_bk}")
 
+    all_ndp_inst_lists = []
     for ch in range(int(NUM_CHANNEL)):
         for pch in range(int(NUM_PSEUDOCHANNEL)):
             ndp_inst_list = []
@@ -1714,7 +1834,8 @@ def xmy_pch(f, per_pch_bytes, scaling):
             if len(ndp_inst_list) >= 1024:
                 print("Error: Over NDP Instruction Memory")
                 exit(1)
-            dump_ndp_inst(f,ndp_inst_list,ch,pch)
+            all_ndp_inst_lists.append(ndp_inst_list)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
 
     acc_inst_list = [[]]
     acc_inst_list_num = [[]]
@@ -1766,6 +1887,7 @@ def dot_pch(f, per_pch_bytes, scaling):
     print(f"Iteration: {iteration}, iter_per_bk: {iterations_per_bk}")
     print(f"opsize: {opsize}")
 
+    all_ndp_inst_lists = []
     for ch in range(int(NUM_CHANNEL)):
         for pch in range(int(NUM_PSEUDOCHANNEL)):
             ndp_inst_list = []
@@ -1793,7 +1915,8 @@ def dot_pch(f, per_pch_bytes, scaling):
             if len(ndp_inst_list) >= 1024:
                 print("Error: Over NDP Instruction Memory")
                 exit(1)
-            dump_ndp_inst(f,ndp_inst_list,ch,pch)
+            all_ndp_inst_lists.append(ndp_inst_list)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
 
     acc_inst_list = [[]]
     acc_inst_list_num = [[]]
@@ -1830,6 +1953,362 @@ def dot_pch(f, per_pch_bytes, scaling):
     desc_counts = dump_ndp_acc_inst_per_pch(f, acc_inst_list)
     write_ndp_start(f, desc_counts)
     return
+
+def dump_ivf_query(f):
+    """Host writes the Input Vector (query) into each NDP unit's data memory (VMA).
+
+    Magic-path write: row=NDP_ROW (max row) routes to the NDP unit; bg<=ndp_dat_mem,
+    bk=NDP_DAT0_MEM_BK lands in the NDP data memory region (timing-only, data not stored).
+    The 128-dim query splits into 4 IPVs (32 FP16 = 64B each); IPV_j → BG_j, col 0.
+    Written by the HOST (not an NDP LOAD), so the compute SUB reads only X (list vector) from DRAM.
+    """
+    payload = [0] * 8   # 64B = one IPV (32 FP16); values irrelevant to the timing model
+    for ch in range(int(NUM_CHANNEL)):
+        for pch in range(int(NUM_PSEUDOCHANNEL)):
+            for bg in range(IVF_NUM_PV_GROUPS):
+                addr = encode_address(ch, pch, 0, bg, NDP_DAT0_MEM_BK, NDP_ROW, 0)
+                write_trace(f, 'ST', addr, payload)
+
+
+IVF_LOOP_MAX = 1024   # max body executions per single LOOP (10-bit iter field: 0..1023 → +1)
+
+def ivf_factor_loop(n, cap=IVF_LOOP_MAX):
+    """Factor a loop trip-count n into (inner, outer) with inner*outer == n and both <= cap,
+    so it can be emitted as a 2-level nested loop (ramulator2 supports up to 8 nested
+    loop counters). Returns (n, 1) when n <= cap (single loop). If no exact factorization
+    fits in cap^2 (rare; only for prime n in (cap, cap^2)), rounds outer up (tiny overshoot)."""
+    if n <= cap:
+        return n, 1
+    for inner in range(cap, 0, -1):
+        if n % inner == 0 and n // inner <= cap:
+            return inner, n // inner
+    outer = math.ceil(n / cap)          # fallback: overshoot by outer*cap - n
+    return cap, outer
+
+
+# IVF Scan   : d_L2(query, list_vectors) = sum (x - y)^2
+def ivf_scan_pch(f, dataset_label):
+    '''
+    DBX-DIMM IVF Scan: squared-L2 distance between a query and inverted-list vectors.
+
+    Layout (per IVF_SCAN_NDP design):
+      - 1 inverted list (~sqrt(N) vectors) distributed across all DBX (PCH) units.
+      - Each vector: 128 dim, 8 PVs spread over 4 BG (2 PV/BG); 64 vectors per DRAM row
+        → per BG-row = {PV(2j),PV(2j+1)} x 64 = 128 cols.
+      - Input Vector (query) is WRITTEN BY THE HOST into the NDP data memory / VMA
+        (dump_ivf_query) — not loaded by the NDP from DRAM.
+      - Per row: SUB (= ADD with negated query) → T_MUL_REC (square + reduce, 64 partial-L2/BG)
+                 → T_ADD (cross-BG reduce → 64 full L2) → WBD (write 64 distances).
+    SUB is realized with ADD (opcode 3): X from DRAM, Y = -query from host-written VMA.
+    '''
+    N = ivf_dataset_N[dataset_label]
+    nlist = round(math.sqrt(N))
+    list_size = round(N / nlist)                       # ~ sqrt(N) vectors per inverted list
+    num_pch = int(NUM_CHANNEL) * int(NUM_PSEUDOCHANNEL)
+
+    total_vectors   = IVF_NPROBE * list_size
+    vectors_per_pch = math.ceil(total_vectors / num_pch)
+    rows            = max(1, math.ceil(vectors_per_pch / IVF_VECTORS_PER_ROW))
+
+    bk         = NDP_TARGET_BK
+    n_pv_grp   = IVF_NUM_PV_GROUPS                      # 4 BG hold the 8 PVs (2 PV/BG)
+    opsize_sub = 2 * IVF_VECTORS_PER_ROW - 1           # 128 cols (64 vec x 2 cols) → 127
+    opsize_red = IVF_VECTORS_PER_ROW - 1               # 64 partial-L2 outputs → 63
+    opsize_wr  = 1                                      # 64 FP16 distances = 2 cols → 1
+
+    # The LOOP iteration field is 10-bit (max body execs per LOOP = 1024). ramulator2
+    # supports up to 8 nested loop counters (compute: loop_cnt_per_pch[pch*8+id];
+    # AccInst: hsnc_loop_cnt_reg[8]); when rows > 1024 split into inner×outer.
+    inner_r, outer_r = ivf_factor_loop(rows)
+
+    print(f"  IVF Scan {dataset_label}: N={N}, nlist={nlist}, list_size={list_size}, "
+          f"nprobe={IVF_NPROBE}, num_pch={num_pch}, vec/pch={vectors_per_pch}, rows={rows}"
+          + (f"  [nested inner={inner_r}×outer={outer_r}]" if outer_r > 1 else ""))
+
+    LIST_ROW, OUT_ROW = 5000, 7000
+
+    # ---- Inst_Slot (compute) stream, per PCH ----
+    all_ndp_inst_lists = []
+    for ch in range(int(NUM_CHANNEL)):
+        for pch in range(int(NUM_PSEUDOCHANNEL)):
+            il = []
+            # Input Vector (query) is HOST-written into VMA (dump_ivf_query) — no NDP LOAD.
+            jump_pc = len(il)   # loop start (PC 0)
+            # SUB = ADD(X from DRAM, Y = -query from host-written VMA), id=1
+            for bg in range(n_pv_grp):
+                il.append(inst(ndp_inst_opcode["ADD"], opsize_sub, 1, bg, bk, 0, 0, 0))
+            il.append(inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0, 0))
+            il.append(inst(ndp_inst_opcode["SELF_EXEC_ON"], 0, 0, 0, 0, 0, 0, 0))
+            # square + reduce per BG → 64 partial-L2 (id=2, self-exec)
+            for bg in range(n_pv_grp):
+                il.append(inst(ndp_inst_opcode["T_MUL_REC"], opsize_red, 2, bg, bk, 0, 0, 0))
+            il.append(inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0, 0))
+            # cross-BG reduction → 64 full L2 (one T_ADD per BG, per design doc)
+            for bg in range(n_pv_grp):
+                il.append(inst(ndp_inst_opcode["T_ADD"], opsize_red, 2, bg, bk, 0, 0, 0))
+            il.append(inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0, 0))
+            il.append(inst(ndp_inst_opcode["SELF_EXEC_OFF"], 0, 0, 0, 0, 0, 0, 0))
+            # write 64 distances (id=3)
+            il.append(inst(ndp_inst_opcode["WBD"], opsize_wr, 3, 0, bk, 0, 0, 0))
+            # Loop the body `rows` times. Compute LOOP uses in-place counters indexed by id
+            # (auto-reset on loop-end), so nesting = inner(id=0) then outer(id=1), both → jump_pc.
+            if outer_r > 1:
+                il.append(inst(ndp_inst_opcode["LOOP"], 0, 0, 0, 0, (inner_r - 1), jump_pc, 0))  # inner (id=0)
+                il.append(inst(ndp_inst_opcode["LOOP"], 0, 1, 0, 0, (outer_r - 1), jump_pc, 0))  # outer (id=1)
+            elif rows > 1:
+                il.append(inst(ndp_inst_opcode["LOOP"], 0, 0, 0, 0, (rows - 1), jump_pc, 0))
+            il.append(inst(ndp_inst_opcode["EXIT"], 0, 0, 0, 0, 0, 0, 0))
+            if len(il) >= 1024:
+                print("Error: Over NDP Instruction Memory")
+                exit(1)
+            all_ndp_inst_lists.append(il)
+
+    # Host writes the Input Vector (query) into each NDP unit's data memory (VMA)
+    dump_ivf_query(f)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
+
+    # ---- AccInst (memory access) stream, per PCH ----
+    acc = [[] for _ in range(num_pch)]
+    for ch in range(int(NUM_CHANNEL)):
+        for pch in range(int(NUM_PSEUDOCHANNEL)):
+            idx = ch * int(NUM_PSEUDOCHANNEL) + pch
+            acc[idx].append(acc_inst_set_base(1, LIST_ROW))    # vector-list base
+            acc[idx].append(acc_inst_set_base(2, OUT_ROW))     # output base
+            # (Input Vector is host-written into VMA — no query RD here)
+            def _emit_body():
+                for bg in range(n_pv_grp):
+                    acc[idx].append(acc_inst(ndp_acc_inst_opcode["RD"], opsize_sub, ch, pch, bg, bk, undirect_row(1, 0), 0, 1, 0, mode=1))
+                acc[idx].append(acc_inst(ndp_acc_inst_opcode["BAR"], 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                acc[idx].append(acc_inst(ndp_acc_inst_opcode["WAIT"], 0, 0, 0, 0, 0, 0, 0, 0, 100))
+                acc[idx].append(acc_inst(ndp_acc_inst_opcode["WR"], opsize_wr, ch, pch, 0, bk, undirect_row(2, 0), 0, 3, 0, mode=1))
+                acc[idx].append(acc_inst(ndp_acc_inst_opcode["BAR"], 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                acc[idx].append(acc_inst_inc_base(1, 1))       # next row of 64 vectors
+                acc[idx].append(acc_inst_inc_base(2, 1))       # next output slot
+            if outer_r > 1:
+                # 2-level nested loop (cnt_reg 1 = outer, cnt_reg 0 = inner). SET_LOOP(0) is
+                # re-issued at the top of each outer iteration to reset the inner counter.
+                acc[idx].append(acc_inst_set_loop(1, outer_r - 1))    # outer trip count
+                outer_start = len(acc[idx])
+                acc[idx].append(acc_inst_set_loop(0, inner_r - 1))    # inner trip count (reset per outer)
+                inner_start = len(acc[idx])
+                _emit_body()
+                acc[idx].append(acc_inst_loop(0, inner_start))        # inner LOOP (cnt_reg 0)
+                acc[idx].append(acc_inst_loop(1, outer_start))        # outer LOOP (cnt_reg 1)
+            else:
+                # single loop over `rows` rows of 64 vectors
+                acc[idx].append(acc_inst_set_loop(0, max(0, rows - 1)))
+                jump = len(acc[idx])
+                _emit_body()
+                if rows > 1:
+                    acc[idx].append(acc_inst_loop(0, jump))
+            acc[idx].append(acc_inst(ndp_acc_inst_opcode["DONE"], 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    desc_counts = dump_ndp_acc_inst_per_pch(f, acc)
+    write_ndp_start(f, desc_counts)
+    return
+
+
+# IVF Scan (FP16 input + fused SUB_MUL_S_RED) : d_L2 = sum (x - y)^2
+def ivf_scan_fp16_pch(f, dataset_label, num_dimm=1):
+    '''
+    FP16 IVF Scan using the fused SUB_MUL_S_RED NDP instruction.
+
+    num_dimm scales the DBX channel count (NUM_CHANNEL = 2 CH/DIMM × num_dimm), so the
+    fixed inverted list (~sqrt(N) vectors) is spread across more PCH units
+    (num_pch = NUM_CHANNEL × NUM_PSEUDOCHANNEL = 8 × num_dimm) → fewer vec/pch and
+    inner_iters per unit. Loop body / opsizes are unchanged; only the trip count scales.
+
+    Differences vs ivf_scan_pch (FP32):
+      - Input vectors are stored as FP16 (256B/vec) in DRAM — no FP32→FP16 conversion on read.
+      - The SUB (X - query), square (MUL), and per-vector scalar-reduce are fused into a
+        SINGLE compute op (SUB_MUL_S_RED) that reads X from DRAM. This replaces the FP32
+        ADD(=SUB) + T_MUL_REC pair with one instruction.
+      - Final-L2 results are buffered in NMA data memory (VMA) across up to P_LOOP (=11)
+        inner iterations, then 4 batched WBD flush them (amortized write-back).
+
+    FP16 vector = 256B = 4 col, split into 4 partial vectors (32-dim = 1 col each), 1 PV per BG.
+    So each inner-loop iteration scans 128 vectors (one 128-col row per BG, 4 col/vec = 256B/vec).
+    This is exactly HALF the per-vector DRAM reads of FP32 (8 col/vec = 512B/vec).
+
+    Per inner-loop iteration (one full DRAM row per BG, 128 cols, opsize=127):
+        SUB_MUL_S_RED  BGj/BK0 (id=1, opsize=127)  → 128 partial-L2 per BG (1 col=32-dim PV→1 partial)
+        BARRIER                                     (drains the 4 reads, stays issuable for HSNC WAIT)
+        SELF_EXEC_ON
+        T_ADD          BG0/BK0 (id=2, opsize=127)   → BG0 += BG1
+        T_ADD          BG2/BK0 (id=2, opsize=127)   → BG2 += BG3
+        BARRIER
+        T_ADD          BG0/BK0 (id=2, opsize=127)   → BG0 += BG2 = 128 final-L2
+        SELF_EXEC_OFF                               (implicit barrier: drains the T_ADDs)
+    After P_LOOP iterations (batched flush; 128 final-L2/loop ÷ 4 BG = 1 col/BG/loop):
+        WBD            BGj/BK0 (id=3, opsize=P_LOOP-1)   one per BG (P_LOOP cols each)
+
+    The query is host-written into VMA (dump_ivf_query); SUB_MUL_S_RED reads only X from DRAM.
+    AccInst RD (id=1) / WR (id=3) are matched to the compute ops by (id, bg, bk).
+    '''
+    # DIMM scaling: set channel count from num_dimm so num_pch scales accordingly.
+    global NUM_DIMM, NUM_CHANNEL
+    NUM_DIMM = num_dimm
+    NUM_CHANNEL = int(NUM_CH_PER_DIMM * NUM_DIMM)
+
+    N = ivf_dataset_N[dataset_label]
+    nlist = round(math.sqrt(N))
+    list_size = round(N / nlist)                       # ~ sqrt(N) vectors per inverted list
+    num_pch = int(NUM_CHANNEL) * int(NUM_PSEUDOCHANNEL)
+
+    total_vectors   = IVF_NPROBE * list_size
+    vectors_per_pch = math.ceil(total_vectors / num_pch)
+
+    bk         = NDP_TARGET_BK
+    n_pv_grp   = IVF_NUM_PV_GROUPS                      # 4 BG hold the partial vectors
+    VPL          = IVF_FP16_L2_PER_LOOP                 # 128 vectors of DATA per full row (fixed)
+
+    # DEVICE-WIDTH scaling (DBX_N x4/x8/x16 -> NDP_ACC_GRA = 1/2/4, set by config_scale_factor):
+    # a wider DRAM die transfers NDP_ACC_GRA× more FP16 per column access, so the SAME 128-vec
+    # row is scanned in 1/gra the column accesses. op_smsr/op_tadd (= #col accesses - 1) scale
+    # DOWN with width: x4->(127,31), x8->(63,15), x16->(31,7). VPL (vectors of data per row) and
+    # the DIMM-scaling/chunk structure are unchanged (work-conserving); only accesses-per-row drop.
+    # This mirrors gemv_pch's x4/x8/x16 (opsize halves with width); IVF keeps all 4 PV-group BG
+    # (the T_ADD tree needs 4) instead of gemv's BG-halving, so x16 reaches op_smsr=31.
+    gra        = int(NDP_ACC_GRA)                       # 1 (x4) / 2 (x8) / 4 (x16)
+    op_smsr    = (VPL // gra) - 1                       # 127 / 63 / 31 col accesses per BG
+    op_tadd    = max(0, (VPL // gra) // 4 - 1)          # 31 / 15 / 7
+
+    # WORK-CONSERVING across DIMM: each PCH scans EXACTLY vectors_per_pch vectors. Full 128-vec
+    # rows use op_smsr above; the leftover (<128) is ONE partial row whose opsize is scaled down
+    # (by vector count AND device width). num_pch × work stays ~constant per dataset per DIMM.
+    n_full_rows  = vectors_per_pch // VPL               # full 128-vec rows
+    rem_vecs     = vectors_per_pch %  VPL               # leftover vectors -> 1 partial row
+    inner_iters  = n_full_rows + (1 if rem_vecs else 0) # informational
+
+    def _opsizes(n_vec):
+        """(SMSR, T_ADD) opsize = column accesses-1 for n_vec vectors at this device width
+        (eff accesses = ceil(n_vec / gra); T_ADD keeps the /4 reduce ratio)."""
+        eff = max(1, math.ceil(n_vec / gra))
+        return eff - 1, max(0, eff // 4 - 1)
+
+    # Full rows are chunked by P_LOOP_MAX (=11) for VMA-buffered batched WBD flush.
+    P          = IVF_FP16_P_LOOP_MAX
+    num_full   = n_full_rows // P
+    remainder  = n_full_rows %  P
+    chunks     = [P] * num_full + ([remainder] if remainder else [])
+
+    # Guard: WBD/WR opsize (= P_LOOP-1 cols per BG) must fit the 7-bit opsize field (max 127).
+    if IVF_FP16_WBD_COL_PER_LOOP * P - 1 > 127:
+        print(f"Error: FP16 WBD opsize {IVF_FP16_WBD_COL_PER_LOOP * P - 1} exceeds 7-bit field (127). "
+              f"Reduce IVF_FP16_P_LOOP_MAX.")
+        exit(1)
+
+    _rem_os = _opsizes(rem_vecs) if rem_vecs else (None, None)
+    print(f"  IVF Scan FP16 {dataset_label} (x{4*gra}, gra={gra}): N={N}, nlist={nlist}, "
+          f"list_size={list_size}, nprobe={IVF_NPROBE}, num_pch={num_pch}, vec/pch={vectors_per_pch}, "
+          f"full_rows={n_full_rows}(op_smsr={op_smsr},op_tadd={op_tadd}; chunks={chunks}), partial_vecs={rem_vecs}"
+          + (f" [partial op_smsr={_rem_os[0]}, op_tadd={_rem_os[1]}]" if rem_vecs else ""))
+
+    LIST_ROW, OUT_ROW = 5000, 7000
+
+    # When many chunks would overflow the 1024-entry inst memory (~16 insts/chunk → >64
+    # chunks), collapse the uniform full (=P_LOOP) chunks into an outer LOOP (id=1) over a
+    # single chunk body (ramulator2 supports nested loops); the remainder stays a tail chunk.
+    nest_chunks = len(chunks) > 60
+
+    # ---- Inst_Slot (compute) stream, per PCH ----
+    all_ndp_inst_lists = []
+    for ch in range(int(NUM_CHANNEL)):
+        for pch in range(int(NUM_PSEUDOCHANNEL)):
+            il = []
+            # Input Vector (query) is HOST-written into VMA (dump_ivf_query) — no NDP LOAD.
+            def _emit_chunk_compute(citers, os=op_smsr, ot=op_tadd):
+                inner_start = len(il)                  # inner loop body start PC
+                for bg in range(n_pv_grp):
+                    il.append(inst(ndp_inst_opcode["SUB_MUL_S_RED"], os, 1, bg, bk, 0, 0, 0))
+                # BARRIER drains the 4 SUB_MUL_S_RED reads while staying in an "issuable" state.
+                # (SELF_EXEC_ON's implicit drain sits in self_exec_wait, which is NOT issuable and
+                #  deadlocks the HSNC's WAIT poll across loop iterations — same as FP32 ivf_scan_pch.)
+                il.append(inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0, 0))
+                il.append(inst(ndp_inst_opcode["SELF_EXEC_ON"], 0, 0, 0, 0, 0, 0, 0))
+                il.append(inst(ndp_inst_opcode["T_ADD"], ot, 2, 0, bk, 0, 0, 0))   # BG0 += BG1
+                il.append(inst(ndp_inst_opcode["T_ADD"], ot, 2, 2, bk, 0, 0, 0))   # BG2 += BG3
+                il.append(inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0, 0))
+                il.append(inst(ndp_inst_opcode["T_ADD"], ot, 2, 0, bk, 0, 0, 0))   # BG0 += BG2 = final
+                il.append(inst(ndp_inst_opcode["SELF_EXEC_OFF"], 0, 0, 0, 0, 0, 0, 0))
+                if citers > 1:                          # inner loop (id=0)
+                    il.append(inst(ndp_inst_opcode["LOOP"], 0, 0, 0, 0, (citers - 1), inner_start, 0))
+                # Batched write-back: 128 final/loop ÷ 4 BG = 1 col/BG/loop → citers cols/BG.
+                wbd_opsize = IVF_FP16_WBD_COL_PER_LOOP * citers - 1
+                for bg in range(n_pv_grp):
+                    il.append(inst(ndp_inst_opcode["WBD"], wbd_opsize, 3, bg, bk, 0, 0, 0))
+            if nest_chunks:
+                chunk_start = len(il)
+                _emit_chunk_compute(P)                  # one full (P_LOOP) chunk body
+                if num_full > 1:                        # outer chunk loop (id=1)
+                    il.append(inst(ndp_inst_opcode["LOOP"], 0, 1, 0, 0, (num_full - 1), chunk_start, 0))
+                if remainder:
+                    _emit_chunk_compute(remainder)      # tail chunk
+            else:
+                for chunk_iters in chunks:
+                    _emit_chunk_compute(chunk_iters)
+            # Partial row: leftover (<128) vectors with scaled-down opsize (work-conserving).
+            if rem_vecs:
+                os_p, ot_p = _opsizes(rem_vecs)
+                _emit_chunk_compute(1, os_p, ot_p)
+            il.append(inst(ndp_inst_opcode["EXIT"], 0, 0, 0, 0, 0, 0, 0))
+            if len(il) >= 1024:
+                print("Error: Over NDP Instruction Memory (FP16 IVF)")
+                exit(1)
+            all_ndp_inst_lists.append(il)
+
+    # Host writes the Input Vector (query) into each NDP unit's data memory (VMA)
+    dump_ivf_query(f)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
+
+    # ---- AccInst (memory access) stream, per PCH ----
+    acc = [[] for _ in range(num_pch)]
+    for ch in range(int(NUM_CHANNEL)):
+        for pch in range(int(NUM_PSEUDOCHANNEL)):
+            idx = ch * int(NUM_PSEUDOCHANNEL) + pch
+            acc[idx].append(acc_inst_set_base(1, LIST_ROW))    # vector-list row base
+            acc[idx].append(acc_inst_set_base(2, OUT_ROW))     # output row base
+            def _emit_chunk_acc(citers, os=op_smsr):
+                # Inner loop: one row (opsize=os) per BG, advance list row each iter.
+                acc[idx].append(acc_inst_set_loop(0, max(0, citers - 1)))   # inner counter (reset per chunk)
+                jump = len(acc[idx])
+                for bg in range(n_pv_grp):
+                    acc[idx].append(acc_inst(ndp_acc_inst_opcode["RD"], os, ch, pch, bg, bk, undirect_row(1, 0), 0, 1, 0, mode=1))
+                acc[idx].append(acc_inst(ndp_acc_inst_opcode["BAR"], 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                if citers > 1:
+                    # Poll the NDP unit until it leaves self_exec (T_ADD done) before issuing the
+                    # next iteration's reads (else SUB_MUL_S_RED slot id=1 is gone). Mirrors FP32 WAIT.
+                    acc[idx].append(acc_inst(ndp_acc_inst_opcode["WAIT"], 0, 0, 0, 0, 0, 0, 0, 0, 100))
+                    acc[idx].append(acc_inst_inc_base(1, 1))   # next row of vectors
+                    acc[idx].append(acc_inst_loop(0, jump))    # inner LOOP (cnt_reg 0)
+                # Batched write-back: citers cols per BG (1 col/loop) into the output region.
+                acc[idx].append(acc_inst(ndp_acc_inst_opcode["WAIT"], 0, 0, 0, 0, 0, 0, 0, 0, 100))
+                wbd_opsize = IVF_FP16_WBD_COL_PER_LOOP * citers - 1
+                for bg in range(n_pv_grp):
+                    acc[idx].append(acc_inst(ndp_acc_inst_opcode["WR"], wbd_opsize, ch, pch, bg, bk, undirect_row(2, 0), 0, 3, 0, mode=1))
+                acc[idx].append(acc_inst(ndp_acc_inst_opcode["BAR"], 0, 0, 0, 0, 0, 0, 0, 0, 0))
+                acc[idx].append(acc_inst_inc_base(2, 1))       # next output row
+            if nest_chunks:
+                if num_full > 1:                               # outer chunk loop (cnt_reg 1)
+                    acc[idx].append(acc_inst_set_loop(1, num_full - 1))
+                    chunk_start = len(acc[idx])
+                    _emit_chunk_acc(P)
+                    acc[idx].append(acc_inst_loop(1, chunk_start))
+                elif num_full == 1:
+                    _emit_chunk_acc(P)
+                if remainder:
+                    _emit_chunk_acc(remainder)                 # tail chunk
+            else:
+                for chunk_iters in chunks:
+                    _emit_chunk_acc(chunk_iters)
+            # Partial row: leftover (<128) vectors, scaled RD opsize (work-conserving).
+            if rem_vecs:
+                os_p, _ = _opsizes(rem_vecs)
+                _emit_chunk_acc(1, os_p)
+            acc[idx].append(acc_inst(ndp_acc_inst_opcode["DONE"], 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    desc_counts = dump_ndp_acc_inst_per_pch(f, acc)
+    write_ndp_start(f, desc_counts)
+    return
+
 
 # GEMV       : Z = GEMV
 
@@ -2038,6 +2517,7 @@ def gemv_pch(f, input_size, scaling):
     # NDP Instruction: Opcode, Opsize, ID, BG, BK, OP1, OP2, OP3
     # BK interleaving: MAC uses bk = t_tile % NUM_BANK; vector LOAD/WBD use BK=0
     num_banks = int(NUM_BANK)
+    all_ndp_inst_lists = []
     for ch in range(int(NUM_CHANNEL)):
         for pch in range(int(NUM_PSEUDOCHANNEL)):
             ndp_inst_list = []
@@ -2069,7 +2549,7 @@ def gemv_pch(f, input_size, scaling):
                 # ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))
                 ndp_inst_list.append(inst(ndp_inst_opcode["LOOP"],0,0,0,0,(col_tile - 2),jump_pc1,0))
             ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))
-            # Partial-Sum Vector 
+            # Partial-Sum Vector
             self_before_pc = len(ndp_inst_list)
             ndp_inst_list.append(inst(ndp_inst_opcode["SELF_EXEC_ON"],0,0,0,0,0,0,0))
             if int(post_n_it/n_bg) > 0:
@@ -2077,32 +2557,32 @@ def gemv_pch(f, input_size, scaling):
                     for bg in range(n_bg):
                         ndp_inst_list.append(inst(ndp_inst_opcode["T_ADD"],opsize_v_rec,0,bg,ndp_bk_idx,0,0,0))
                     ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))
-            if int(post_n_it%n_bg) != 0:                     
+            if int(post_n_it%n_bg) != 0:
                 for bg in range(int(post_n_it%n_bg)):
                     ndp_inst_list.append(inst(ndp_inst_opcode["T_ADD"],opsize_v_rec,0,bg,ndp_bk_idx,0,0,0))
-                ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))                
+                ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))
             # Scalar Reduction
             if int(post_n_it/n_bg) > 0:
                 for _ in range(int(post_n_it/n_bg)):
-                    for bg in range(n_bg):            
+                    for bg in range(n_bg):
                         ndp_inst_list.append(inst(ndp_inst_opcode["T_S_RED"],opsize_s_rec,0,bg,ndp_bk_idx,0,0,0))
                     ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))
-            if int(post_n_it%n_bg) != 0:                     
+            if int(post_n_it%n_bg) != 0:
                 for bg in range(int(post_n_it%n_bg)):
                     ndp_inst_list.append(inst(ndp_inst_opcode["T_S_RED"],opsize_s_rec,0,bg,ndp_bk_idx,0,0,0))
-                ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))    
+                ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))
             # Extra Reduction for x8 or x16 NDP Ops
             if opsize_follow_s_rec != -1:
                 if int(post_n_it/n_bg) > 0:
                     for _ in range(int(post_n_it/n_bg)):
-                        for bg in range(n_bg):            
+                        for bg in range(n_bg):
                             ndp_inst_list.append(inst(ndp_inst_opcode["T_S_RED"],opsize_follow_s_rec,0,bg,ndp_bk_idx,0,0,0))
                         ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))
-                if int(post_n_it%n_bg) != 0:                     
+                if int(post_n_it%n_bg) != 0:
                     for bg in range(int(post_n_it%n_bg)):
                         ndp_inst_list.append(inst(ndp_inst_opcode["T_S_RED"],opsize_follow_s_rec,0,bg,ndp_bk_idx,0,0,0))
-                    ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0)) 
-            ndp_inst_list.append(inst(ndp_inst_opcode["SELF_EXEC_OFF"],0,0,0,0,0,0,0)) 
+                    ndp_inst_list.append(inst(ndp_inst_opcode["BARRIER"],0,0,0,0,0,0,0))
+            ndp_inst_list.append(inst(ndp_inst_opcode["SELF_EXEC_OFF"],0,0,0,0,0,0,0))
             self_after_pc = len(ndp_inst_list)
             # WBD (BK=0, output result)
             ndp_inst_list.append(inst(ndp_inst_opcode["WBD"],opsize_wbd,0,0,0,0,0,0))
@@ -2115,7 +2595,8 @@ def gemv_pch(f, input_size, scaling):
             if(len(ndp_inst_list) >= 1024):
                 print(f"Error: Over NDP Instruction Memory {len(ndp_inst_list)}")
                 exit(1)
-            dump_ndp_inst(f,ndp_inst_list,ch,pch)
+            all_ndp_inst_lists.append(ndp_inst_list)
+    dump_ndp_inst_interleaved(f, all_ndp_inst_lists)
     print(f"jump0 PC:              {jump_pc0}")
     print(f"jump1 PC:              {jump_pc1}")
     print(f"self_before_pc PC:     {self_before_pc}")
@@ -2681,13 +3162,21 @@ def generate_sls_pch_trace(sls_config_name, output_path=''):
 ###############################################################################
 
 # AsyncDIMM DRAM parameters
-ASYNCDIMM_NUM_CHANNEL    = 2
+ASYNCDIMM_NUM_DIMM        = 1     # Scaled by generate_asyncdimm_trace(num_dimm=...)
+ASYNCDIMM_NUM_CH_PER_DIMM = 2     # 2 channels per DIMM (same as DBX NUM_CH_PER_DIMM)
+ASYNCDIMM_NUM_CHANNEL    = 2     # = ASYNCDIMM_NUM_CH_PER_DIMM * ASYNCDIMM_NUM_DIMM
 ASYNCDIMM_NUM_RANK       = 4
 ASYNCDIMM_NUM_BANKGROUP  = 8
 ASYNCDIMM_NUM_BANK       = 4
 ASYNCDIMM_NUM_ROW        = 65536
 ASYNCDIMM_NUM_COL        = 128   # 1KB row / 8B
 ASYNCDIMM_GRANULARITY    = 6     # 64B
+
+# Fixed total-data reference (mirrors DBX BASE_NUM_PCH_PER_DIMM).
+# NMA MC is rank-level: per-DIMM NMA units = CH_PER_DIMM(2) × RANK(4) = 8.
+# input_size labels represent per-NMA-unit data for the 1-DIMM baseline;
+# total_data = input_size × BASE_NMA_PER_DIMM is held fixed as DIMMs scale.
+ASYNCDIMM_BASE_NMA_PER_DIMM = ASYNCDIMM_NUM_CH_PER_DIMM * ASYNCDIMM_NUM_RANK  # 8
 
 # AsyncDIMM NMA control region
 ASYNCDIMM_NMA_ROW     = ASYNCDIMM_NUM_ROW - 1      # 65535
@@ -2723,6 +3212,38 @@ def nma_inst_set_base(reg_id, row_value):
 def nma_inst_inc_base(reg_id, stride):
     """INC_BASE: base_reg[reg_id] += stride (row field, 18-bit, max 262143)"""
     return nma_inst(ndp_inst_opcode["INC_BASE"], 0, 0, 0, stride, 0, reg_id)
+
+def config_asyncdimm_dimm(num_dimm):
+    """Set AsyncDIMM channel count for a given DIMM count (mirrors DBX scaling).
+    Adding a DIMM adds ASYNCDIMM_NUM_CH_PER_DIMM(2) channels; rank count is fixed."""
+    global ASYNCDIMM_NUM_DIMM
+    global ASYNCDIMM_NUM_CHANNEL
+    ASYNCDIMM_NUM_DIMM = num_dimm
+    ASYNCDIMM_NUM_CHANNEL = int(ASYNCDIMM_NUM_CH_PER_DIMM * num_dimm)
+
+
+def calc_per_nma_bytes(input_size_label):
+    """Per-NMA-unit byte size for fixed total data (mirrors calc_per_pch_bytes).
+
+    input_size labels represent per-NMA-unit data for the 1-DIMM baseline.
+    Total data is fixed: input_size × BASE_NMA_PER_DIMM(=8 for 1 DIMM).
+    When NUM_DIMM > 1, more NMA units (ch × rank) share the same total → per-unit shrinks.
+
+    Examples (input_size="8K", per-unit base = 8192):
+      1 DIMM  (8 units):  8192 × 8 /  8 = 8192  (unchanged)
+      2 DIMM  (16 units): 8192 × 8 / 16 = 4096
+      4 DIMM  (32 units): 8192 × 8 / 32 = 2048
+    """
+    base_bytes = input_size_byte_list[input_size_label]
+    total_data = base_bytes * ASYNCDIMM_BASE_NMA_PER_DIMM
+    actual_num_nma = int(ASYNCDIMM_NUM_CHANNEL) * int(ASYNCDIMM_NUM_RANK)
+    per_nma_bytes = total_data // actual_num_nma
+    if per_nma_bytes == 0:
+        print(f"Error: per_nma_bytes=0 (total={total_data}, units={actual_num_nma}). "
+              f"Input size '{input_size_label}' too small for {ASYNCDIMM_NUM_DIMM} DIMMs.")
+        exit(1)
+    return per_nma_bytes
+
 
 def encode_asyncdimm_address(channel, rank, bg, bank, row, col):
     """Encode address for AsyncDIMM RoBaCoRaCh mapping (no pseudo-channel)."""
@@ -2764,6 +3285,53 @@ def dump_asyncdimm_nma_inst(f, inst_list, ch, rank):
                                         ASYNCDIMM_NMA_BUF_BK, ASYNCDIMM_NMA_ROW, it)
         write_trace(f, 'ST', addr, data_array)
 
+def dump_asyncdimm_nma_inst_interleaved(f, all_inst_lists):
+    """Write AsyncDIMM NMAInst with channel-interleaved ordering.
+
+    all_inst_lists: list indexed by [ch * NUM_RANK + rk], each element is an inst_list.
+    Write order: column-major, channel-first within each column.
+    After all inst writes, call asyncdimm_start_nma for each (ch, rk).
+    """
+    num_ch = ASYNCDIMM_NUM_CHANNEL
+    num_rk = ASYNCDIMM_NUM_RANK
+
+    rk_info = []
+    max_cols = 0
+    for idx in range(num_ch * num_rk):
+        inst_list = all_inst_lists[idx]
+        num_inst = len(inst_list)
+        full = num_inst // 8
+        rem = num_inst % 8
+        total = full + (1 if rem > 0 else 0)
+        rk_info.append((full, rem, total))
+        if total > max_cols:
+            max_cols = total
+
+    for col_idx in range(max_cols):
+        for ch in range(num_ch):
+            for rk in range(num_rk):
+                flat_idx = ch * num_rk + rk
+                inst_list = all_inst_lists[flat_idx]
+                full_cols, rem, total_cols = rk_info[flat_idx]
+
+                if col_idx >= total_cols:
+                    continue
+
+                data_array = [0] * 8
+                count = 8 if col_idx < full_cols else rem
+                for j in range(count):
+                    data_array[j] = inst_list[col_idx * 8 + j]
+
+                addr = encode_asyncdimm_address(ch, rk, ASYNCDIMM_NMA_BUF_BG,
+                                                ASYNCDIMM_NMA_BUF_BK, ASYNCDIMM_NMA_ROW, col_idx)
+                write_trace(f, 'ST', addr, data_array)
+
+    # Start NMA for all ranks after all inst writes
+    for ch in range(num_ch):
+        for rk in range(num_rk):
+            asyncdimm_start_nma(f, ch, rk)
+
+
 def asyncdimm_start_nma(f, ch, rank):
     """Write ctrl-reg to trigger NMA start for a specific rank.
     payload[rank] = 1 signals start for that rank."""
@@ -2778,12 +3346,13 @@ def asyncdimm_cal_it(input_size):
     AsyncDIMM: base DDR5, 8 BG, 4 BK, 128 col/row, no pCH.
     Same data memory constraint as DBX-DIMM cal_it_v2 (scaling=1, x4):
       Data memory = 32KB → max num_working_bg * row_size / 2 per iteration.
+    Fixed total data: vec_size is the per-NMA-unit share (shrinks as DIMMs scale).
     opsize is 0-indexed (opsize=N means N+1 column accesses)."""
     row_size = 8192   # 128 cols × 64B = 8KB per row
     accesses = 128    # Initial column accesses per instruction (= cal_it_v2 opsize=128)
     num_working_bg = 8
 
-    vec_size = input_size_byte_list[input_size]
+    vec_size = calc_per_nma_bytes(input_size)
     # Data memory: 32KB (same as DBX-DIMM x4: num_working_bg * row_size / 2)
     max_size = num_working_bg * row_size // 2
 
@@ -2816,6 +3385,7 @@ def copy_asyncdimm(f, input_size):
     print(f"  AsyncDIMM COPY: size={input_size}, iteration={iteration}, "
           f"working_bg={num_working_bg}, opsize={opsize}, iter_per_bk={iterations_per_bk}")
 
+    all_nma_inst_lists = []
     for ch in range(ASYNCDIMM_NUM_CHANNEL):
         for rk in range(ASYNCDIMM_NUM_RANK):
             nma_inst_list = []
@@ -2853,8 +3423,8 @@ def copy_asyncdimm(f, input_size):
                 print(f"Error: NMAInst count ({len(nma_inst_list)}) exceeds MAX_INST ({MAX_INST})")
                 exit(1)
 
-            dump_asyncdimm_nma_inst(f, nma_inst_list, ch, rk)
-            asyncdimm_start_nma(f, ch, rk)
+            all_nma_inst_lists.append(nma_inst_list)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
 
 
 def axpy_asyncdimm(f, input_size):
@@ -2869,6 +3439,7 @@ def axpy_asyncdimm(f, input_size):
     print(f"  AsyncDIMM AXPY: size={input_size}, iteration={iteration}, "
           f"working_bg={num_working_bg}, opsize={opsize}, iter_per_bk={iterations_per_bk}")
 
+    all_nma_inst_lists = []
     for ch in range(ASYNCDIMM_NUM_CHANNEL):
         for rk in range(ASYNCDIMM_NUM_RANK):
             nma_inst_list = []
@@ -2896,8 +3467,8 @@ def axpy_asyncdimm(f, input_size):
             if len(nma_inst_list) >= MAX_INST:
                 print(f"Error: NMAInst count ({len(nma_inst_list)}) exceeds MAX_INST ({MAX_INST})")
                 exit(1)
-            dump_asyncdimm_nma_inst(f, nma_inst_list, ch, rk)
-            asyncdimm_start_nma(f, ch, rk)
+            all_nma_inst_lists.append(nma_inst_list)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
 
 
 def axpby_asyncdimm(f, input_size):
@@ -2912,6 +3483,7 @@ def axpby_asyncdimm(f, input_size):
     print(f"  AsyncDIMM AXPBY: size={input_size}, iteration={iteration}, "
           f"working_bg={num_working_bg}, opsize={opsize}, iter_per_bk={iterations_per_bk}")
 
+    all_nma_inst_lists = []
     for ch in range(ASYNCDIMM_NUM_CHANNEL):
         for rk in range(ASYNCDIMM_NUM_RANK):
             nma_inst_list = []
@@ -2939,8 +3511,8 @@ def axpby_asyncdimm(f, input_size):
             if len(nma_inst_list) >= MAX_INST:
                 print(f"Error: NMAInst count ({len(nma_inst_list)}) exceeds MAX_INST ({MAX_INST})")
                 exit(1)
-            dump_asyncdimm_nma_inst(f, nma_inst_list, ch, rk)
-            asyncdimm_start_nma(f, ch, rk)
+            all_nma_inst_lists.append(nma_inst_list)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
 
 
 def axpbypcz_asyncdimm(f, input_size):
@@ -2955,6 +3527,7 @@ def axpbypcz_asyncdimm(f, input_size):
     print(f"  AsyncDIMM AXPBYPCZ: size={input_size}, iteration={iteration}, "
           f"working_bg={num_working_bg}, opsize={opsize}, iter_per_bk={iterations_per_bk}")
 
+    all_nma_inst_lists = []
     for ch in range(ASYNCDIMM_NUM_CHANNEL):
         for rk in range(ASYNCDIMM_NUM_RANK):
             nma_inst_list = []
@@ -2987,8 +3560,8 @@ def axpbypcz_asyncdimm(f, input_size):
             if len(nma_inst_list) >= MAX_INST:
                 print(f"Error: NMAInst count ({len(nma_inst_list)}) exceeds MAX_INST ({MAX_INST})")
                 exit(1)
-            dump_asyncdimm_nma_inst(f, nma_inst_list, ch, rk)
-            asyncdimm_start_nma(f, ch, rk)
+            all_nma_inst_lists.append(nma_inst_list)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
 
 
 def xmy_asyncdimm(f, input_size):
@@ -3003,6 +3576,7 @@ def xmy_asyncdimm(f, input_size):
     print(f"  AsyncDIMM XMY: size={input_size}, iteration={iteration}, "
           f"working_bg={num_working_bg}, opsize={opsize}, iter_per_bk={iterations_per_bk}")
 
+    all_nma_inst_lists = []
     for ch in range(ASYNCDIMM_NUM_CHANNEL):
         for rk in range(ASYNCDIMM_NUM_RANK):
             nma_inst_list = []
@@ -3030,8 +3604,8 @@ def xmy_asyncdimm(f, input_size):
             if len(nma_inst_list) >= MAX_INST:
                 print(f"Error: NMAInst count ({len(nma_inst_list)}) exceeds MAX_INST ({MAX_INST})")
                 exit(1)
-            dump_asyncdimm_nma_inst(f, nma_inst_list, ch, rk)
-            asyncdimm_start_nma(f, ch, rk)
+            all_nma_inst_lists.append(nma_inst_list)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
 
 
 def dot_asyncdimm(f, input_size):
@@ -3046,6 +3620,7 @@ def dot_asyncdimm(f, input_size):
     print(f"  AsyncDIMM DOT: size={input_size}, iteration={iteration}, "
           f"working_bg={num_working_bg}, opsize={opsize}, iter_per_bk={iterations_per_bk}")
 
+    all_nma_inst_lists = []
     for ch in range(ASYNCDIMM_NUM_CHANNEL):
         for rk in range(ASYNCDIMM_NUM_RANK):
             nma_inst_list = []
@@ -3076,8 +3651,8 @@ def dot_asyncdimm(f, input_size):
             if len(nma_inst_list) >= MAX_INST:
                 print(f"Error: NMAInst count ({len(nma_inst_list)}) exceeds MAX_INST ({MAX_INST})")
                 exit(1)
-            dump_asyncdimm_nma_inst(f, nma_inst_list, ch, rk)
-            asyncdimm_start_nma(f, ch, rk)
+            all_nma_inst_lists.append(nma_inst_list)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
 
 
 def gemv_asyncdimm(f, input_size):
@@ -3202,6 +3777,7 @@ def gemv_asyncdimm(f, input_size):
         mac_iters_per_bk = 1
         num_banks = n_mac_iterations  # Use fewer banks for MAC phase
 
+    all_nma_inst_lists = []
     for ch in range(ASYNCDIMM_NUM_CHANNEL):
         for rk in range(ASYNCDIMM_NUM_RANK):
             nma_inst_list = []
@@ -3229,8 +3805,10 @@ def gemv_asyncdimm(f, input_size):
                 if iters_this_bk == 0: continue
                 jump_mac = len(nma_inst_list)
                 for bg in range(n_bg):
+                    # MAC bk FIXED to ndp_bk (=ASYNCDIMM_NDP_TARGET_BK=3): all MAC
+                    # matrix reads target bank 3 (bk_phase no longer used as bank).
                     nma_inst_list.append(
-                        nma_inst(ndp_inst_opcode["MAC"], opsize, bg, bk_phase, 0, 0, 1))
+                        nma_inst(ndp_inst_opcode["MAC"], opsize, bg, ndp_bk, 0, 0, 1))
                 nma_inst_list.append(
                     nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
                 nma_inst_list.append(nma_inst_inc_base(1, 1))
@@ -3255,8 +3833,9 @@ def gemv_asyncdimm(f, input_size):
                     if iters_this_bk == 0: continue
                     jump_mac2 = len(nma_inst_list)
                     for bg in range(n_bg):
+                        # MAC bk FIXED to ndp_bk (=ASYNCDIMM_NDP_TARGET_BK=3).
                         nma_inst_list.append(
-                            nma_inst(ndp_inst_opcode["MAC"], opsize, bg, bk_phase, 0, 0, 1))
+                            nma_inst(ndp_inst_opcode["MAC"], opsize, bg, ndp_bk, 0, 0, 1))
                     nma_inst_list.append(
                         nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
                     nma_inst_list.append(nma_inst_inc_base(1, 1))
@@ -3319,8 +3898,242 @@ def gemv_asyncdimm(f, input_size):
                 print(f"Error: NMAInst count ({len(nma_inst_list)}) exceeds MAX_INST ({MAX_INST})")
                 exit(1)
 
-            dump_asyncdimm_nma_inst(f, nma_inst_list, ch, rk)
-            asyncdimm_start_nma(f, ch, rk)
+            all_nma_inst_lists.append(nma_inst_list)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
+
+
+def gemv_asyncdimm_intv(f, input_size):
+    '''
+    AsyncDIMM GEMV (BANK-INTERLEAVED variant of gemv_asyncdimm).
+
+    Identical tiling/parameters and total MAC work as gemv_asyncdimm, but the
+    MAC matrix reads rotate the bank per row-tile (bk = tile % num_banks),
+    DBX-style, instead of processing one bank fully at a time (phased).
+    Compaction is preserved by emitting one num_banks-wide super-block (one
+    tile per bank, advancing the matrix row between banks) and LOOPing it.
+
+    Effect: at any instant the NMA has reads outstanding across all banks
+    (1 BARRIER per num_banks tiles, vs 1 per tile in the phased version) ->
+    higher bank-level parallelism. Matrix layout is round-robin (row 3000+t ->
+    bank t % num_banks); matrix data is read-only/timing-only so layout is implicit.
+
+    Base registers: id=0 vector(row1000), id=1 matrix(row3000), id=2 result(row7000)
+    '''
+    row_size = 4096
+    n_bg = 8
+    max_p_vec_size = 8192
+    n_per_acc = 32
+    max_opsize = 127
+    opsize = max_opsize
+    ndp_bk = ASYNCDIMM_NDP_TARGET_BK  # unused for MAC here (interleaved); kept for parity
+
+    vec_size = int(mat_input_size_byte_list[input_size] / 2)
+
+    # Partial vector sizing
+    if max_p_vec_size > vec_size:
+        p_vec_size = vec_size
+        col_tile = 1
+        if row_size > vec_size:
+            row_vec_ratio = int(row_size / vec_size)
+            opsize = int((opsize + 1) / row_vec_ratio) - 1
+    else:
+        p_vec_size = max_p_vec_size
+        col_tile = int(vec_size / p_vec_size)
+
+    if row_size > p_vec_size:
+        n_row_p_vec = 1
+    else:
+        n_row_p_vec = int(p_vec_size / row_size)
+
+    n_tile_row = n_bg * ASYNCDIMM_NUM_CHANNEL * ASYNCDIMM_NUM_RANK
+
+    tmp0 = n_row_p_vec * n_bg
+    if col_tile > 1:
+        tmp0 = tmp0 * 2
+    tmp1 = int(1024 / tmp0)
+    if tmp1 >= 256:
+        n_tile_block_row = 256
+    elif tmp1 >= 128:
+        n_tile_block_row = 128
+    elif tmp1 >= 64:
+        n_tile_block_row = 64
+    elif tmp1 >= 32:
+        n_tile_block_row = 32
+    elif tmp1 >= 16:
+        n_tile_block_row = 16
+    elif tmp1 >= 8:
+        n_tile_block_row = 8
+    elif tmp1 >= 4:
+        n_tile_block_row = 4
+    elif tmp1 >= 2:
+        n_tile_block_row = 2
+    elif tmp1 >= 1:
+        n_tile_block_row = 1
+    else:
+        print("Error: too small n_tile_block_row")
+        exit(1)
+
+    if col_tile > 1:
+        tmp2 = n_tile_block_row * n_row_p_vec * n_bg * 2
+    else:
+        tmp2 = n_tile_block_row * n_row_p_vec * n_bg
+    if tmp2 > 1000:
+        n_tile_block_row = int(n_tile_block_row / 2)
+
+    iteration_tile_block = int(vec_size / (n_tile_block_row * n_tile_row))
+    if iteration_tile_block == 0:
+        n_tile_block_row = int(vec_size / n_tile_row)
+        iteration_tile_block = int(vec_size / (n_tile_block_row * n_tile_row))
+
+    n_partial_y = n_tile_block_row * n_bg
+    post_n_it = int(n_partial_y / (max_opsize + 1))
+    opsize_v_rec = max_opsize
+    opsize_s_rec = max_opsize
+    opsize_wbd = int(n_partial_y / n_per_acc)
+
+    print(f"  AsyncDIMM GEMV (INTERLEAVED): size={input_size}, vec_size={vec_size}")
+    print(f"    opsize={opsize}, p_vec_size={p_vec_size}, col_tile={col_tile}")
+    print(f"    n_row_p_vec={n_row_p_vec}, n_tile_block_row={n_tile_block_row}")
+    print(f"    iteration_tile_block={iteration_tile_block}, post_n_it={post_n_it}")
+    print(f"    opsize_wbd={opsize_wbd}")
+
+    n_mac_iterations = n_tile_block_row * n_row_p_vec
+
+    # Write DRAM (Vector Data) — BK=0
+    num_banks = ASYNCDIMM_NUM_BANK
+    n_wr_dram_row = int(vec_size / row_size)
+    if n_wr_dram_row == 0:
+        n_wr_dram_row = 1
+    print(f"    Writing vector data to DRAM: {n_wr_dram_row} rows × {ASYNCDIMM_NUM_COL} cols × {ASYNCDIMM_NUM_CHANNEL} ch × {ASYNCDIMM_NUM_RANK} rk × {n_row_p_vec} bg")
+    for ro in range(n_wr_dram_row):
+        for co in range(ASYNCDIMM_NUM_COL):
+            for ch in range(ASYNCDIMM_NUM_CHANNEL):
+                for rk in range(ASYNCDIMM_NUM_RANK):
+                    for bg in range(n_row_p_vec):
+                        addr = encode_asyncdimm_address(ch, rk, bg, 0, 1000 + ro, co)
+                        write_normal_trace(f, 'ST', addr)
+
+    # For MAC phase the bank rotates; clamp super-block width to available tiles.
+    if n_mac_iterations < num_banks:
+        num_banks = n_mac_iterations
+
+    def emit_interleaved_mac(lst):
+        """Emit n_mac_iterations row-tiles, bk = tile % num_banks (interleaved),
+        as a num_banks-wide super-block + LOOP, plus a remainder block."""
+        rounds = n_mac_iterations // num_banks
+        rem    = n_mac_iterations % num_banks
+        if rounds > 0:
+            jump_mac = len(lst)
+            for bk in range(num_banks):            # one tile per bank, rotating
+                for bg in range(n_bg):
+                    lst.append(nma_inst(ndp_inst_opcode["MAC"], opsize, bg, bk, 0, 0, 1))
+                lst.append(nma_inst_inc_base(1, 1))   # next matrix row tile
+            lst.append(nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+            if rounds > 1:
+                lst.append(nma_inst_loop(rounds - 1, jump_mac))
+        for bk in range(rem):                      # leftover tiles
+            for bg in range(n_bg):
+                lst.append(nma_inst(ndp_inst_opcode["MAC"], opsize, bg, bk, 0, 0, 1))
+            lst.append(nma_inst_inc_base(1, 1))
+        if rem > 0:
+            lst.append(nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+
+    all_nma_inst_lists = []
+    for ch in range(ASYNCDIMM_NUM_CHANNEL):
+        for rk in range(ASYNCDIMM_NUM_RANK):
+            nma_inst_list = []
+
+            nma_inst_list.append(nma_inst_set_base(1, 3000))  # matrix base
+            nma_inst_list.append(nma_inst_set_base(2, 7000))  # result base
+
+            if col_tile > 1:
+                jump_outer = len(nma_inst_list)
+                nma_inst_list.append(nma_inst_set_base(0, 1000))
+            else:
+                nma_inst_list.append(nma_inst_set_base(0, 1000))
+                jump_outer = len(nma_inst_list)
+
+            # Load partial vector (BK=0)
+            for bg in range(n_row_p_vec):
+                nma_inst_list.append(
+                    nma_inst(ndp_inst_opcode["LOAD"], opsize, bg, 0, 0, 0, 0))
+            nma_inst_list.append(
+                nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+
+            # MAC — INTERLEAVED across banks
+            emit_interleaved_mac(nma_inst_list)
+
+            # Column tile inner loop (col_tile > 1)
+            if col_tile > 1:
+                jump_col = len(nma_inst_list)
+                nma_inst_list.append(nma_inst_inc_base(0, n_row_p_vec))
+
+                for bg in range(n_row_p_vec):
+                    nma_inst_list.append(
+                        nma_inst(ndp_inst_opcode["LOAD"], opsize, bg, 0, 0, 0, 0))
+                nma_inst_list.append(
+                    nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+
+                # MAC for col tile — INTERLEAVED
+                emit_interleaved_mac(nma_inst_list)
+
+                if col_tile > 2:
+                    nma_inst_list.append(
+                        nma_inst_loop(col_tile - 2, jump_col))
+
+            # Final barrier before reduction
+            nma_inst_list.append(
+                nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+
+            # Reduction: T_ADD (partial sum vector reduction)
+            if post_n_it // n_bg > 0:
+                for _ in range(post_n_it // n_bg):
+                    for bg in range(n_bg):
+                        nma_inst_list.append(
+                            nma_inst(ndp_inst_opcode["T_ADD"], opsize_v_rec, bg, 0, 0, 0, 0))
+                    nma_inst_list.append(
+                        nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+            if post_n_it % n_bg != 0:
+                for bg in range(post_n_it % n_bg):
+                    nma_inst_list.append(
+                        nma_inst(ndp_inst_opcode["T_ADD"], opsize_v_rec, bg, 0, 0, 0, 0))
+                nma_inst_list.append(
+                    nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+
+            # Reduction: T_S_RED (scalar reduction)
+            if post_n_it // n_bg > 0:
+                for _ in range(post_n_it // n_bg):
+                    for bg in range(n_bg):
+                        nma_inst_list.append(
+                            nma_inst(ndp_inst_opcode["T_S_RED"], opsize_s_rec, bg, 0, 0, 0, 0))
+                    nma_inst_list.append(
+                        nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+            if post_n_it % n_bg != 0:
+                for bg in range(post_n_it % n_bg):
+                    nma_inst_list.append(
+                        nma_inst(ndp_inst_opcode["T_S_RED"], opsize_s_rec, bg, 0, 0, 0, 0))
+                nma_inst_list.append(
+                    nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+
+            # WBD result
+            nma_inst_list.append(
+                nma_inst(ndp_inst_opcode["WBD"], opsize_wbd, 0, 0, 0, 0, 2))
+
+            # Outer loop
+            if iteration_tile_block > 1:
+                nma_inst_list.append(nma_inst_inc_base(2, 1))
+                nma_inst_list.append(
+                    nma_inst_loop(iteration_tile_block - 1, jump_outer))
+
+            nma_inst_list.append(
+                nma_inst(ndp_inst_opcode["EXIT"], 0, 0, 0, 0, 0, 0))
+
+            if len(nma_inst_list) >= MAX_INST:
+                print(f"Error: NMAInst count ({len(nma_inst_list)}) exceeds MAX_INST ({MAX_INST})")
+                exit(1)
+
+            all_nma_inst_lists.append(nma_inst_list)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
 
 
 def generate_trace(workload, size, output_path='', pch=True, is_ndp_ops=True, scaling_factor=-1, num_dimm=1):
@@ -3427,16 +4240,104 @@ def generate_trace(workload, size, output_path='', pch=True, is_ndp_ops=True, sc
 
     print(f"-> Generated memory traces in '{file_name}'.")
 
-def generate_asyncdimm_trace(workload, size, output_path=''):
-    """Generate trace for AsyncDIMM NMA workload (base DDR5, rank-level NMA MC)."""
-    asyncdimm_workloads = {"COPY", "AXPY", "AXPBY", "AXPBYPCZ", "XMY", "DOT", "GEMV"}
+def ivf_scan_fp16_asyncdimm(f, dataset_label, num_dimm=1):
+    '''
+    AsyncDIMM FP16 IVF Scan — NMA port of ivf_scan_fp16_pch (fused SUB_MUL_S_RED).
+
+    Mirrors the DBX FP16 IVF (squared-L2 to ~sqrt(N) inverted-list vectors) but on the
+    AsyncDIMM NMA model: ONE unified NMAInst stream per NMA unit (channel × rank), no
+    SELF_EXEC (NMA MC always self-executes), BARRIER between phases. num_units scales as
+    ASYNCDIMM_NUM_CHANNEL × ASYNCDIMM_NUM_RANK = 8 × num_dimm (same as DBX num_pch).
+
+    WORK-CONSERVING across DIMM (same as DBX): each unit scans EXACTLY vec/unit vectors —
+    full 128-vec rows (opsize 127/31) + one partial row (opsize n-1 / n//4-1), no over-read.
+
+    Per iteration (1 col/BG per FP16 vector, X from DRAM, query Y from VMA):
+        SUB_MUL_S_RED bg (id=1, reads X)  → BARRIER → T_ADD×3 (cross-BG, VMA) → BARRIER
+    Batched WBD (id=2) flushes `citers` cols/BG after each chunk's inner loop.
+    '''
+    # DIMM scaling
+    config_asyncdimm_dimm(num_dimm)
+    N = ivf_dataset_N[dataset_label]
+    nlist = round(math.sqrt(N))
+    list_size = round(N / nlist)
+    num_units = ASYNCDIMM_NUM_CHANNEL * ASYNCDIMM_NUM_RANK   # 8 × num_dimm
+
+    total_vectors  = IVF_NPROBE * list_size
+    vectors_per_u  = math.ceil(total_vectors / num_units)
+
+    bk        = ASYNCDIMM_NDP_TARGET_BK
+    n_pv_grp  = IVF_NUM_PV_GROUPS
+    op_smsr   = IVF_FP16_OPSIZE_SMSR                  # 127 (full row)
+    op_tadd   = IVF_FP16_OPSIZE_TADD                  # 31
+
+    VPL         = IVF_FP16_L2_PER_LOOP                # 128 vec/full row
+    n_full_rows = vectors_per_u // VPL
+    rem_vecs    = vectors_per_u %  VPL
+
+    def _opsizes(n_vec):
+        return n_vec - 1, max(0, n_vec // 4 - 1)
+
+    P         = IVF_FP16_P_LOOP_MAX
+    num_full  = n_full_rows // P
+    remainder = n_full_rows %  P
+    chunks    = [P] * num_full + ([remainder] if remainder else [])
+
+    print(f"  IVF Scan FP16 AsyncDIMM {dataset_label}: N={N}, list_size={list_size}, "
+          f"num_units={num_units}, vec/unit={vectors_per_u}, "
+          f"full_rows={n_full_rows}(chunks={chunks}), partial_vecs={rem_vecs}"
+          + (f" [partial op_smsr={rem_vecs-1}, op_tadd={max(0, rem_vecs//4-1)}]" if rem_vecs else ""))
+
+    LIST_ROW, OUT_ROW = 5000, 7000
+
+    all_nma_inst_lists = []
+    for ch in range(ASYNCDIMM_NUM_CHANNEL):
+        for rk in range(ASYNCDIMM_NUM_RANK):
+            il = []
+            il.append(nma_inst_set_base(1, LIST_ROW))     # list-vector base (X)
+            il.append(nma_inst_set_base(2, OUT_ROW))      # output base
+            def _emit_chunk(citers, os, ot):
+                jump = len(il)
+                for bg in range(n_pv_grp):                # SUB_MUL_S_RED reads X from DRAM
+                    il.append(nma_inst(ndp_inst_opcode["SUB_MUL_S_RED"], os, bg, bk, 0, 0, 1))
+                il.append(nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+                il.append(nma_inst(ndp_inst_opcode["T_ADD"], ot, 0, bk, 0, 0, 2))   # BG0 += BG1
+                il.append(nma_inst(ndp_inst_opcode["T_ADD"], ot, 2, bk, 0, 0, 2))   # BG2 += BG3
+                il.append(nma_inst(ndp_inst_opcode["BARRIER"], 0, 0, 0, 0, 0, 0))
+                il.append(nma_inst(ndp_inst_opcode["T_ADD"], ot, 0, bk, 0, 0, 2))   # BG0 += BG2 = final
+                if citers > 1:
+                    il.append(nma_inst_inc_base(1, 1))    # next list row
+                    il.append(nma_inst_loop(citers - 1, jump))
+                wbd_op = IVF_FP16_WBD_COL_PER_LOOP * citers - 1
+                for bg in range(n_pv_grp):                # batched write-back of distances
+                    il.append(nma_inst(ndp_inst_opcode["WBD"], wbd_op, bg, bk, 0, 0, 2))
+                il.append(nma_inst_inc_base(2, 1))        # next output row
+            for c in chunks:
+                _emit_chunk(c, op_smsr, op_tadd)
+            if rem_vecs:                                  # work-conserving partial row
+                os_p, ot_p = _opsizes(rem_vecs)
+                _emit_chunk(1, os_p, ot_p)
+            il.append(nma_inst(ndp_inst_opcode["EXIT"], 0, 0, 0, 0, 0, 0))
+            if len(il) >= MAX_INST:
+                print(f"Error: NMAInst count ({len(il)}) exceeds MAX_INST ({MAX_INST})")
+                exit(1)
+            all_nma_inst_lists.append(il)
+    dump_asyncdimm_nma_inst_interleaved(f, all_nma_inst_lists)
+
+
+def generate_asyncdimm_trace(workload, size, output_path='', num_dimm=1):
+    """Generate trace for AsyncDIMM NMA workload (base DDR5, rank-level NMA MC).
+
+    num_dimm scales the channel count (2 CH/DIMM); fixed total-data model
+    distributes the same total work across the larger NMA-unit pool."""
+    asyncdimm_workloads = {"COPY", "AXPY", "AXPBY", "AXPBYPCZ", "XMY", "DOT", "GEMV", "GEMV_INTV"}
 
     if workload not in asyncdimm_workloads:
         print(f"Error: AsyncDIMM workload '{workload}' not implemented. Available: {asyncdimm_workloads}")
         return
 
-    # GEMV uses mat_input_size_list; others use input_size_list
-    if workload == "GEMV":
+    # GEMV / GEMV_INTV use mat_input_size_list; others use input_size_list
+    if workload in ("GEMV", "GEMV_INTV"):
         if size not in mat_input_size_list:
             print(f"Error: Invalid GEMV size '{size}'")
             return
@@ -3445,7 +4346,12 @@ def generate_asyncdimm_trace(workload, size, output_path=''):
             print(f"Error: Invalid size '{size}'")
             return
 
-    file_name = f"asyncdimm_nma_{size}_{workload}.txt"
+    # Configure channel count for the requested DIMM count
+    config_asyncdimm_dimm(num_dimm)
+
+    # DIMM tag: only added when num_dimm > 1 (backward compatible)
+    dimm_tag = f"_d{num_dimm}" if num_dimm > 1 else ""
+    file_name = f"asyncdimm_nma{dimm_tag}_{size}_{workload}.txt"
     file_name = output_path + "/" + file_name
 
     workload_funcs = {
@@ -3456,6 +4362,7 @@ def generate_asyncdimm_trace(workload, size, output_path=''):
         "XMY":      xmy_asyncdimm,
         "DOT":      dot_asyncdimm,
         "GEMV":     gemv_asyncdimm,
+        "GEMV_INTV": gemv_asyncdimm_intv,
     }
 
     with open(file_name, 'w') as f:
@@ -3479,6 +4386,120 @@ def generate_sls_trace(sls_config_name, output_path=''):
     print(f"-> Generated SLS trace in '{file_name}'.")
 
 
+def generate_ivf_trace(dataset_label, output_path=''):
+    """Generate DBX-DIMM IVF Scan trace for a dataset size (1M/10M/100M/1B), x4, 1 DIMM."""
+    if dataset_label not in ivf_dataset_list:
+        print(f"Error: Invalid IVF dataset '{dataset_label}'. Available: {ivf_dataset_list}")
+        return
+    config_scale_factor(1)   # x4, 1-DIMM baseline (FP32 in DRAM)
+    file_name = output_path + "/" + f"ivf_scan_{dataset_label}.txt"
+    with open(file_name, 'w') as f:
+        ivf_scan_pch(f, dataset_label)
+    print(f"-> Generated IVF Scan trace in '{file_name}'.")
+
+
+def generate_ivf_trace_fp16(dataset_label, output_path='', num_dimm=1, scaling_factor=1):
+    """Generate DBX-DIMM FP16 IVF Scan trace (fused SUB_MUL_S_RED) for a dataset size.
+
+    num_dimm scales the channel count (2 CH/DIMM); the fixed inverted list is spread across
+    more PCH units, shrinking per-PCH inner_iters. dimm_tag (_dN) added when num_dimm>1.
+    scaling_factor 1/2/4 = DBX device width x4/x8/x16 (NDP_ACC_GRA 1/2/4): wider device packs
+    more FP16 per column access -> op_smsr/op_tadd scale down (fewer/wider NDP reads, same data).
+    Device tag: x4 keeps the legacy untagged name; x8/x16 get '_x8'/'_x16'."""
+    if dataset_label not in ivf_dataset_list:
+        print(f"Error: Invalid IVF dataset '{dataset_label}'. Available: {ivf_dataset_list}")
+        return
+    if scaling_factor not in (1, 2, 4):
+        print(f"Error: scaling_factor must be 1(x4)/2(x8)/4(x16), got {scaling_factor}")
+        return
+    global NUM_DIMM
+    NUM_DIMM = num_dimm
+    config_scale_factor(scaling_factor)   # x4/x8/x16 -> NDP_ACC_GRA + NUM_CHANNEL = 2*num_dimm
+    dev_tag  = {1: "", 2: "_x8", 4: "_x16"}[scaling_factor]
+    dimm_tag = f"_d{num_dimm}" if num_dimm > 1 else ""
+    file_name = output_path + "/" + f"ivf_scan_fp16{dev_tag}{dimm_tag}_{dataset_label}.txt"
+    with open(file_name, 'w') as f:
+        ivf_scan_fp16_pch(f, dataset_label, num_dimm)
+    print(f"-> Generated IVF Scan FP16 trace (x{4*scaling_factor}) in '{file_name}'.")
+
+
+def generate_ivf_trace_fp16_asyncdimm(dataset_label, output_path='', num_dimm=1):
+    """Generate AsyncDIMM FP16 IVF Scan trace (NMA SUB_MUL_S_RED), DIMM-scaled & work-conserving.
+    dimm_tag (_dN) added when num_dimm>1; channel count = 2 CH/DIMM × num_dimm."""
+    if dataset_label not in ivf_dataset_list:
+        print(f"Error: Invalid IVF dataset '{dataset_label}'. Available: {ivf_dataset_list}")
+        return
+    dimm_tag = f"_d{num_dimm}" if num_dimm > 1 else ""
+    file_name = output_path + "/" + f"ivf_scan_fp16_asyncdimm{dimm_tag}_{dataset_label}.txt"
+    with open(file_name, 'w') as f:
+        ivf_scan_fp16_asyncdimm(f, dataset_label, num_dimm)
+    print(f"-> Generated AsyncDIMM IVF Scan FP16 trace in '{file_name}'.")
+
+
+# -------------------------------------------------------------------------
+#  IVF FP16 BASELINE / DBX_T scan trace  (conventional CPU scan, NO offload)
+#
+#  The host CPU streams EVERY scanned vector from DRAM, computes the L2 distance,
+#  and writes the per-vector result back to DRAM. Unlike the NDP/NMA traces this is
+#  plain LD/ST host traffic (served by the GenericDRAM host path, or the DDR5-pCH
+#  host path for DBX_T). Used as:
+#    - Baseline : GenericDRAM  (GEN_PCH_NORMAL_MODE=False)  — standard DDR5
+#    - DBX_T     : DDR5-pCH     (GEN_PCH_NORMAL_MODE=True)   — DBX-DIMM org, host scan
+#
+#  nprobe is BAKED INTO the trace: it reads nprobe×list_size vectors as ONE
+#  contiguous sweep (the 32 probed lists are concatenated, NOT a 32× repeat).
+#  Sized by dataset (list_size≈sqrt(N)) and laid out across all 2×num_dimm channels
+#  (more DIMMs -> the fixed read set spreads over more channels = more host BLP).
+# -------------------------------------------------------------------------
+def ivf_scan_fp16_baseline(f, dataset_label, num_dimm=1, nprobe=IVF_NPROBE_EVAL):
+    N         = ivf_dataset_N[dataset_label]
+    nlist     = round(math.sqrt(N))
+    list_size = round(N / nlist)                       # ~sqrt(N) vectors per inverted list
+    total_vectors = nprobe * list_size                 # 32 probed lists concatenated
+    # FP16 vector = 256 B = 4 cache lines (64 B); read X for every scanned vector.
+    vec_bytes      = IVF_VEC_BYTES // 2                 # 256 B (FP16) vs 512 B (FP32)
+    lines_per_vec  = vec_bytes // 64                    # 4
+    num_rd = total_vectors * lines_per_vec             # all-vector reads (size-fixed; dimm only spreads)
+    # Write back one FP16 L2-distance per vector (2 B), packed 32/cache-line.
+    num_wr = max(1, math.ceil(total_vectors * 2 / 64))
+    IVF_BASE_RD_ROW, IVF_BASE_WR_ROW = 5000, 7000
+    print(f"[IVF-BASELINE{'(pch)' if GEN_PCH_NORMAL_MODE else ''}] {dataset_label} d{num_dimm}: "
+          f"nprobe={nprobe}, list_size={list_size}, vectors={total_vectors}, "
+          f"RD={num_rd} lines ({num_rd*64/1e6:.1f} MB), WR={num_wr} lines")
+    if GEN_PCH_NORMAL_MODE:                            # DBX_T (DDR5-pCH host path)
+        gen_normal_req_from_row_pch(f, IVF_BASE_RD_ROW, num_rd, 'LD')
+        gen_normal_req_from_row_pch(f, IVF_BASE_WR_ROW, num_wr, 'ST')
+    else:                                              # Baseline (GenericDRAM)
+        gen_normal_req_from_row(f, IVF_BASE_RD_ROW, num_rd, 'LD')
+        gen_normal_req_from_row(f, IVF_BASE_WR_ROW, num_wr, 'ST')
+
+
+def generate_ivf_baseline_trace(dataset_label, output_path='', num_dimm=1, pch=False, nprobe=IVF_NPROBE_EVAL):
+    """Generate the IVF FP16 baseline/DBX_T CPU scan trace (read-all + write-back).
+    pch=False -> Baseline (GenericDRAM);  pch=True -> DBX_T (DDR5-pCH host path).
+    num_dimm scales NUM_CHANNEL (=2×num_dimm); nprobe (=32) is baked into the trace."""
+    if dataset_label not in ivf_dataset_list:
+        print(f"Error: Invalid IVF dataset '{dataset_label}'. Available: {ivf_dataset_list}")
+        return
+    global NUM_DIMM, GEN_PCH_NORMAL_MODE
+    NUM_DIMM = num_dimm
+    config_scale_factor(1)                              # x4 device + NUM_CHANNEL = 2*num_dimm + NORMAL dims
+    GEN_PCH_NORMAL_MODE = pch
+    dimm_tag = f"_d{num_dimm}" if num_dimm > 1 else ""
+    tag = "dbxt" if pch else "baseline"                 # DBX_T (pch) vs Baseline (generic)
+    file_name = output_path + "/" + f"ivf_scan_fp16_{tag}{dimm_tag}_{dataset_label}.txt"
+    with open(file_name, 'w') as f:
+        ivf_scan_fp16_baseline(f, dataset_label, num_dimm, nprobe)
+    print(f"-> Generated IVF {'DBX_T' if pch else 'Baseline'} scan trace in '{file_name}'.")
+
+
+def _worker_ivf_fp16_baseline_trace(args):
+    """Worker — IVF FP16 baseline/DBX_T scan trace.
+    args: (dataset_label, output_path, num_dimm, pch)."""
+    dataset_label, output_path, num_dimm, pch = args
+    generate_ivf_baseline_trace(dataset_label, output_path, num_dimm, pch)
+
+
 def crete_folder(folder_path):
     if not os.path.exists(folder_path):
         os.mkdir(folder_path)
@@ -3489,9 +4510,14 @@ def _worker_generate_trace(args):
     generate_trace(workload, size, output_path, pch, is_ndp_ops, scaling_factor, num_dimm)
 
 def _worker_asyncdimm_trace(args):
-    """Worker for ProcessPoolExecutor — AsyncDIMM trace generation."""
-    workload, size, output_path = args
-    generate_asyncdimm_trace(workload, size, output_path)
+    """Worker for ProcessPoolExecutor — AsyncDIMM trace generation.
+    args: (workload, size, output_path) or (workload, size, output_path, num_dimm)."""
+    if len(args) == 4:
+        workload, size, output_path, num_dimm = args
+    else:
+        workload, size, output_path = args
+        num_dimm = 1
+    generate_asyncdimm_trace(workload, size, output_path, num_dimm)
 
 def _worker_sls_trace(args):
     """Worker for ProcessPoolExecutor — SLS trace generation."""
@@ -3502,6 +4528,32 @@ def _worker_sls_pch_trace(args):
     """Worker for ProcessPoolExecutor — SLS DBX trace generation."""
     sls_cfg, output_path = args
     generate_sls_pch_trace(sls_cfg, output_path)
+
+def _worker_ivf_trace(args):
+    """Worker for ProcessPoolExecutor — IVF Scan trace generation."""
+    dataset_label, output_path = args
+    generate_ivf_trace(dataset_label, output_path)
+
+def _worker_ivf_fp16_trace(args):
+    """Worker for ProcessPoolExecutor — FP16 IVF Scan trace generation.
+    args: (dataset_label, output_path) or (dataset_label, output_path, num_dimm)."""
+    if len(args) == 3:
+        dataset_label, output_path, num_dimm = args
+    else:
+        dataset_label, output_path = args
+        num_dimm = 1
+    generate_ivf_trace_fp16(dataset_label, output_path, num_dimm)
+
+
+def _worker_ivf_fp16_asyncdimm_trace(args):
+    """Worker — AsyncDIMM FP16 IVF Scan trace.
+    args: (dataset_label, output_path) or (dataset_label, output_path, num_dimm)."""
+    if len(args) == 3:
+        dataset_label, output_path, num_dimm = args
+    else:
+        dataset_label, output_path = args
+        num_dimm = 1
+    generate_ivf_trace_fp16_asyncdimm(dataset_label, output_path, num_dimm)
 
 
 if __name__ == '__main__':
@@ -3526,11 +4578,13 @@ if __name__ == '__main__':
     MAX_WORKERS = args.workers
     root_path = args.output
 
-    GEN_EXP1_BASE_STANDALONE   = True
-    GEN_EXP2_SCALING_DRAM      = True
-    GEN_EXP3_SCALING_DIMM      = True
+    GEN_EXP1_BASE_STANDALONE   = False
+    GEN_EXP2_SCALING_DRAM      = False
+    GEN_EXP3_SCALING_DIMM      = False
     GEN_SLS_BASELINE           = False
     GEN_SLS_DBX                = False
+    GEN_IVF_SCAN               = True
+    GEN_IVF_SCAN_FP16          = True
 
     print(f"  Workers: {MAX_WORKERS}")
     print(f"  Output:  {root_path}/")
@@ -3630,22 +4684,47 @@ if __name__ == '__main__':
 
     # Exp3
     if GEN_EXP3_SCALING_DIMM:
-        exp3_root    = root_path + "/exp3_scaling_dimm"
-        exp3_pch_ndp = exp3_root + "/pch_ndp"
+        exp3_root      = root_path + "/exp3_scaling_dimm"
+        exp3_pch_ndp   = exp3_root + "/pch_ndp"
+        exp3_asyncdimm = exp3_root + "/asyncdimm_nma"
         setup_dir(exp3_root)
-        os.makedirs(exp3_pch_ndp, exist_ok=True)
+        for d in [exp3_pch_ndp, exp3_asyncdimm]:
+            os.makedirs(d, exist_ok=True)
         print("\n[Exp3] Scaling DIMMs: x4, 1/2/4/8/16 DIMM")
         dimm_counts = [1, 2, 4, 8, 16]
         trace_tasks = []
+        asyncdimm_tasks = []
         for bench in BLAS_WORKLOADS:
             for size in BLAS_SIZES:
                 for nd in dimm_counts:
                     trace_tasks.append((bench, size, exp3_pch_ndp, True, True, 1, nd))
+                    asyncdimm_tasks.append((bench, size, exp3_asyncdimm, nd))
         for size in GEMV_SIZES:
             for nd in dimm_counts:
                 trace_tasks.append(("GEMV", size, exp3_pch_ndp, True, True, 1, nd))
-        run_parallel(trace_tasks, _worker_generate_trace, "Exp3")
+                asyncdimm_tasks.append(("GEMV", size, exp3_asyncdimm, nd))
+        run_parallel(trace_tasks, _worker_generate_trace, "Exp3-DBX")
+        run_parallel(asyncdimm_tasks, _worker_asyncdimm_trace, "Exp3-AsyncDIMM")
         print("[Exp3] Done.")
+
+    # IVF Scan
+    if GEN_IVF_SCAN:
+        ivf_root = root_path + "/ivf_scan"
+        setup_dir(ivf_root)
+        print("\n[IVF] IVF Scan: 1M/10M/100M/1B (DBX-DIMM, x4, 1 DIMM)")
+        ivf_tasks = [(ds, ivf_root) for ds in ivf_dataset_list]
+        run_parallel(ivf_tasks, _worker_ivf_trace, "IVF")
+        print("[IVF] Done.")
+
+    # IVF Scan (FP16 input + fused SUB_MUL_S_RED)
+    if GEN_IVF_SCAN_FP16:
+        ivf_fp16_root = root_path + "/ivf_scan_fp16"
+        setup_dir(ivf_fp16_root)
+        ivf_fp16_dimms = [1, 2, 4, 8, 16]
+        print(f"\n[IVF-FP16] IVF Scan FP16 (SUB_MUL_S_RED): 1M/10M/100M/1B (DBX-DIMM, x4, DIMM={ivf_fp16_dimms})")
+        ivf_fp16_tasks = [(ds, ivf_fp16_root, nd) for ds in ivf_dataset_list for nd in ivf_fp16_dimms]
+        run_parallel(ivf_fp16_tasks, _worker_ivf_fp16_trace, "IVF-FP16")
+        print("[IVF-FP16] Done.")
 
     print()
     print("=" * 72)

@@ -12,7 +12,8 @@ Frontend:
   # Core 0: NDP unit with high memory bandwidth
   # core0_trace: "./trace/pch_ndp/pch_ndp_x4_128K_GEMV.txt"
   # core0_trace: "./op1_trace/pch_non_ndp/pch_non_ndp_x4_128K_GEMV.txt"
-  core0_trace: "../spec_trace/403.gcc"
+  core0_trace: "./generated_traces_p5/ivf_scan/ivf_scan_1B.txt"
+  # core0_trace: "./generated_traces_p1/exp1_base_standalone/pch_non_ndp/pch_non_ndp_x4_8K_GEMV.txt" 
   core0_mshr_size: 32  # Large MSHR for high bandwidth
   core0_is_ndp_trace: true
   core0_repeat: 1
@@ -43,7 +44,7 @@ Frontend:
 MemorySystem:
   impl: ndpDRAM
   clock_ratio: 1
-  trace_core_enable: true
+  trace_core_enable: false
   trace_ndp_type: true
   trace_path: "./generated_traces/exp1_base_standalone/pch_ndp/pch_ndp_x4_128K_GEMV.txt"
   # trace_path: "./trace/pch_non_ndp/pch_non_ndp_x4_8K_AXPY.txt"
@@ -84,6 +85,7 @@ MemorySystem:
 
   Controller:
     impl: ndpDRAMCtrl
+    enable_ndp_cas_instrumentation: true
     Scheduler:
       impl: NDPFRFCFS
     RefreshManager:
@@ -103,7 +105,7 @@ MemorySystem:
     ndp_read_low_threshold: 0
     ndp_write_low_threshold: 0
     ndp_req_per_bank: 1
-    m_ndp_row_hit_low_cap: 1
+    m_ndp_row_hit_low_cap: 128
     pre_rw_per_token: 1
     target_ndp_ratio: 2
     prefetch_buffer_size: 8

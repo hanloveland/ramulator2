@@ -371,12 +371,14 @@ class DDR5PCH : public IDRAM, public Implementation {
     {"S_RED"          ,6 }, 
     {"MAC"            ,7 },
     {"SCALE_ADD"      ,8 },
-    {"T_ADD"          ,16 }, 
+    {"SUB_MUL_S_RED"  ,9 },
+    {"T_ADD"          ,16 },
     {"T_MUL"          ,17 }, 
     {"T_V_RED"        ,18 }, 
-    {"T_S_RED"        ,19 }, 
-    {"T_MAC"          ,20 }, 
-    {"WBD"            ,32 }, 
+    {"T_S_RED"        ,19 },
+    {"T_MAC"          ,20 },
+    {"T_MUL_REC"      ,21 },
+    {"WBD"            ,32 },
     {"BARRIER"        ,48 }, 
     {"EXIT"           ,49 },    
     {"SELF_EXEC_ON"   ,50 },    
@@ -606,11 +608,12 @@ class DDR5PCH : public IDRAM, public Implementation {
                 ndp_status_per_pch[pch_idx] == m_ndp_status("self_exec_barrier")) && 
                 ndp_inst_slot_per_pch[pch_idx].size() != 0) {                  
                 // Check whether the opcode is T_*
-                if(ndp_inst_slot_per_pch[pch_idx][0].opcode == m_ndp_inst_op.at("T_ADD") || 
+                if(ndp_inst_slot_per_pch[pch_idx][0].opcode == m_ndp_inst_op.at("T_ADD") ||
                    ndp_inst_slot_per_pch[pch_idx][0].opcode == m_ndp_inst_op.at("T_MUL") ||
                    ndp_inst_slot_per_pch[pch_idx][0].opcode == m_ndp_inst_op.at("T_V_RED") ||
                    ndp_inst_slot_per_pch[pch_idx][0].opcode == m_ndp_inst_op.at("T_S_RED") ||
-                   ndp_inst_slot_per_pch[pch_idx][0].opcode == m_ndp_inst_op.at("T_MAC")) {
+                   ndp_inst_slot_per_pch[pch_idx][0].opcode == m_ndp_inst_op.at("T_MAC") ||
+                   ndp_inst_slot_per_pch[pch_idx][0].opcode == m_ndp_inst_op.at("T_MUL_REC")) {
                   if(ndp_inst_slot_per_pch[pch_idx][0].opsize == ndp_inst_slot_per_pch[pch_idx][0].cnt) {
                     #ifdef PCH_DEBUG
                       if(ndp_inst_hist_per_pch[pch_idx].size() >= max_ndp_inst_hist) {
@@ -1644,7 +1647,8 @@ class DDR5PCH : public IDRAM, public Implementation {
           opcode == m_ndp_inst_op.at("T_MUL") ||
           opcode == m_ndp_inst_op.at("T_V_RED") ||
           opcode == m_ndp_inst_op.at("T_S_RED") ||
-          opcode == m_ndp_inst_op.at("T_MAC")) {
+          opcode == m_ndp_inst_op.at("T_MAC") ||
+          opcode == m_ndp_inst_op.at("T_MUL_REC")) {
         // NDP Self Execution Mode Increase Opsize x 2 (Each Instruction take two cycle)
         opsize = (opsize+1)*2 - 1;
       }
@@ -1694,10 +1698,17 @@ class DDR5PCH : public IDRAM, public Implementation {
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ADD")]    += opsize + 1;
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("MUL")]    += opsize;
       } else if(opcode == m_ndp_inst_op.at("SCALE_ADD")) {
-        // READ - MUL - ADD - WRITE 
+        // READ - MUL - ADD - WRITE
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ACC_BUF")]+= (opsize*2);
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ADD")]    += opsize;
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("MUL")]    += opsize;
+      } else if(opcode == m_ndp_inst_op.at("SUB_MUL_S_RED")) {
+        // READ X (DRAM) - READ Y (VMA) - SUB - MUL(square) - ADDTree (scalar-reduce) - WRITE
+        // Fuses ADD(sub) + MUL(square) + S_RED(reduce): X from DRAM, Y from VMA.
+        ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ACC_BUF")] += (opsize * 3);
+        ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ADD")]     += opsize;
+        ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("MUL")]     += opsize;
+        ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ADDTree")] += opsize;
       } else if(opcode == m_ndp_inst_op.at("T_ADD")) {
         // READ x 2 - ADD - WRITE 
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ACC_BUF")]+= (opsize*3);
@@ -1714,10 +1725,16 @@ class DDR5PCH : public IDRAM, public Implementation {
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ADDTree")]+= opsize;
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("IMPL_EXEC")] += opsize;
       } else if(opcode == m_ndp_inst_op.at("T_MAC")) {
-        // READ - READ - MUL - ADD - WRITE 
+        // READ - READ - MUL - ADD - WRITE
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ACC_BUF")]+= (opsize*3);
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ADD")]    += opsize + 1;
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("MUL")]    += opsize;
+        ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("IMPL_EXEC")] += opsize;
+      } else if(opcode == m_ndp_inst_op.at("T_MUL_REC")) {
+        // READ - MUL - ADDTree - WRITE  (multiply then vector-reduce, VMA-internal)
+        ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ACC_BUF")]+= (opsize * 2);
+        ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("MUL")]    += opsize;
+        ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("ADDTree")]+= opsize;
         ndp_op_cnt_per_pch[pch_id][m_ndp_ops.at("IMPL_EXEC")] += opsize;
       }
     }

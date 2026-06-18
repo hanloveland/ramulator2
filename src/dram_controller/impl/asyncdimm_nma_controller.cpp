@@ -115,6 +115,24 @@ class AsyncDIMMNMAController {
     // ===== Phase 2: NMA Mode State Machine =====
     NMAState m_nma_state = NMAState::NMA_IDLE;
 
+    // ===== DEBUG: per-state dwell-time tracing (ch0/rank0 only) =====
+    // Set to true to print every NMA state transition with cycles spent in the
+    // previous state. Disabled by default to avoid log spam.
+    static constexpr bool NMA_DBG_STATE_TRACE = false;
+    NMAState m_dbg_last_state   = NMAState::NMA_IDLE;  // state observed last tick
+    Clk_t    m_dbg_state_enter  = 0;                   // m_clk when current state was entered
+    static const char* nma_state_name(NMAState s) {
+      switch (s) {
+        case NMAState::NMA_IDLE:        return "IDLE";
+        case NMAState::NMA_ISSUE_START: return "ISSUE_START";
+        case NMAState::NMA_RUN:         return "RUN";
+        case NMAState::NMA_BAR:         return "BAR";
+        case NMAState::NMA_WAIT:        return "WAIT";
+        case NMAState::NMA_DONE:        return "DONE";
+        default:                        return "?";
+      }
+    }
+
     // NMA program: loaded from DQ magic-path WR intercept.
     // PC-based execution (DBX-DIMM style): m_nma_pc indexes into m_nma_program.
     std::vector<NMAInst_Slot> m_nma_program;          // Program buffer (vector, max 1024)
@@ -152,6 +170,12 @@ class AsyncDIMMNMAController {
     std::vector<std::deque<NMARequest>> m_nma_req_buffer;  // [total_banks]
     static constexpr int NMA_REQ_BUFFER_PER_BANK = 8;
 
+    // Allow multiple outstanding reads per bank (DDR5 column pipelining at tCCD).
+    // false = original depth-1-per-bank model (1 read / nCL+nBL). See try_issue_nma_command().
+    static constexpr bool NMA_PIPELINE_READS = true;
+    long s_pipeline_hits = 0;   // DEBUG: # times scan issued a non-front (pipelined) req
+    int  s_max_fifo_occ  = 0;   // DEBUG: max per-bank REQ FIFO occupancy observed
+
     // Round-robin bank index for per-bank front scheduling
     int m_req_rr_bank_idx = 0;
 
@@ -161,11 +185,16 @@ class AsyncDIMMNMAController {
 
     // Compute latency constants (in NMA clock ticks) for VMA-internal (NONE type) ops.
     // All T_* ops modeled as 1 NMA tick latency.
-    static constexpr int COMPUTE_LATENCY_T_ADD  = 4;  // Z = Y + Y2
-    static constexpr int COMPUTE_LATENCY_T_MUL  = 4;  // Z = Y * Y2
-    static constexpr int COMPUTE_LATENCY_T_VRED = 4;  // Z += Y
-    static constexpr int COMPUTE_LATENCY_T_SRED = 4;  // z = SUM(Y)
-    static constexpr int COMPUTE_LATENCY_T_MAC  = 4;  // Z += Y * Y2
+    // base_latency = 1 elem / NMA-tick. Combined with NMA_CLOCK_RATIO=4 (1/4 DRAM
+    // clock), compute = (opsize+1) NMA-ticks × 4 = 4×(opsize+1) DRAM cyc, matching
+    // DBX's 1/4-clock self_exec (1 elem/tick). Was 4 when NMA_CLOCK_RATIO=1 emulated
+    // the 1/4 factor at full clock; the factor now comes from the clock ratio instead.
+    static constexpr int COMPUTE_LATENCY_T_ADD  = 1;  // Z = Y + Y2
+    static constexpr int COMPUTE_LATENCY_T_MUL  = 1;  // Z = Y * Y2
+    static constexpr int COMPUTE_LATENCY_T_VRED = 1;  // Z += Y
+    static constexpr int COMPUTE_LATENCY_T_SRED = 1;  // z = SUM(Y)
+    static constexpr int COMPUTE_LATENCY_T_MAC  = 1;  // Z += Y * Y2
+    static constexpr int COMPUTE_LATENCY_T_MUL_REC = 1;  // z = SUM(Y * Y2): mul then reduce
 
     // NMA Mode refresh management
     Clk_t m_last_refresh_clk = 0;
@@ -208,7 +237,7 @@ class AsyncDIMMNMAController {
 
     // NMA clock ratio: NMA logic runs at 1/4 of DRAM clock
     // (on-DIMM digital logic cannot run at full DRAM clock speed)
-    static constexpr int NMA_CLOCK_RATIO = 1;
+    static constexpr int NMA_CLOCK_RATIO = 4;  // 1/4 DRAM clock, same as DBX NDP unit
 
     // ===== Phase 3: Concurrent Mode =====
 
@@ -359,6 +388,10 @@ class AsyncDIMMNMAController {
     int m_req_continuous_cap   = 8;    // (C) REQ consecutive service limit
 
     std::vector<int> m_req_continuous_count;  // [total_banks] consecutive REQ service counter
+    // Paper §IV.B: per-bank count of consecutive RD/WR ISSUED to the open row.
+    // When it reaches m_req_continuous_cap while host CMD is waiting, the REQ path
+    // forces a PRE (close row) → the PRE triggers the H/N switch, yielding to host.
+    std::vector<int> m_req_open_hits;         // [total_banks]
     std::vector<int> m_cmd_quota_remaining;   // [total_banks] forced CMD service remaining
 
     // Cached DRAM timing (nCL = read column latency, nCWL = write column latency, nBL = burst length)
@@ -447,6 +480,7 @@ class AsyncDIMMNMAController {
       m_req_row_hit_count.resize(m_total_banks, 0);
       m_req_row_hit_row.resize(m_total_banks, -1);
       m_req_continuous_count.resize(m_total_banks, 0);
+      m_req_open_hits.resize(m_total_banks, 0);
       m_cmd_quota_remaining.resize(m_total_banks, 0);
       s_per_bank_cmd.resize(m_total_banks);
 
@@ -962,6 +996,8 @@ class AsyncDIMMNMAController {
       std::cout << "  WAIT:        " << s_nma_wait_cycles << std::endl;
       std::cout << "  DONE:        " << s_nma_done_cycles << std::endl;
       std::cout << "  Per-bank REQ FIFO outstanding: " << get_nma_outstanding() << std::endl;
+      std::cout << "  [DBG] pipeline_hits (non-front issues): " << s_pipeline_hits
+                << " | max FIFO occupancy: " << s_max_fifo_occ << std::endl;
       // Per-bank access distribution (BK interleaving verification)
       std::cout << "  === Per-Bank Access Distribution ===" << std::endl;
       for (int bk = 0; bk < m_num_banks; bk++) {
@@ -1073,6 +1109,7 @@ class AsyncDIMMNMAController {
       std::fill(m_req_row_hit_count.begin(), m_req_row_hit_count.end(), 0);
       std::fill(m_req_row_hit_row.begin(), m_req_row_hit_row.end(), -1);
       std::fill(m_req_continuous_count.begin(), m_req_continuous_count.end(), 0);
+      std::fill(m_req_open_hits.begin(), m_req_open_hits.end(), 0);
       std::fill(m_cmd_quota_remaining.begin(), m_cmd_quota_remaining.end(), 0);
     }
 
@@ -1097,6 +1134,7 @@ class AsyncDIMMNMAController {
       std::fill(m_req_row_hit_count.begin(), m_req_row_hit_count.end(), 0);
       std::fill(m_req_row_hit_row.begin(), m_req_row_hit_row.end(), -1);
       std::fill(m_req_continuous_count.begin(), m_req_continuous_count.end(), 0);
+      std::fill(m_req_open_hits.begin(), m_req_open_hits.end(), 0);
       std::fill(m_cmd_quota_remaining.begin(), m_cmd_quota_remaining.end(), 0);
     }
 
@@ -1238,119 +1276,38 @@ class AsyncDIMMNMAController {
         return;  // No CMD/REQ FIFO commands while refresh pending
       }
 
-      // 2-pass CMD-first scheduling:
-      //   Pass 1: banks with CMD FIFO data (host preemption)
-      //   Pass 2: banks with REQ FIFO only (NMA fallback)
-      for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < m_total_banks; i++) {
-          int bank_id = (m_req_rr_bank_idx + i) % m_total_banks;
-          bool use_cmd = m_arbiter_use_cmd[bank_id];
+      // Paper H/N Arbiter (§IV.B, per bank): stay on the CURRENT FIFO (CMD or REQ);
+      // switch to the other ONLY when the current FIFO is empty OR a PRE was just
+      // issued from it (PRE-switch is done inside try_issue_from_cmd_fifo /
+      // try_issue_from_req_fifo). Starvation is prevented by the row-hit cap that
+      // forces a PRE in the REQ path (see try_issue_from_req_fifo) — that PRE then
+      // triggers the switch here. No host-first 2-pass preemption, no arbiter-level
+      // service caps. Single round-robin pass.
+      for (int i = 0; i < m_total_banks; i++) {
+        int bank_id = (m_req_rr_bank_idx + i) % m_total_banks;
+        auto& cmd_fifo = m_cmd_fifo[bank_id];
+        auto& req_fifo = m_nma_req_buffer[bank_id];
+        bool cmd_empty = cmd_fifo.empty() && !m_sr_recovery[bank_id].pending;
+        bool req_empty = req_fifo.empty();
+        bool use_cmd = m_arbiter_use_cmd[bank_id];
 
-          auto& cmd_fifo = m_cmd_fifo[bank_id];
-          auto& req_fifo = m_nma_req_buffer[bank_id];
-          bool cmd_empty = cmd_fifo.empty() && !m_sr_recovery[bank_id].pending;
-          bool req_empty = req_fifo.empty();
-
-          // Pass 0: only banks with CMD data; Pass 1: only banks without CMD data
-          if (pass == 0 && cmd_empty) continue;
-          if (pass == 1 && !cmd_empty) continue;
-
-          // ---- (A) CMD Service Quota: forced CMD service in progress ----
-          // If quota remaining > 0, stay on CMD FIFO until quota exhausted or CMD empty.
-          if (m_cmd_quota_remaining[bank_id] > 0) {
-            if (!cmd_empty) {
-              // Continue forced CMD service
-              bool issued = try_issue_from_cmd_fifo(bank_id);
-              if (issued) {
-                // [DEBUG] m_issue_track_cmd++;
-                m_cmd_quota_remaining[bank_id]--;
-                return;
-              }
-              // CMD not ready this tick — try other banks (don't block)
-              continue;
-            }
-            // CMD became empty during quota — end forced service, fall through
-            m_cmd_quota_remaining[bank_id] = 0;
-            if (!req_empty) {
-              m_arbiter_use_cmd[bank_id] = false;
-              use_cmd = false;
-              s_num_hn_switches++;
-            } else {
-              continue;  // Both empty
-            }
-          }
-
-          // ---- Determine if REQ FIFO should be treated as "effectively empty" ----
-          bool req_effectively_empty = false;
-
-          if (!req_empty && !cmd_empty) {
-            // (Original) Row-hit low cap: consecutive same-row hits exceed threshold
-            int req_front_row = req_fifo.front().addr_vec[m_row_level];
-            if (m_req_row_hit_row[bank_id] == req_front_row &&
-                m_req_row_hit_count[bank_id] >= NMA_ROW_HIT_LOW_CAP) {
-              req_effectively_empty = true;
-            }
-
-            // (C) REQ Continuous Service Cap: regardless of row-hit/miss pattern,
-            //     if REQ has been served too many times consecutively, force CMD switch.
-            //     Disabled when m_req_continuous_cap <= 0.
-            if (m_req_continuous_cap > 0 &&
-                m_req_continuous_count[bank_id] >= m_req_continuous_cap) {
-              req_effectively_empty = true;
-              s_num_req_cap_switches++;
-            }
-          }
-
-          // ---- Arbiter switch logic ----
-          if (use_cmd && cmd_empty) {
-            // CMD empty → switch to REQ if available
-            if (!req_empty && !req_effectively_empty) {
-              m_arbiter_use_cmd[bank_id] = false;
-              use_cmd = false;
-              s_num_hn_switches++;
-              m_req_continuous_count[bank_id] = 0;
-            } else {
-              continue;  // Both sides empty/capped
-            }
-          } else if (!use_cmd && (req_empty || req_effectively_empty)) {
-            if (!cmd_empty) {
-              // (A) Check if forced CMD service interval reached (disabled when interval <= 0)
-              bool force_quota = (m_cmd_service_interval > 0 &&
-                                  m_req_continuous_count[bank_id] >= m_cmd_service_interval);
-              switch_to_cmd_fifo(bank_id);
-              use_cmd = true;
-              m_req_continuous_count[bank_id] = 0;
-              if (force_quota) {
-                m_cmd_quota_remaining[bank_id] = m_cmd_service_quota;
-                s_num_forced_cmd_switches++;
-              }
-            } else if (req_empty) {
-              continue;  // Both sides truly empty
-            } else {
-              // req_effectively_empty but cmd_empty → fall through to try REQ anyway
-              req_effectively_empty = false;
-            }
-          }
-
-          // ---- Issue from selected FIFO ----
-          bool issued;
-          if (use_cmd) {
-            issued = try_issue_from_cmd_fifo(bank_id);
-            if (issued) {
-              // [DEBUG] m_issue_track_cmd++;
-              m_req_continuous_count[bank_id] = 0;  // Reset REQ counter on CMD service
-              if (m_cmd_quota_remaining[bank_id] > 0)
-                m_cmd_quota_remaining[bank_id]--;
-            }
-          } else {
-            issued = try_issue_from_req_fifo(bank_id);
-            if (issued) {
-              // [DEBUG] m_issue_track_req++;
-              m_req_continuous_count[bank_id]++;
-            }
-          }
-          if (issued) return;  // One command per NMA tick
+        if (use_cmd && cmd_empty && !req_empty) {
+          // CMD empty → switch to REQ.
+          m_arbiter_use_cmd[bank_id] = false;
+          use_cmd = false;
+          s_num_hn_switches++;
+        } else if (!use_cmd && req_empty && !cmd_empty) {
+          // REQ empty → switch to CMD.
+          switch_to_cmd_fifo(bank_id);  // increments s_num_hn_switches, runs SR recovery
+          use_cmd = true;
         }
+
+        // Selected FIFO empty → nothing to do for this bank.
+        if (use_cmd ? cmd_empty : req_empty) continue;
+
+        bool issued = use_cmd ? try_issue_from_cmd_fifo(bank_id)
+                              : try_issue_from_req_fifo(bank_id);
+        if (issued) return;  // One command per NMA tick
       }
     }
 
@@ -1553,13 +1510,43 @@ class AsyncDIMMNMAController {
       auto& fifo = m_nma_req_buffer[bank_id];
       if (fifo.empty()) return false;
 
-      auto& req = fifo.front();
-
-      // Skip if front request is waiting for data response
-      if (req.data_pending) return false;
+      // NMA_PIPELINE_READS: allow multiple outstanding reads per bank (DDR5 column
+      // pipelining). Scan for first not-yet-issued request; issued requests stay
+      // in the FIFO (barrier still sees them, retired in order by completions).
+      // Command order preserved; check_ready() paces reads at tCCD.
+      NMARequest* reqp = nullptr;
+      if (NMA_PIPELINE_READS) {
+        int scan_idx = 0;
+        for (auto& r : fifo) {
+          if (!r.data_pending) { reqp = &r; break; }
+          scan_idx++;
+        }
+        if (reqp == nullptr) return false;  // all requests in this bank are in-flight
+        if (scan_idx > 0) s_pipeline_hits++;
+        if ((int)fifo.size() > s_max_fifo_occ) s_max_fifo_occ = (int)fifo.size();
+      } else {
+        if (fifo.front().data_pending) return false;
+        reqp = &fifo.front();
+      }
+      auto& req = *reqp;
 
       int cmd = get_nma_preq_command(req);
       if (cmd < 0) return false;  // Bank refreshing
+
+      int rd_cmd = m_dram->m_commands("RD_L");
+      int wr_cmd = m_dram->m_commands("WR_L");
+
+      // Paper §IV.B starvation prevention: when the REQ stream keeps hitting the
+      // SAME open row and the host CMD FIFO for this bank has pending work, force a
+      // PRE after m_req_continuous_cap consecutive row-hits. The PRE (issued below)
+      // is a switch condition → yields to CMD(host). In pure-NMA mode (no host CMD
+      // waiting) the row stays open, preserving NMA read locality (no regression).
+      bool host_waiting = m_concurrent_mode && !m_cmd_fifo[bank_id].empty();
+      if (host_waiting && (cmd == rd_cmd || cmd == wr_cmd) &&
+          m_req_continuous_cap > 0 &&
+          m_req_open_hits[bank_id] >= m_req_continuous_cap) {
+        cmd = m_dram->m_commands("PRE_L");  // close row → PRE-switch fires below
+      }
 
       req.command = cmd;
       if (!m_dram->check_ready(cmd, req.addr_vec)) return false;
@@ -1569,17 +1556,19 @@ class AsyncDIMMNMAController {
 
       bool is_pre = (cmd == m_dram->m_commands("PRE_L"));
 
-      if      (cmd == m_dram->m_commands("ACT_L")) { s_num_nma_act++; }
-      else if (cmd == m_dram->m_commands("PRE_L")) { s_num_nma_pre++; }
-      else if (cmd == m_dram->m_commands("RD_L"))  {
+      if      (cmd == m_dram->m_commands("ACT_L")) { s_num_nma_act++; m_req_open_hits[bank_id] = 0; }
+      else if (cmd == m_dram->m_commands("PRE_L")) { s_num_nma_pre++; m_req_open_hits[bank_id] = 0; }
+      else if (cmd == rd_cmd)  {
         s_num_nma_rd++; s_num_req_fifo_rd++;
         s_per_bank_rd[bank_id]++;
+        m_req_open_hits[bank_id]++;   // consecutive row-hit RD on the open row
         req.data_pending = true;
         req.data_complete_clk = m_clk + m_nCL + m_nBL;
       }
-      else if (cmd == m_dram->m_commands("WR_L"))  {
+      else if (cmd == wr_cmd)  {
         s_num_nma_wr++; s_num_req_fifo_wr++;
         s_per_bank_wr[bank_id]++;
+        m_req_open_hits[bank_id]++;
         req.data_pending = true;
         req.data_complete_clk = m_clk + m_nCWL + m_nBL;
       }
@@ -1703,6 +1692,22 @@ class AsyncDIMMNMAController {
     // ===== Phase 2: NMA State Machine =====
 
     void tick_nma_state_machine() {
+      // ===== DEBUG: trace state transitions for ch0/rank0 only =====
+      if (NMA_DBG_STATE_TRACE && m_channel_id == 0 && m_rank_id == 0) {
+        if (m_nma_state != m_dbg_last_state) {
+          Clk_t dwell = m_clk - m_dbg_state_enter;
+          std::cout << "[NMA-DBG ch0/rk0] @clk " << m_clk
+                    << "  " << nma_state_name(m_dbg_last_state)
+                    << " -> " << nma_state_name(m_nma_state)
+                    << "   (spent " << dwell << " cyc in "
+                    << nma_state_name(m_dbg_last_state)
+                    << ", pc=" << m_nma_pc << ")"
+                    << std::endl;
+          m_dbg_last_state  = m_nma_state;
+          m_dbg_state_enter = m_clk;
+        }
+      }
+
       switch (m_nma_state) {
         case NMAState::NMA_IDLE:
           // In concurrent mode, host offloaded commands may still arrive in CMD FIFO
@@ -1851,10 +1856,30 @@ class AsyncDIMMNMAController {
         auto& fifo = m_nma_req_buffer[bank_id];
         if (fifo.empty()) continue;
 
-        auto& req = fifo.front();
-
-        // Skip banks whose front request is waiting for data response
-        if (req.data_pending) continue;
+        // NMA_PIPELINE_READS: when false (original), a bank can have only ONE
+        // outstanding read — the front request is skipped until its data returns
+        // (nCL+nBL=48 cyc later), so per-bank read throughput = 1/(nCL+nBL).
+        // When true, allow multiple outstanding reads per bank (real DDR5 column
+        // pipelining): scan for the first not-yet-issued request and issue it.
+        // Command order is preserved (first non-pending = front-most un-issued);
+        // check_ready() still paces reads at tCCD. Issued requests stay in the
+        // FIFO so the barrier (all_req_buffers_empty) keeps seeing them, and
+        // process_nma_data_completions() retires them in order.
+        NMARequest* reqp = nullptr;
+        if (NMA_PIPELINE_READS) {
+          int scan_idx = 0;
+          for (auto& r : fifo) {
+            if (!r.data_pending) { reqp = &r; break; }
+            scan_idx++;
+          }
+          if (reqp == nullptr) continue;  // all requests in this bank are in-flight
+          if (scan_idx > 0) s_pipeline_hits++;  // picked a non-front req (pipelined)
+          if ((int)fifo.size() > s_max_fifo_occ) s_max_fifo_occ = (int)fifo.size();
+        } else {
+          if (fifo.front().data_pending) continue;  // original: 1 outstanding/bank
+          reqp = &fifo.front();
+        }
+        auto& req = *reqp;
 
         int cmd = get_nma_preq_command(req);
         if (cmd < 0) continue;  // Bank is refreshing, skip
@@ -1898,9 +1923,11 @@ class AsyncDIMMNMAController {
     void process_nma_data_completions() {
       for (int bank_id = 0; bank_id < m_total_banks; bank_id++) {
         auto& fifo = m_nma_req_buffer[bank_id];
-        if (fifo.empty()) continue;
-        auto& req = fifo.front();
-        if (req.data_pending && m_clk >= req.data_complete_clk) {
+        // Retire all front requests whose data has returned. Reads to a bank are
+        // issued in FIFO order and complete in that order, so front-popping is
+        // correct even with multiple outstanding reads (NMA_PIPELINE_READS).
+        while (!fifo.empty() && fifo.front().data_pending &&
+               m_clk >= fifo.front().data_complete_clk) {
           fifo.pop_front();
         }
       }
@@ -1973,7 +2000,7 @@ class AsyncDIMMNMAController {
      *     X operand fetched from DRAM → RD × opsize
      *   WRITE ops (WBD):
      *     Y (VMA buffer) written back to DRAM → WR × opsize
-     *   NONE  ops (T_ADD, T_MUL, T_V_RED, T_S_RED, T_MAC):
+     *   NONE  ops (T_ADD, T_MUL, T_V_RED, T_S_RED, T_MAC, T_MUL_REC):
      *     Both operands Y/Y2 from VMA; no DRAM access (handled in fetch_nma_instructions)
      *
      * Round-robin across active addr_gen_slots. One request per NMA tick.
@@ -2119,6 +2146,7 @@ class AsyncDIMMNMAController {
           case NMAInst_Slot::T_V_RED: base_latency = COMPUTE_LATENCY_T_VRED; break;
           case NMAInst_Slot::T_S_RED: base_latency = COMPUTE_LATENCY_T_SRED; break;
           case NMAInst_Slot::T_MAC:   base_latency = COMPUTE_LATENCY_T_MAC;  break;
+          case NMAInst_Slot::T_MUL_REC: base_latency = COMPUTE_LATENCY_T_MUL_REC; break;
           default:                    base_latency = 1; break;
         }
 

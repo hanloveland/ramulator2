@@ -5,7 +5,7 @@ Frontend:
   debug_mode: false
   max_inst: 500000000
 
-  core0_trace: "./generated_traces_p/exp1_base_standalone/asyncdimm_nma/asyncdimm_nma_32K_GEMV.txt"
+  core0_trace: "./generated_traces_p/exp1_base_standalone/asyncdimm_nma/asyncdimm_nma_2M_AXPBYPCZ.txt"
   core0_mshr_size: 32
   core0_is_ndp_trace: false
   core0_repeat: 1
