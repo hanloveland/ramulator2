@@ -1,0 +1,79 @@
+# ============================================================================
+# TFF-MRDIMM config for the 3-way comparison (Baseline / MRDIMM / DBX-DIMM-NDP).
+# CLONE of ddr5_baseline_ncore_config.yaml (same frontend/MSHR/controller/
+# rowpolicy/mapper as the prior-session Baseline) so runtime/energy/power are
+# directly comparable. ONLY difference vs baseline:
+#   - DRAM.impl: DDR5 -> DDR5-MRDIMM  (host_data_rate_ratio: 2)
+# Energy model is IDENTICAL to baseline (DRAM bg+cmd + on-board/off-board DQ);
+# no RCD/MDB/PMIC buffer power is modeled. The only effect is the host-bus-2x
+# timing -> shorter runtime -> lower background energy, higher power.
+# Drive core0_trace to the per-workload baseline trace (same files as Baseline).
+# ============================================================================
+Frontend:
+  impl: LoadStoreNCoreTrace
+  clock_ratio: 1
+  num_cores: 1
+  debug_mode: false
+  max_inst: 500000000
+
+  core0_trace: "./traces/workloads/baseline_8K_COPY.txt"
+  core0_mshr_size: 32
+  core0_is_ndp_trace: false
+  core0_repeat: 1
+
+  core1_trace: "../spec_trace/403.gcc"
+  core1_mshr_size: 32
+  core1_is_ndp: false
+  core1_repeat: 1
+
+  Translation:
+    impl: NoTranslation
+    max_addr: 2147483648
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+  trace_core_enable: false
+  trace_ndp_type: false
+  trace_path: "./traces/workloads/baseline_8K_COPY.txt"
+  trace_core_mshr_size: 32
+
+  DRAM:
+    # Wide rank-pair model: stock DDR5. Baseline's 4 ranks are fused into 2 pairs;
+    # each pair = 1 logical rank of DOUBLE data width (80b = 64 data + 16 ECC = 128B
+    # per access), delivering 2x data in the same tBL (MDB 2:1 mux at 2x freq).
+    #   rank: 2 (= 2 pairs),  channel_width: 64,  parity_width: 16  (vs baseline 4 / 32 / 8)
+    # => num_dev_per_rank = 80/4 = 20 (2x baseline's 10); device×rank = 40 (unchanged).
+    # Energy falls out of the stock DDR5 model: command = baseline (counts halve, devices
+    # double), background ≈ half (runtime halves), DQ = baseline. No timing/energy hacks.
+    impl: DDR5
+    org:
+      preset: DDR5_16Gb_x4
+      channel: 2
+      rank: 2
+      channel_width: 64
+      parity_width: 16
+    timing:
+      preset: DDR5_4800B
+    RFM:
+      BRC: 0
+    drampower_enable: true
+    voltage:
+      preset: Default
+    current:
+      preset: DDR5_4800x4
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: ClosedRowPolicy
+      cap: 128
+    plugins:
+    adaptive_row_cap: 8
+
+  AddrMapper:
+    impl: RoBaCoRaCh

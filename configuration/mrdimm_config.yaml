@@ -1,0 +1,72 @@
+# ============================================================================
+# TFF-MRDIMM (DDR5 core + 2:1 MDB/MRCD buffer) energy/power configuration.
+# Identical org / timing / mapper / trace as ddr5_rdimm_config.yaml; the only
+# differences are:
+#   - DRAM.impl: DDR5-MRDIMM
+#   - host_data_rate_ratio: 2   (host bus runs 2x the DRAM core rate; 2:1 MDB)
+#   - mrdimm_power: { ... }      (MDB / MRCD / PMIC buffer-chip energy coeffs)
+#
+# Controlled experiment: DRAM core stays at DDR5_4800B (same as baseline) so the
+# delta isolates the MRDIMM mechanism (2x host bus + buffer chips). To model a
+# faster-core MRDIMM Gen1, switch timing/current presets to a core-rate bin and
+# keep host_data_rate_ratio: 2.
+# ============================================================================
+Frontend:
+  impl: LoadStoreTrace
+  clock_ratio: 1
+  path: ./traces/stream_R8W2.trace
+  # path: ./traces/random_R8W2.trace
+
+  Translation:
+    impl: NoTranslation
+    max_addr: 137438953472       # 128 GiB (covers workload trace address range)
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+
+  DRAM:
+    impl: DDR5-MRDIMM
+    org:
+      preset: DDR5_16Gb_x4
+      channel: 2
+      rank: 4                     # even -> rank-pairs behind the MDB
+    timing:
+      preset: DDR5_4800B          # DRAM core rate (host bus = 2x via ratio below)
+    RFM:
+      BRC: 0
+    drampower_enable: true
+    voltage:
+      preset: Default
+    current:
+      preset: DDR5_4800x4
+
+    # ---- MRDIMM-specific ----
+    host_data_rate_ratio: 2       # host bus = 2x DRAM core rate (2:1 multiplex)
+    mrdimm_power:
+      e_socket_pJ: 18.48          # host bus DQ per bit (MDB host-side socket)
+      e_mdb_dram_pJ: 10.08        # MDB DRAM-side capture per bit
+      e_mdb_host_pJ: 12.0         # MDB host-side 2:1 mux/serialize per bit
+      p_mdb_static_W: 0.15        # per-MDB static/leakage power
+      num_mdb: 10                 # MDB chips per channel (TFF scales this up)
+      e_mrcd_per_cmd_pJ: 8.0      # MRCD per registered C/A command
+      p_mrcd_static_W: 0.40       # MRCD static/leakage power per channel
+      eta_pmic: 0.90              # PMIC conversion efficiency
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: OpenRowPolicy
+      cap: 4
+    plugins:
+
+  AddrMapper:
+    # Must match NORMAL_ADDRESS_SCHEME in ndp_workload_trace_generator_parallel.py
+    # so the per-workload traces decode to their intended (ch,rank,bg,bank,row,col).
+    # RoBaCoRaCh keeps rank as the low-order interleave field (right after channel),
+    # so the rank-pair fills the 2x-fast host bus (MRDIMM bandwidth gain).
+    impl: RoBaCoRaCh

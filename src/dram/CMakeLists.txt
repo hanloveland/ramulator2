@@ -19,6 +19,7 @@ target_sources(
   # impl/HBM3.cpp
   impl/DDR5-pCH.cpp
   impl/DDR5-AsyncDIMM.cpp
+  impl/DDR5-MRDIMM.cpp
 )
 
 target_link_libraries(
