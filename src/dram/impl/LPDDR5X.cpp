@@ -12,24 +12,96 @@ class LPDDR5X : public IDRAM, public Implementation {
   public:
     inline static const std::map<std::string, Organization> org_presets = {
       //   name           density   DQ   Ch Ra Bg Ba   Ro     Co
+      // [DS] JESD209-5C Table 6 / Table 10 — 전 밀도(2~32 Gb) 공통:
+      //   16 bank (BG mode = 4 BG x 4 bank), 64 column, 256-bit prefetch, page 2048 B.
+      //   밀도 스케일링은 **row 축으로만** 일어난다.
+      //
+      // ⚠ LPDDR5X 에는 8B mode 가 없다 ([DS] §2.2.3: "the contents of this standard
+      //   related to 8B Mode apply only to LPDDR5 SDRAM and do not apply to LPDDR5X",
+      //   MR3 NOTE 7 도 동일). 따라서 8B preset 은 제공하지 않는다.
+      //   ([REF] §1.1 의 "8B mode: 8Gb 미지원 / 12·16Gb 지원" 은 방향이 반대다 —
+      //    실제 경계는 밀도가 아니라 LPDDR5 vs LPDDR5X 다.)
       {"LPDDR5X_2Gb_x16",  {2<<10,   16, {1, 1, 4, 4, 1<<13, 1<<10}}},
       {"LPDDR5X_4Gb_x16",  {4<<10,   16, {1, 1, 4, 4, 1<<14, 1<<10}}},
       {"LPDDR5X_8Gb_x16",  {8<<10,   16, {1, 1, 4, 4, 1<<15, 1<<10}}},
+      // 비2진 밀도: 유효 row 는 49152 개인데 주소 필드는 R[15:0] 이고
+      // **R14 = 0 when R15 = 1** 이라는 구멍이 있다 [DS] Table 6.
+      // Ramulator 의 row 개수는 유효 개수(49152)로 두는 것이 맞지만, RowHammer 처럼
+      // row 인접성이 중요한 연구에서는 이 구멍을 별도로 모델링해야 한다.
+      {"LPDDR5X_12Gb_x16", {12<<10,  16, {1, 1, 4, 4, 49152, 1<<10}}},
       {"LPDDR5X_16Gb_x16", {16<<10,  16, {1, 1, 4, 4, 1<<16, 1<<10}}},
+      {"LPDDR5X_24Gb_x16", {24<<10,  16, {1, 1, 4, 4, 98304, 1<<10}}},   // 동일한 row 구멍
+      // ⚠ monolithic 32 Gb/channel die 는 [DS] MR8 OP[5:2]=1000b 로 표준에 정의되어
+      //   있으나 **출하 제품이 없다**. Micron 부품표의 "32Gb" 는 패키지 밀도다
+      //   (MT62F512M32D1 = 8 Gb/ch die 4개). 채널당 32 Gb 를 실제로 얻는 방법은
+      //   x8 byte-slicing 이며 (MT62F4G32D8DV-020, 16 GB x32 @9600), 그 경우
+      //   refresh 는 die 밀도(16 Gb -> 280/140)를 따른다. -> P2 에서 별 preset 으로.
       {"LPDDR5X_32Gb_x16", {32<<10,  16, {1, 1, 4, 4, 1<<17, 1<<10}}},
     };
 
-    // [P1-05..07] 클럭 도메인 재정의.
-    //   * tCK 는 CK(커맨드 클럭) 주기다. tWCK(데이터 클럭)가 아니다.  -> D1 수리
-    //   * nBL16 / nRC / tWCK_ps / tCK_ps 는 -1 로 두고 파생 계산한다. -> D2, nRC 모순 수리
-    //   * 코어 타이밍 값은 upstream LPDDR5_6400 을 그대로 상속했다 [EST].
-    //     ns 환산 기준이 tCK=1250 ps(4:1) 임은 nRCD 15->18.75ns, nRAS 34->42.5ns,
-    //     nRPab 17->21.25ns, nWR 28->35ns 가 JEDEC 값과 맞는 것으로 확인됨.
-    //     정식 파라미터화는 P3 (params/timing_est.csv).
-    inline static const std::map<std::string, std::vector<int>> timing_presets = {
-      //   name                  rate  ratio nBL16  nCL  nRCD  nRPab  nRPpb  nRAS  nRC  nWR  nRTP nCWL nCCD_S nCCD_L nRRD nWTRS nWTRL nFAW nPPD nRFCab nRFCpb nREFI nPBR2PBR nPBR2ACT nCS tWCK_ps tCK_ps
-      {"LPDDR5X_6400_4to1", {6400,  4,   -1,   20,   15,    17,    15,    34,  -1,  28,   4,  11,   -1,   -1,   4,   5,    10,   16,  2,    -1,    -1,   -1,     -1,      -1,    2,   -1,    -1}},
-      {"LPDDR5X_6400_2to1", {6400,  2,   -1,   20,   15,    17,    15,    34,  -1,  28,   4,  11,   -1,   -1,   4,   5,    10,   16,  2,    -1,    -1,   -1,     -1,      -1,    2,   -1,    -1}},
+    /**********************************************************************
+     * [P1-15] 타이밍 스펙을 **ns 기준**으로 보관하고 CK 값은 전부 파생한다.
+     *
+     * 왜 구조를 바꾸는가 (교차 검증 F1, CRITICAL):
+     *   이전 구조는 preset 을 CK 사이클로 보관했다. 그러면 wck_ck_ratio 가 바뀔 때
+     *   tCK 는 변하는데 사이클 수는 그대로여서 **코어 배열이 2배 빨라지는** 물리적
+     *   불가능이 조용히 발생한다 (2:1 preset 에서 tRCD 9.4 ns, tRAS 21.25 ns).
+     *   ns 로 보관하고 tCK 확정 후 JEDEC_rounding 하면 이 결함 자체가 성립 불가능하다.
+     *   [PLAN] §4.3 이 원래 요구한 구조이기도 하다.
+     *
+     * 출처: JESD209-5C (SK hynix H58G56CK8BX146 LPDDR5X Spec 이 표 번호 재현)
+     *   T381  Core AC timing (max(ns, nCK) 형태)
+     *   T396  LPDDR5X 전용 tRRD / tFAW  ← LPDDR5 와 다르다
+     *   T225/T229  RL / WL speed bin
+     *   T339  BL/n, BL/n_min, BL/n_max
+     *   T240  refresh / RFM
+     *********************************************************************/
+
+    // max(ns, nCK) 형태의 코어 AC 타이밍. `[DS]` 표기가 없는 것은 본문 주석 참조.
+    struct CoreAC { float ns; int nck_floor; };
+
+    inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
+      {"nRCD",  {18.00f, 2}},   // [DS] T381 max(18ns, 2nCK)
+      {"nRPpb", {18.00f, 2}},   // [DS] T381
+      {"nRPab", {21.00f, 2}},   // [DS] T381
+      {"nRAS",  {42.00f, 3}},   // [DS] T381 (tRAS max = min(9*tREFI*rate, 70.2us) 는 미모델)
+      {"nWR",   {34.00f, 3}},   // [DS] T381
+      {"nRRD",  { 3.75f, 2}},   // [DS] T396 LPDDR5X BG/16B.  LPDDR5 는 5.00ns, 8B mode 는 10.00ns
+      {"nFAW",  {15.00f, 0}},   // [DS] T396 LPDDR5X BG/16B.  LPDDR5 는 20.00ns, 8B mode 는 40.00ns
+      {"nWTRS", { 6.25f, 4}},   // [DS] T381
+      {"nWTRL", {12.00f, 4}},   // [DS] T381
+      {"nRBTP", { 5.00f, 0}},   // [DS] max(7.5ns,2nCK)-2nCK @4:1. RD->PRE = nBL_min + nRBTP
+      {"nPPD",  { 0.00f, 2}},   // [DS] T381 tPPD = 2 nCK (ns 하한 없음)
+      {"nCS",   { 0.00f, 2}},   // [EST] JEDEC 파라미터가 아니다. rank 전환은 tWCK2CK_rank2rank
+                                //       (0-650ps) 뿐이고 2 nCK 는 gem5 도 "default" 라 부르는 관례.
+                                //       실제로는 rank-to-rank read 갭이 훨씬 크다 (교차검증 A-8) -> P6
+    };
+
+    // RL / WL / nRBTP speed bin. [DS] T225/T229, CKR 4:1, RL Set 0 / WL Set A,
+    // DVFSC disabled, Link ECC off.  bin 규약: lo < rate <= hi  (JEDEC 의 `>` / `<=`)
+    struct SpeedBin { int lo, hi, RL, WL; bool is_ds; };
+
+    inline static const std::vector<SpeedBin> speed_bins = {
+      {4800, 5500, 15,  8, true },   // [DS]
+      {5500, 6000, 16,  9, true },   // [DS]
+      {6000, 6400, 17,  9, true },   // [DS]  <- 6400 은 이 bin. 상속 preset 은 아래 행을 잘못 읽었다
+      {6400, 7500, 20, 11, true },   // [DS]
+      {7500, 8533, 23, 12, true },   // [DS]  JESD209-5C 의 MR2 인코딩은 여기서 끝난다
+      {8533, 9600, 26, 14, false},   // [EST] 9600 은 JEDEC 빈이 아니라 Micron 스피드그레이드(-020).
+                                     //       RL/WL 이 ns 로 거의 일정한 점(RL 21.25-21.82ns,
+                                     //       WL 11.25-12.0ns)을 이용한 외삽. sweep 대상.
+    };
+
+    // 데이터율 + WCK:CK 비율 조합. 코어 타이밍은 위 표에서 파생되므로 여기엔 없다.
+    struct SpeedPoint { int rate, wck_ck_ratio; };
+
+    inline static const std::map<std::string, SpeedPoint> timing_presets = {
+      // BG mode 는 WCK:CK 4:1 만 legal 하다 ([DS] T11: "2:1 / BG -> Not Supported",
+      // 그리고 2:1 자체가 3200 Mb/s 이하로 제한). 따라서 4:1 preset 만 제공한다.
+      {"LPDDR5X_6400_4to1", {6400, 4}},   // [DS] JEDEC 빈
+      {"LPDDR5X_7500_4to1", {7500, 4}},   // [DS] JEDEC 빈
+      {"LPDDR5X_8533_4to1", {8533, 4}},   // [DS] JEDEC 빈 (JESD209-5C 최대)
+      {"LPDDR5X_9600_4to1", {9600, 4}},   // [EST] Micron 스피드그레이드 -020. RL/WL 외삽
     };
 
 
@@ -114,23 +186,30 @@ class LPDDR5X : public IDRAM, public Implementation {
    ***********************************************/
     inline static constexpr ImplDef m_timings = {
       "rate", "wck_ck_ratio",
-      "nBL16", "nCL", "nRCD", "nRPab", "nRPpb", "nRAS", "nRC", "nWR", "nRTP", "nCWL",
+      // 데이터 버스 / 커맨드 간격.  [DS] T339
+      //   nBL_min : DQ 버스 점유 (BL/n_min)          — 폐합 항등식의 분모
+      //   nBL_max : same-BG array column cycle time (BL/n_max) — WR->RD 등에 쓰임
+      "nBL_min", "nBL_max",
       "nCCD_S", "nCCD_L",
-      "nRRD",
-      "nWTRS", "nWTRL",
-      "nFAW",
-      "nPPD",
-      "nRFCab", "nRFCpb","nREFI",
+      // 코어 AC
+      "nCL", "nCWL", "nRCD", "nRPab", "nRPpb", "nRAS", "nRC", "nRCab", "nWR", "nRBTP",
+      "nRRD", "nWTRS", "nWTRL", "nFAW", "nPPD", "nCS",
+      // refresh
+      "nRFCab", "nRFCpb", "nREFI", "nREFIpb",
+      "nRFMab", "nRFMpb",
       "nPBR2PBR", "nPBR2ACT",
-      "nCS",
+      // 클럭
       "tWCK_ps", "tCK_ps"
     };
 
     // 사용자 오버라이드를 금지하는 파생 파라미터.
-    // 이 값들을 손으로 바꾸면 폐합 항등식(§I1/I4)이 깨지므로, WCK:CK 비율이나
-    // rate 를 바꾸는 방식으로만 조정해야 한다.
+    // ns 기준 스펙에서 tCK 로 파생되므로 손으로 바꾸면 물리 정합성이 깨진다.
+    // 조정하려면 rate / wck_ck_ratio 를 바꾸거나 core_ac_ns 를 고쳐야 한다.
     inline static const std::set<std::string> m_derived_timings = {
-      "rate", "wck_ck_ratio", "nBL16", "nRC", "nCCD_S", "tWCK_ps", "tCK_ps"
+      "rate", "wck_ck_ratio",
+      "nBL_min", "nBL_max", "nCCD_S", "nCCD_L",
+      "nCL", "nCWL", "nRC", "nRCab", "nRBTP",
+      "tWCK_ps", "tCK_ps"
     };
 
 
@@ -294,8 +373,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       // Load timing preset if provided
       bool preset_provided = false;
       if (auto preset_name = param_group("timing").param<std::string>("preset").optional()) {
-        if (timing_presets.count(*preset_name) > 0) {
-          m_timing_vals = timing_presets.at(*preset_name);
+        auto it = timing_presets.find(*preset_name);
+        if (it != timing_presets.end()) {
+          m_timing_vals("rate")          = it->second.rate;
+          m_timing_vals("wck_ck_ratio")  = it->second.wck_ck_ratio;
           preset_provided = true;
         } else {
           throw ConfigurationError("Unrecognized timing preset \"{}\" in {}!", *preset_name, get_name());
@@ -313,17 +394,63 @@ class LPDDR5X : public IDRAM, public Implementation {
       /**********************************************************************
        * [P1-05] WCK:CK 비율
        *   LPDDR5/5X 는 커맨드 클럭(CK)과 데이터 클럭(WCK)이 분리되어 있고
-       *   비율이 4:1 또는 2:1 이다. 이 비율이 tCK 와 nBL16 을 동시에 결정한다.
+       *   비율은 4:1 또는 2:1 이다 (MR18 OP[7], 1비트이므로 다른 값은 구조적으로 불가).
+       *   이 비율이 tCK 와 nBL_min 을 동시에 결정한다.
+       *
+       * [P1-15/F1] rate 와 동일하게 **preset 사용 시 오버라이드를 금지**한다.
+       *   금지 이전에는 `-p timing.wck_ck_ratio=2` 로 4:1 preset 의 tCK 만 절반이 되어
+       *   코어 배열이 2배 빨라지는 물리적 불가능 상태에 도달할 수 있었다.
+       *   (ns 기준 스펙으로 바꾼 지금은 코어 타이밍이 따라오지만, 아래 legality
+       *    검사를 우회하는 경로가 되므로 여전히 막는다.)
        *********************************************************************/
       if (auto r = param_group("timing").param<int>("wck_ck_ratio").optional()) {
+        if (preset_provided) {
+          throw ConfigurationError(
+              "{}: cannot override wck_ck_ratio when using a speed preset. "
+              "Choose a preset with the desired ratio instead.", get_name());
+        }
         m_timing_vals("wck_ck_ratio") = *r;
       }
       const int wck_ck_ratio = m_timing_vals("wck_ck_ratio");
+      const int rate         = m_timing_vals("rate");
       if (wck_ck_ratio != 2 && wck_ck_ratio != 4) {
         throw ConfigurationError(
             "{}: wck_ck_ratio must be 2 or 4 (got {}). "
-            "LPDDR5/5X supports only WCK:CK = 4:1 or 2:1.",
+            "LPDDR5/5X supports only WCK:CK = 4:1 or 2:1 (MR18 OP[7] is a single bit).",
             get_name(), wck_ck_ratio);
+      }
+
+      /**********************************************************************
+       * [P1-15] (rate, ratio, bank mode) 조합 legality — [DS] T11 / T195
+       *
+       *   | DVFSC | ratio | banks |  max rate |
+       *   |-------|-------|-------|-----------|
+       *   | off   |  4:1  |  BG   |   6400+   |
+       *   | off   |  4:1  |  8B   |   6400+   |
+       *   | off   |  4:1  |  16B  |   3200    |
+       *   | off   |  2:1  |  BG   | NOT SUPPORTED  <- 어떤 속도에서도 불가
+       *   | off   |  2:1  |  8B   |   3200    |
+       *   | off   |  2:1  |  16B  |   3200    |
+       *
+       *   즉 2:1 은 3200 Mb/s 이하로 제한되고, BG mode 는 항상 4:1 을 요구한다.
+       *   ([MU] 16B Extended Frequency 는 8533+ 등급 부품에서 4267 까지 허용하되
+       *    2:1 전용 + link ECC off + DVFSC off + FSP 필수 — P2 에서 다룬다)
+       *********************************************************************/
+      const int n_bankgroups = m_organization.count[m_levels["bankgroup"]];
+      const bool is_bg_mode  = n_bankgroups > 1;
+      if (wck_ck_ratio == 2) {
+        if (is_bg_mode) {
+          throw ConfigurationError(
+              "{}: WCK:CK 2:1 is not supported in bank-group mode (bankgroup={}). "
+              "[DS] JESD209-5C Table 11 lists '2:1 / BG' as Not Supported. Use 4:1.",
+              get_name(), n_bankgroups);
+        }
+        if (rate > 3200) {
+          throw ConfigurationError(
+              "{}: WCK:CK 2:1 is limited to <= 3200 Mb/s (got {}). "
+              "[DS] JESD209-5C Table 195: the 2:1 MR2 encoding stops at 3200.",
+              get_name(), rate);
+        }
       }
 
       /**********************************************************************
@@ -335,112 +462,159 @@ class LPDDR5X : public IDRAM, public Implementation {
        *********************************************************************/
       //   tCK 는 rate 에서 직접 계산한다. tWCK 를 먼저 정수로 절삭한 뒤 곱하면
       //   오차가 누적된다 (6400/4:1 -> 312 x 4 = 1248 ps, 정확값은 1250 ps).
-      const int tWCK_ps = 2E6 / m_timing_vals("rate");                     // 보고/디버깅용
-      const int tCK_ps  = 2E6 * wck_ck_ratio / m_timing_vals("rate");
+      // [P1-15/F11] 절삭 대신 반올림. 절삭은 항상 클럭을 빠르게 만들어 편향이 한쪽으로만
+      //   쌓인다 (8533/2:1 에서 +0.164 %). 반올림하면 부호가 섞여 보수적으로 된다.
+      const int tWCK_ps = (int)std::lround(2E6 / (double)rate);              // 보고/디버깅용
+      const int tCK_ps  = (int)std::lround(2E6 * wck_ck_ratio / (double)rate);
       m_timing_vals("tWCK_ps") = tWCK_ps;
       m_timing_vals("tCK_ps")  = tCK_ps;
 
       /**********************************************************************
-       * [P1-07/D2] nBL16 은 CK 단위 데이터버스 점유 사이클이며 파생값이다.
-       *   BL beat 를 CK 로 환산: nBL = BL / (2 x wck_ck_ratio)   (2 = DDR)
-       *     4:1 -> BL16/8 = 2 CK,  2:1 -> BL16/4 = 4 CK
-       *   데이터율과 무관하다. 기존 preset 의 nBL16=4 는 2:1 기준값이었고
-       *   코어 타이밍은 4:1 기준이어서 서로 모순이었다.
+       * [P1-07/D2 + P1-15/F-nBLmax] 데이터 버스 / array 사이클을 분리한다.
+       *
+       *   [DS] T339 (BG mode, CKR 4:1, WCK > 1600 MHz, BL16):
+       *     BL/n      (다른 BG 간 tCCD min) = 2 tCK
+       *     BL/n_min  (DQ 버스 점유 시간)   = 2 tCK
+       *     BL/n_max  (same-BG array column cycle time) = 4 tCK
+       *
+       *   nBL_min = BL / (2 x wck_ck_ratio)   (2 = DDR on WCK)
+       *     4:1 -> BL16/8 = 2 CK,  2:1 -> BL16/4 = 4 CK.  데이터율과 무관.
+       *     스펙의 `n` 이 곧 2 x ratio 다 (4:1 에서 n=8, 2:1 에서 n=4).
+       *
+       *   nBL_max = 2 x nBL_min  (BL16)  [DS 수치 일치]
+       *     ⚠ BL16 에서만 2배다. BG mode + BL32 는 BL/n_max = 8 tCK = 4 x BL/n_min
+       *       이고 BL/n_min 자체도 6 tCK (8 tWCK 인터리브 갭) 이다. P2 에서 BL32 를
+       *       추가할 때는 (ratio, bank ORG, BL) 색인 테이블로 바꿔야 한다.
        *********************************************************************/
       if (m_native_BL % (2 * wck_ck_ratio) != 0) {
         throw ConfigurationError(
             "{}: native BL {} is not divisible by 2 x wck_ck_ratio ({})",
             get_name(), m_native_BL, 2 * wck_ck_ratio);
       }
-      m_timing_vals("nBL16") = m_native_BL / (2 * wck_ck_ratio);
+      if (m_native_BL != 16) {
+        throw ConfigurationError(
+            "{}: only BL16 is implemented (got native BL {}). BL32 needs a "
+            "(ratio, bank-ORG, BL) indexed BL/n table — see task P2.",
+            get_name(), m_native_BL);
+      }
+      m_timing_vals("nBL_min") = m_native_BL / (2 * wck_ck_ratio);
+      m_timing_vals("nBL_max") = 2 * m_timing_vals("nBL_min");
 
       /**********************************************************************
        * [P1-14 / 원래 P3-06] nCCD_S / nCCD_L 분리
        *   upstream 은 nCCD 단일값(4)을 rank 레벨과 bankgroup 레벨에 함께 걸었다.
-       *   4:1 에서 nBL16=2 이므로 rank 레벨 4 는 데이터버스를 절반만 쓰게 만든다
-       *   (I4 위반. P1-09 assert 가 이를 검출해 이 작업이 P1 으로 앞당겨졌다).
+       *   4:1 에서 nBL_min=2 이므로 rank 레벨 4 는 데이터버스를 절반만 쓰게 만든다.
        *
-       *   nCCD_S (다른 bank group 간) = nBL16                        [DERIVED]
-       *     같은 DQ 버스에서 앞 버스트가 끝나기 전에 다음 버스트를 시작할 수 없고,
-       *     끝난 직후에는 시작할 수 있다. 따라서 물리적으로 정확히 nBL16 이다.
-       *
-       *   nCCD_L (같은 bank group 내)  = 2 x nBL16                    [EST]
-       *     upstream 의 nCCD=4 가 4:1 에서 2 x nBL16(=4) 와 일치한다 -> 그 값이
-       *     원래 tCCD_L 이었다고 해석했다. General Spec 2 확보 시 확정 (X-01).
-       *     config 로 오버라이드 가능하며 P3 의 sweep 대상.
-       *
-       *   16B mode(bankgroup=1)에서는 모든 CAS 가 같은 BG 이므로 nCCD_L 이 지배한다
-       *   ([REF] §1.2 "16B mode 는 tCCD_L 단일").
+       *   [DS] Figure 109 NOTES (4Bank/4BG mode):
+       *     "different bank groups can be issued every after tCCD_S(2 x tCK)"
+       *     "different bank in same bank group ... after tCCD_L(4 x tCK)"
+       *   → nCCD_S = BL/n_min, nCCD_L = BL/n_max. tCCD 는 순수 tCK 카운트이며
+       *     DDR4/DDR5 와 달리 ns 하한이 없다.
        *********************************************************************/
-      m_timing_vals("nCCD_S") = m_timing_vals("nBL16");
-      m_timing_vals("nCCD_L") = 2 * m_timing_vals("nBL16");
+      m_timing_vals("nCCD_S") = m_timing_vals("nBL_min");
+      m_timing_vals("nCCD_L") = m_timing_vals("nBL_max");
 
-      // Load the organization specific timings
-      int dq_id = [](int dq) -> int {
-        switch (dq) {
-          case 16: return 0;
-          default: return -1;
+      /**********************************************************************
+       * [P1-15] 코어 AC 타이밍을 ns 스펙에서 파생한다 (F1 근본 수리)
+       *   각 항목은 max(ns, nCK floor). ns 를 tCK 로 양자화하므로 tCK 가 바뀌면
+       *   사이클 수가 자동으로 따라간다 — preset 이 tCK 와 desync 될 수 없다.
+       *********************************************************************/
+      for (const auto& [name, ac] : core_ac_ns) {
+        m_timing_vals(name) = std::max<int>(JEDEC_rounding(ac.ns, tCK_ps), ac.nck_floor);
+      }
+
+      /**********************************************************************
+       * [P1-15] RL / WL 은 ns 파생이 아니라 speed bin 표에서 직접 온다 [DS] T225/T229
+       *   bin 규약이 `lo < rate <= hi` 임을 지키는 것이 중요하다. 상속 preset 은
+       *   6400 을 `6400 < r <= 7500` 행으로 잘못 읽어 nCL 20 / nCWL 11 을 썼다
+       *   (정답 17 / 9). 읽기 지연이 30 ns 대신 26.25 ns 다.
+       *********************************************************************/
+      const SpeedBin* bin = nullptr;
+      for (const auto& b : speed_bins) {
+        if (rate > b.lo && rate <= b.hi) { bin = &b; break; }
+      }
+      if (bin == nullptr) {
+        throw ConfigurationError(
+            "{}: no RL/WL speed bin covers {} Mb/s (supported {} - {}). "
+            "[DS] JESD209-5C Table 225/229.",
+            get_name(), rate, speed_bins.front().lo + 1, speed_bins.back().hi);
+      }
+      m_timing_vals("nCL")  = bin->RL;
+      m_timing_vals("nCWL") = bin->WL;
+
+      /**********************************************************************
+       * [P1-15/F12] rate 검증. 이전에는 dq_id / rate_id 를 계산해 놓고 쓰지 않아
+       *   미지원 데이터율이 조용히 통과했다.
+       *********************************************************************/
+      if (m_organization.dq != 16) {
+        throw ConfigurationError(
+            "{}: only x16 devices are modeled (got x{}). An LPDDR5X channel is x16.",
+            get_name(), m_organization.dq);
+      }
+
+
+      /**********************************************************************
+       * Refresh — [DS] JESD209-5C Table 240 (단위 ns, BG/16B mode)
+       *
+       * [P1-15/C-4] 교차 검증 결과 **32 Gb 는 JEDEC 표에 실재한다** (380/190).
+       *   P1 의 [EST] 외삽값 390/200 은 폐기하고 [DS] 값으로 교체했다.
+       *   12 Gb / 24 Gb 도 표에 있으므로 함께 등록한다 (P2 의 밀도 sweep 대비).
+       * [P1-15] tPBR2ACT 는 전 밀도 7.5 ns (이전 8 ns 는 +1 cycle 보수적 반올림).
+       *   8B mode 에서는 10 ns — P2 에서 mode 분기.
+       *********************************************************************/
+      // [P1-15/★4] tRFMab / tRFMpb 를 함께 등록한다.
+      //   tRFMpb > tRFCpb 다 (8Gb 170 vs 120, 12/16Gb 190 vs 140, 24/32Gb 260 vs 190).
+      //   RFM 을 REFpb 비용으로 모델링하면 RFM 오버헤드를 약 40 % 과소계상한다.
+      //   8 Gb 미만 밀도에는 RFM 자체가 정의되지 않는다 (-1 로 표시).
+      // [P1-15/★3] JEDEC 은 밀도를 **쌍으로** 묶는다 (6/8 -> 210, 12/16 -> 280, 24/32 -> 380).
+      //   따라서 16 Gb 값에 비율을 곱하는 외삽은 방법 자체가 틀렸다 (P1 의 390/200).
+      struct RefreshSpec { int tRFCab_ns, tRFCpb_ns, tPBR2PBR_ns, tRFMab_ns, tRFMpb_ns; };
+      static const std::map<int, RefreshSpec> refresh_by_density = {
+        //  density_Mb   tRFCab tRFCpb tPBR2PBR  tRFMab tRFMpb      label
+        {  2048, { 130,  60,  60,   -1,  -1}},   // [DS] T240  RFM 미정의
+        {  3072, { 180,  90,  90,   -1,  -1}},   // [DS] T240
+        {  4096, { 180,  90,  90,   -1,  -1}},   // [DS] T240
+        {  6144, { 210, 120,  90,   -1,  -1}},   // [DS] T240
+        {  8192, { 210, 120,  90,  210, 170}},   // [DS] T240
+        { 12288, { 280, 140,  90,  280, 190}},   // [DS] T240   <- [REF] §2 와 일치
+        { 16384, { 280, 140,  90,  280, 190}},   // [DS] T240
+        { 24576, { 380, 190,  90,  380, 260}},   // [DS] T240
+        { 32768, { 380, 190,  90,  380, 260}},   // [DS] T240   <- P1 의 [EST] 390/200 을 대체
+      };
+      constexpr float tPBR2ACT_ns = 7.5f;   // [DS] T240 (BG/16B). 8B mode 는 10 ns
+
+      // [DS] T240: tREFW = 32 ms @1x, R = 8192 REFab/tREFW -> tREFI = 32ms/8192
+      constexpr float tREFI_ns   = 3906.25f;
+      constexpr float tREFIpb_ns = 3906.25f / 8.0f;   // [DS] 488 ns
+
+      auto ref_it = refresh_by_density.find(m_organization.density);
+      if (ref_it == refresh_by_density.end()) {
+        // -1 반환 금지: 이전 구현은 배열 음수 인덱싱으로 조용히 UB 가 되었다 (D4).
+        std::string supported;
+        for (const auto& [d, _] : refresh_by_density) {
+          supported += (supported.empty() ? "" : "/") + std::to_string(d);
         }
-      }(m_organization.dq);
+        throw ConfigurationError(
+            "{}: unsupported chip density {} Mb (supported: {})",
+            get_name(), m_organization.density, supported);
+      }
+      const auto& rs = ref_it->second;
 
-      int rate_id = [](int rate) -> int {
-        switch (rate) {
-          case 6400:  return 0;
-          default:    return -1;
-        }
-      }(m_timing_vals("rate"));
-
-
-      // Refresh timings
-      // tRFC table (unit is nanosecond!)
-      // [P1-02/D4] 수리: org_presets 는 32Gb 를 광고하는데 density_id 는 -1 을 반환해
-      // TABLE[-1] (배열 음수 인덱싱, UB) 을 읽었다. 32Gb 열 추가 + default 를 예외로 교체.
-      // 32Gb 값은 [EST] 이며 권위 있는 정의는 LPDDR5X 쪽이다 (params/timing_ds.csv, [PLAN] §1.5).
-      constexpr int tRFCab_TABLE[5] = {
-      //  2Gb   4Gb   8Gb  16Gb  32Gb[EST]
-          130,  180,  210,  280,  390,
-      };
-
-      constexpr int tRFCpb_TABLE[5] = {
-      //  2Gb   4Gb   8Gb  16Gb  32Gb[EST]
-          60,   90,   120,  140,  200,
-      };
-
-      constexpr int tPBR2PBR_TABLE[5] = {
-      //  2Gb   4Gb   8Gb  16Gb  32Gb[EST]
-          60,   90,   90,   90,   90,
-      };
-
-      constexpr int tPBR2ACT_TABLE[5] = {
-      //  2Gb   4Gb   8Gb  16Gb  32Gb[EST]
-          8,    8,    8,    8,    8,
-      };
-
-      // tREFI(base) table (unit is nanosecond!)
-      constexpr int tREFI_BASE = 3906;
-      int density_id = [this](int density_Mb) -> int {
-        switch (density_Mb) {
-          case 2048:  return 0;
-          case 4096:  return 1;
-          case 8192:  return 2;
-          case 16384: return 3;
-          case 32768: return 4;
-          default:
-            // -1 반환 금지: 배열 음수 인덱싱으로 조용히 UB 가 되므로 즉시 실패시킨다.
-            throw ConfigurationError(
-                "{}: unsupported chip density {} Mb (supported: 2048/4096/8192/16384/32768)",
-                get_name(), density_Mb);
-        }
-      }(m_organization.density);
-
-      m_timing_vals("nRFCab")    = JEDEC_rounding(tRFCab_TABLE[density_id], tCK_ps);
-      m_timing_vals("nRFCpb")    = JEDEC_rounding(tRFCpb_TABLE[density_id], tCK_ps);
-      m_timing_vals("nPBR2PBR")  = JEDEC_rounding(tPBR2PBR_TABLE[density_id], tCK_ps);
-      m_timing_vals("nPBR2ACT")  = JEDEC_rounding(tPBR2ACT_TABLE[density_id], tCK_ps);
-      m_timing_vals("nREFI") = JEDEC_rounding(tREFI_BASE, tCK_ps);
+      m_timing_vals("nRFCab")   = JEDEC_rounding(rs.tRFCab_ns,   tCK_ps);
+      m_timing_vals("nRFCpb")   = JEDEC_rounding(rs.tRFCpb_ns,   tCK_ps);
+      m_timing_vals("nPBR2PBR") = JEDEC_rounding(rs.tPBR2PBR_ns, tCK_ps);
+      m_timing_vals("nPBR2ACT") = JEDEC_rounding(tPBR2ACT_ns,    tCK_ps);
+      m_timing_vals("nREFI")    = JEDEC_rounding(tREFI_ns,       tCK_ps);
+      m_timing_vals("nREFIpb")  = JEDEC_rounding(tREFIpb_ns,     tCK_ps);
+      // RFM 이 정의되지 않는 저밀도에서는 REFab/REFpb 값으로 대체한다 (RFM 자체를
+      // 발행하지 않으므로 무해하지만 -1 완전성 검사를 통과해야 한다).
+      m_timing_vals("nRFMab") = (rs.tRFMab_ns > 0)
+          ? JEDEC_rounding(rs.tRFMab_ns, tCK_ps) : m_timing_vals("nRFCab");
+      m_timing_vals("nRFMpb") = (rs.tRFMpb_ns > 0)
+          ? JEDEC_rounding(rs.tRFMpb_ns, tCK_ps) : m_timing_vals("nRFCpb");
 
       // Overwrite timing parameters with any user-provided value.
-      // 파생 파라미터(m_derived_timings)는 오버라이드 금지 — 폐합 항등식이 깨진다.
+      // 파생 파라미터(m_derived_timings)는 오버라이드 금지 — 물리 정합성이 깨진다.
       for (int i = 0; i < m_timings.size(); i++) {
         auto timing_name = std::string(m_timings(i));
         if (m_derived_timings.count(timing_name)) {
@@ -456,22 +630,37 @@ class LPDDR5X : public IDRAM, public Implementation {
         }
       }
 
-      // 파생 파라미터를 사용자가 지정했는지 확인해 조용히 무시되지 않게 한다
+      /**********************************************************************
+       * [P1-15/F4] 파생 파라미터 오버라이드 거부 — **ns 표기(tXXX)도 함께 막는다.**
+       *   이전에는 `nXXX` 만 검사해서 `-p timing.tRC=200.0` 이 조용히 무시되었다.
+       *   프레임워크가 비파생 파라미터에는 tXXX 를 정상 처리하므로, 사용자는
+       *   당연히 tRC 도 먹힐 것으로 기대한다 — 무시는 함정이다.
+       *********************************************************************/
       for (const auto& name : m_derived_timings) {
         if (name == "rate" || name == "wck_ck_ratio") continue;   // 위에서 명시적으로 처리됨
-        if (param_group("timing").param<int>(name).optional()) {
+        bool given = param_group("timing").param<int>(name).optional().has_value();
+        if (!given && name.size() > 1 && name[0] == 'n') {
+          std::string t_name = "t" + name.substr(1);
+          given = param_group("timing").param<float>(t_name).optional().has_value();
+        }
+        if (given) {
           throw ConfigurationError(
-              "{}: timing '{}' is derived and cannot be overridden. "
-              "Adjust 'rate' or 'wck_ck_ratio' instead.", get_name(), name);
+              "{}: timing '{}' is derived from the ns-based spec and cannot be overridden "
+              "(neither the 'n' nor the 't' spelling). Change 'rate', or edit core_ac_ns / "
+              "speed_bins in the device model.", get_name(), name);
         }
       }
 
       /**********************************************************************
-       * [P1-11] nRC 파생 계산
-       *   upstream preset 은 nRC=30 < nRAS=34 로 tRC >= tRAS + tRP 를 위반했다.
-       *   nRAS/nRPpb 오버라이드를 따라가도록 오버라이드 처리 뒤에 계산한다.
+       * [P1-11 + P1-15/C-7] nRC 파생 계산
+       *   [DS] T381 원문: "tRC = tRAS + tRPab with all-bank precharge
+       *                    / tRAS + tRPpb with per-bank precharge"
+       *   → per-bank 경로는 nRC, all-bank 경로는 nRCab 를 쓴다. 이전에는 all-bank
+       *     경로에도 nRC(per-bank) 를 써서 nRPab − nRPpb 만큼 낙관적이었다.
+       *   오버라이드된 nRAS/nRPpb/nRPab 를 따라가도록 오버라이드 처리 뒤에 계산한다.
        *********************************************************************/
-      m_timing_vals("nRC") = m_timing_vals("nRAS") + m_timing_vals("nRPpb");
+      m_timing_vals("nRC")   = m_timing_vals("nRAS") + m_timing_vals("nRPpb");
+      m_timing_vals("nRCab") = m_timing_vals("nRAS") + m_timing_vals("nRPab");
 
       // Check if there is any uninitialized timings
       for (int i = 0; i < m_timing_vals.size(); i++) {
@@ -480,66 +669,84 @@ class LPDDR5X : public IDRAM, public Implementation {
         }
       }
 
-      // Set read latency
-      m_read_latency = m_timing_vals("nCL") + m_timing_vals("nBL16");
+      // Set read latency  (RL + BL/n_min = 데이터의 마지막 beat 가 도착하는 시점)
+      m_read_latency = m_timing_vals("nCL") + m_timing_vals("nBL_min");
 
       check_invariants();
 
       // Populate the timing constraints
       #define V(timing) (m_timing_vals(timing))
       populate_timingcons(this, {
-          /*** Channel ***/ 
-          // CAS <-> CAS
-          /// Data bus occupancy
-          {.level = "channel", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A"}, .latency = V("nBL16")},
-          {.level = "channel", .preceding = {"WR16", "WR16A"}, .following = {"WR16", "WR16A"}, .latency = V("nBL16")},
+          /*** Channel ***/
+          // 데이터 버스 점유 — BL/n_min [DS] T339
+          {.level = "channel", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A"}, .latency = V("nBL_min")},
+          {.level = "channel", .preceding = {"WR16", "WR16A"}, .following = {"WR16", "WR16A"}, .latency = V("nBL_min")},
 
-          /*** Rank (or different BankGroup) ***/ 
-          // CAS <-> CAS
+          /*** Rank (= 다른 BankGroup 간) ***/
+          // CAS <-> CAS : tCCD_S [DS] Figure 109
           {.level = "rank", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCCD_S")},
           {.level = "rank", .preceding = {"WR16", "WR16A"}, .following = {"WR16", "WR16A"}, .latency = V("nCCD_S")},
-          /// RD <-> WR, Minimum Read to Write, Assuming tWPRE = 1 tCK                          
-          {.level = "rank", .preceding = {"RD16", "RD16A"}, .following = {"WR16", "WR16A"}, .latency = V("nCL") + V("nBL16") + 2 - V("nCWL")},
-          /// WR <-> RD, Minimum Read after Write
-          {.level = "rank", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCWL") + V("nBL16") + V("nWTRS")},
-          /// CAS <-> CAS between sibling ranks, nCS (rank switching) is needed for new DQS
-          {.level = "rank", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A", "WR16", "WR16A"}, .latency = V("nBL16") + V("nCS"), .is_sibling = true},
-          {.level = "rank", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCL")  + V("nBL16") + V("nCS") - V("nCWL"), .is_sibling = true},
-          /// CAS <-> PREab
-          {.level = "rank", .preceding = {"RD16"}, .following = {"PREA"}, .latency = V("nRTP")},
-          {.level = "rank", .preceding = {"WR16"}, .following = {"PREA"}, .latency = V("nCWL") + V("nBL16") + V("nWR")},          
+          /// RD -> WR : RL + BL/n_min + RU(tWCK2DQO/tCK) - WL
+          ///   `+2` 는 tWCK2DQO 항의 프록시다 [EST] — JEDEC T347/T348 은 8개 MR 설정에
+          ///   의존하는 식이므로 수치 확정 불가. sweep 대상.
+          {.level = "rank", .preceding = {"RD16", "RD16A"}, .following = {"WR16", "WR16A"}, .latency = V("nCL") + V("nBL_min") + 2 - V("nCWL")},
+          /// WR -> RD (다른 BG) : WL + BL/n_min + tWTR_S
+          {.level = "rank", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCWL") + V("nBL_min") + V("nWTRS")},
+          /// sibling rank 간 CAS — nCS 는 JEDEC 파라미터가 아니라 모델링 관례 [EST].
+          ///   실제 LPDDR5 는 rank1 의 WCK2CK sync 를 rank0 버스트 완료 후에야 시작할 수
+          ///   있어 (tWCKPST + tWCKPRE) 훨씬 큰 갭이 생긴다 [DS] §7.2.1.6.
+          ///   WS_FAST + WCK Always On 가정이 아니면 낙관적 — P6 에서 다룰 것.
+          {.level = "rank", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A", "WR16", "WR16A"}, .latency = V("nBL_min") + V("nCS"), .is_sibling = true},
+          {.level = "rank", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCL")  + V("nBL_min") + V("nCS") - V("nCWL"), .is_sibling = true},
+          /// CAS <-> PREA
+          ///   RD -> PRE = BL/n_min + RU(tRBTP/tCK)  [DS] T221/T340/§7.4.4
+          ///   (tRBTP 는 READ *burst end* 기준이므로 BL/n_min 을 더해야 한다)
+          {.level = "rank", .preceding = {"RD16"}, .following = {"PREA"}, .latency = V("nBL_min") + V("nRBTP")},
+          ///   WR -> PRE = WL + BL/n_min + 1 + RU(tWR/tCK)  [DS] T340  (`+1` 누락 수정)
+          {.level = "rank", .preceding = {"WR16"}, .following = {"PREA"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR")},
+          /// PRE <-> PRE : tPPD [DS] T381 (이전에는 nPPD 가 선언만 되고 미사용이었다)
+          {.level = "rank", .preceding = {"PRE", "PREA"}, .following = {"PRE", "PREA"}, .latency = V("nPPD")},
           /// RAS <-> RAS
-          {.level = "rank", .preceding = {"ACT-1"}, .following = {"ACT-1", "REFpb"}, .latency = V("nRRD")},          
-          {.level = "rank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nFAW"), .window = 4},          
-          {.level = "rank", .preceding = {"ACT-1"}, .following = {"PREA"}, .latency = V("nRAS")},          
-          {.level = "rank", .preceding = {"PREA"}, .following = {"ACT-1"}, .latency = V("nRPab")},          
-          /// RAS <-> REF
-          {.level = "rank", .preceding = {"ACT-1"}, .following = {"REFab"}, .latency = V("nRC")},          
-          {.level = "rank", .preceding = {"PRE"}, .following = {"REFab"}, .latency = V("nRPpb")},          
-          {.level = "rank", .preceding = {"PREA"}, .following = {"REFab"}, .latency = V("nRPab")},          
-          {.level = "rank", .preceding = {"RD16A"}, .following = {"REFab"}, .latency = V("nRPpb") + V("nRTP")},          
-          {.level = "rank", .preceding = {"WR16A"}, .following = {"REFab"}, .latency = V("nCWL") + V("nBL16") + V("nWR") + V("nRPpb")},          
-          {.level = "rank", .preceding = {"REFab"}, .following = {"REFab", "ACT-1", "REFpb"}, .latency = V("nRFCab")},          
-          {.level = "rank", .preceding = {"ACT-1"},   .following = {"REFpb"}, .latency = V("nPBR2ACT")},  
-          {.level = "rank", .preceding = {"REFpb"}, .following = {"REFpb"}, .latency = V("nPBR2PBR")},  
+          {.level = "rank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRRD")},
+          {.level = "rank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nFAW"), .window = 4},
+          {.level = "rank", .preceding = {"ACT-1"}, .following = {"PREA"}, .latency = V("nRAS")},
+          {.level = "rank", .preceding = {"PREA"}, .following = {"ACT-1"}, .latency = V("nRPab")},
+          /// RAS <-> REF  — all-bank 경로는 nRCab (= nRAS + nRPab) [DS] T381
+          {.level = "rank", .preceding = {"ACT-1"}, .following = {"REFab"}, .latency = V("nRCab")},
+          {.level = "rank", .preceding = {"PRE"}, .following = {"REFab"}, .latency = V("nRPpb")},
+          {.level = "rank", .preceding = {"PREA"}, .following = {"REFab"}, .latency = V("nRPab")},
+          {.level = "rank", .preceding = {"RD16A"}, .following = {"REFab"}, .latency = V("nBL_min") + V("nRBTP") + V("nRPpb")},
+          {.level = "rank", .preceding = {"WR16A"}, .following = {"REFab"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR") + V("nRPpb")},
+          {.level = "rank", .preceding = {"REFab"}, .following = {"REFab", "ACT-1", "REFpb"}, .latency = V("nRFCab")},
+          /// per-bank refresh — [P1-15/F6] 방향 수정: tpbR2act 는 **REFpb -> ACT** 다.
+          ///   이전 코드는 {preceding: ACT-1, following: REFpb} 로 반대였다
+          ///   (upstream issue #28 과 동일 결함).
+          {.level = "rank", .preceding = {"REFpb"}, .following = {"ACT-1"}, .latency = V("nPBR2ACT")},
+          {.level = "rank", .preceding = {"REFpb"}, .following = {"REFpb"}, .latency = V("nPBR2PBR")},
 
-          /*** Same Bank Group ***/ 
-          /// CAS <-> CAS
-          {.level = "bankgroup", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCCD_L")},          
-          {.level = "bankgroup", .preceding = {"WR16", "WR16A"}, .following = {"WR16", "WR16A"}, .latency = V("nCCD_L")},          
-          {.level = "bankgroup", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCWL") + V("nBL16") + V("nWTRL")},
+          /*** Same Bank Group ***/
+          // CAS <-> CAS : tCCD_L = BL/n_max [DS] Figure 109
+          {.level = "bankgroup", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCCD_L")},
+          {.level = "bankgroup", .preceding = {"WR16", "WR16A"}, .following = {"WR16", "WR16A"}, .latency = V("nCCD_L")},
+          /// WR -> RD (같은 BG) : WL + **BL/n_max** + tWTR_L  [DS] T340
+          ///   same-BG 는 array column cycle time 이 지배하므로 BL/n_max 를 쓴다.
+          ///   이전에는 단일 nBL16 뿐이어서 이 지점이 낙관적이었다.
+          {.level = "bankgroup", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCWL") + V("nBL_max") + V("nWTRL")},
           /// RAS <-> RAS
-          {.level = "bankgroup", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRRD")},  
+          {.level = "bankgroup", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRRD")},
 
-          /*** Bank ***/ 
-          {.level = "bank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRC")},  
-          {.level = "bank", .preceding = {"ACT-1"}, .following = {"RD16", "RD16A", "WR16", "WR16A"}, .latency = V("nRCD")},  
-          {.level = "bank", .preceding = {"ACT-1"}, .following = {"PRE"}, .latency = V("nRAS")},  
-          {.level = "bank", .preceding = {"PRE"}, .following = {"ACT-1"}, .latency = V("nRPpb")},  
-          {.level = "bank", .preceding = {"RD16"},  .following = {"PRE"}, .latency = V("nRTP")},  
-          {.level = "bank", .preceding = {"WR16"},  .following = {"PRE"}, .latency = V("nCWL") + V("nBL16") + V("nWR")},  
-          {.level = "bank", .preceding = {"RD16A"}, .following = {"ACT-1"}, .latency = V("nRTP") + V("nRPpb")},  
-          {.level = "bank", .preceding = {"WR16A"}, .following = {"ACT-1"}, .latency = V("nCWL") + V("nBL16") + V("nWR") + V("nRPpb")},  
+          /*** Bank ***/
+          {.level = "bank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRC")},
+          {.level = "bank", .preceding = {"ACT-1"}, .following = {"RD16", "RD16A", "WR16", "WR16A"}, .latency = V("nRCD")},
+          {.level = "bank", .preceding = {"ACT-1"}, .following = {"PRE"}, .latency = V("nRAS")},
+          {.level = "bank", .preceding = {"PRE"}, .following = {"ACT-1"}, .latency = V("nRPpb")},
+          {.level = "bank", .preceding = {"RD16"},  .following = {"PRE"}, .latency = V("nBL_min") + V("nRBTP")},
+          {.level = "bank", .preceding = {"WR16"},  .following = {"PRE"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR")},
+          {.level = "bank", .preceding = {"RD16A"}, .following = {"ACT-1"}, .latency = V("nBL_min") + V("nRBTP") + V("nRPpb")},
+          {.level = "bank", .preceding = {"WR16A"}, .following = {"ACT-1"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR") + V("nRPpb")},
+          /// [P1-15/F6] REFpb 가 대상 bank 를 실제로 블로킹하도록 nRFCpb 를 건다.
+          ///   이전에는 nRFCpb 가 어떤 제약에도 쓰이지 않아 REFpb 직후 ACT 가 가능했다.
+          {.level = "bank", .preceding = {"REFpb"}, .following = {"ACT-1", "RD16", "WR16", "REFpb"}, .latency = V("nRFCpb")},
         }
       );
       #undef V
@@ -562,7 +769,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     void check_invariants() {
       const int    dq       = m_organization.dq;
       const int    rate     = m_timing_vals("rate");
-      const int    nBL16    = m_timing_vals("nBL16");
+      const int    nBL_min  = m_timing_vals("nBL_min");
       const int    tCK_ps   = m_timing_vals("tCK_ps");
       const double tx_bytes = (double)m_internal_prefetch_size * m_channel_width / 8.0;
 
@@ -575,15 +782,19 @@ class LPDDR5X : public IDRAM, public Implementation {
             "An LPDDR5X channel is exactly one x{} device wide.",
             get_name(), m_channel_width, dq, dq);
       }
-      if (m_internal_prefetch_size != m_native_BL) {
+      // [P1-15/F7] 주소 매퍼가 실제로 읽는 것은 **베이스 클래스** 멤버다.
+      //   파생 클래스 멤버만 검사하면 P2 의 8B mode 에서 32 로 바꿀 때
+      //   RAMULATOR_DECLARE_SPECS() 스냅샷 이후라 매퍼는 16 을 계속 쓰고 I5 는 통과한다.
+      if (IDRAM::m_internal_prefetch_size != m_native_BL) {
         throw ConfigurationError(
-            "{} [I5]: internal prefetch size ({}) must equal native BL ({}). "
-            "One CAS command transfers exactly one burst.",
-            get_name(), m_internal_prefetch_size, m_native_BL);
+            "{} [I5]: IDRAM::m_internal_prefetch_size ({}) must equal native BL ({}). "
+            "If you changed the prefetch size after init(), re-publish it to the base class "
+            "(the address mapper reads the base member).",
+            get_name(), IDRAM::m_internal_prefetch_size, m_native_BL);
       }
       // 채널당 page = column 단위 수 x tx  ==  데이터시트 page (column x dq / 8)
       const long page_from_mapper =
-          (long)(m_organization.count[m_levels["column"]] / m_internal_prefetch_size) * (long)tx_bytes;
+          (long)(m_organization.count[m_levels["column"]] / IDRAM::m_internal_prefetch_size) * (long)tx_bytes;
       const long page_from_spec =
           (long)m_organization.count[m_levels["column"]] * dq / 8;
       if (page_from_mapper != page_from_spec) {
@@ -595,29 +806,40 @@ class LPDDR5X : public IDRAM, public Implementation {
 
       // ---- I1 버스 폐합 -------------------------------------------------
       const double peak_GBps     = (double)dq * rate / 8.0 / 1000.0;
-      const double modeled_GBps  = tx_bytes / (nBL16 * tCK_ps * 1e-12) / 1e9;
+      const double modeled_GBps  = tx_bytes / (nBL_min * tCK_ps * 1e-12) / 1e9;
       const double rel_err       = std::abs(modeled_GBps - peak_GBps) / peak_GBps;
       if (rel_err > 0.005) {
         throw ConfigurationError(
             "{} [I1] bus-closure violated: data bus can carry {:.3f} GB/s but the "
             "physical peak is {:.3f} GB/s ({:+.1f} %).\n"
-            "  tx={:.0f} B  nBL16={}  tCK={} ps  tWCK={} ps  wck_ck_ratio={}\n"
-            "  Expected nBL16 = native_BL / (2 x wck_ck_ratio) = {}.",
+            "  tx={:.0f} B  nBL_min={}  tCK={} ps  tWCK={} ps  wck_ck_ratio={}\n"
+            "  Expected nBL_min = native_BL / (2 x wck_ck_ratio) = {}.",
             get_name(), modeled_GBps, peak_GBps, (modeled_GBps / peak_GBps - 1.0) * 100.0,
-            tx_bytes, nBL16, tCK_ps, m_timing_vals("tWCK_ps"), m_timing_vals("wck_ck_ratio"),
+            tx_bytes, nBL_min, tCK_ps, m_timing_vals("tWCK_ps"), m_timing_vals("wck_ck_ratio"),
             m_native_BL / (2 * m_timing_vals("wck_ck_ratio")));
       }
 
       // ---- I4 무공백 조건 -----------------------------------------------
-      // 다른 bank group 간 CAS-to-CAS 간격이 버스트 길이보다 크면 데이터버스에
-      // 공백이 생겨 피크에 도달할 수 없다. (nCCD_S/nCCD_L 분리는 P3-06)
-      if (m_timing_vals("nCCD_S") > nBL16) {
+      // [P1-15/F3] 이전 검사는 `nCCD_S > nBL_min` 이었으나 nCCD_S 가 nBL_min 으로
+      //   파생되므로 **절대 발동할 수 없는 항진명제**였다. I1 이 주장하는 대역폭이
+      //   실제로 달성 가능한지는 bankgroup 개수에 달려 있다:
+      //     bankgroup > 1 (BG mode) -> BG 인터리빙으로 nCCD_S 가 유효 간격
+      //     bankgroup == 1 (16B/8B) -> 모든 CAS 가 같은 BG -> nCCD_L 이 유효 간격
+      //   따라서 유효 간격으로 검사해야 한다.
+      const int n_bg = m_organization.count[m_levels["bankgroup"]];
+      const int nCCD_eff = (n_bg > 1) ? m_timing_vals("nCCD_S") : m_timing_vals("nCCD_L");
+      if (nCCD_eff > nBL_min) {
         throw ConfigurationError(
-            "{} [I4] gapless-bus violated: nCCD_S ({}) > nBL16 ({}). "
-            "The data bus would idle {} of {} cycles, capping bandwidth at {:.1f} % of peak.",
-            get_name(), m_timing_vals("nCCD_S"), nBL16,
-            m_timing_vals("nCCD_S") - nBL16, m_timing_vals("nCCD_S"),
-            100.0 * nBL16 / m_timing_vals("nCCD_S"));
+            "{} [I4] gapless-bus violated: effective CAS-to-CAS spacing {} > nBL_min {} "
+            "(bankgroup={}, nCCD_S={}, nCCD_L={}).\n"
+            "  The data bus would idle {} of {} cycles, capping bandwidth at {:.1f} % of peak, "
+            "so the I1 closure claim is not achievable by any workload.\n"
+            "  With bankgroup == 1 every CAS is same-bank-group, so nCCD_L governs. "
+            "[DS] JESD209-5C Table 306 gives 16B mode a single 'Any Bank to Bank' tCCD "
+            "equal to BL/n_min - if you are modeling 16B mode, set nCCD_L = nBL_min.",
+            get_name(), nCCD_eff, nBL_min, n_bg,
+            m_timing_vals("nCCD_S"), m_timing_vals("nCCD_L"),
+            nCCD_eff - nBL_min, nCCD_eff, 100.0 * nBL_min / nCCD_eff);
       }
       if (m_timing_vals("nCCD_L") < m_timing_vals("nCCD_S")) {
         throw ConfigurationError(
@@ -625,11 +847,19 @@ class LPDDR5X : public IDRAM, public Implementation {
             "tighter than different-bank-group spacing.",
             get_name(), m_timing_vals("nCCD_L"), m_timing_vals("nCCD_S"));
       }
+      if (m_timing_vals("nBL_max") < nBL_min) {
+        throw ConfigurationError("{} [I4]: nBL_max ({}) < nBL_min ({})",
+            get_name(), m_timing_vals("nBL_max"), nBL_min);
+      }
 
-      // ---- I3 타이밍 정합 -----------------------------------------------
+      // ---- I3 타이밍 정합 (관계식) --------------------------------------
       if (m_timing_vals("nRC") < m_timing_vals("nRAS") + m_timing_vals("nRPpb")) {
         throw ConfigurationError("{} [I3]: nRC ({}) < nRAS ({}) + nRPpb ({})",
             get_name(), m_timing_vals("nRC"), m_timing_vals("nRAS"), m_timing_vals("nRPpb"));
+      }
+      if (m_timing_vals("nRCab") < m_timing_vals("nRAS") + m_timing_vals("nRPab")) {
+        throw ConfigurationError("{} [I3]: nRCab ({}) < nRAS ({}) + nRPab ({})",
+            get_name(), m_timing_vals("nRCab"), m_timing_vals("nRAS"), m_timing_vals("nRPab"));
       }
       if (m_timing_vals("nRPab") < m_timing_vals("nRPpb")) {
         throw ConfigurationError("{} [I3]: nRPab ({}) < nRPpb ({})",
@@ -639,24 +869,89 @@ class LPDDR5X : public IDRAM, public Implementation {
         throw ConfigurationError("{} [I3]: nRFCab ({}) <= nRFCpb ({})",
             get_name(), m_timing_vals("nRFCab"), m_timing_vals("nRFCpb"));
       }
+      // [P1-15/F17] 합성 latency 가 음수가 되면 std::max 가 제약을 조용히 삭제한다.
+      if (m_timing_vals("nCL") + nBL_min + 2 < m_timing_vals("nCWL")) {
+        throw ConfigurationError(
+            "{} [I3]: RD->WR latency would be negative (nCL {} + nBL_min {} + 2 < nCWL {})",
+            get_name(), m_timing_vals("nCL"), nBL_min, m_timing_vals("nCWL"));
+      }
+      if (m_timing_vals("nCL") + nBL_min + m_timing_vals("nCS") < m_timing_vals("nCWL")) {
+        throw ConfigurationError(
+            "{} [I3]: sibling-rank WR->RD latency would be negative "
+            "(nCL {} + nBL_min {} + nCS {} < nCWL {})",
+            get_name(), m_timing_vals("nCL"), nBL_min, m_timing_vals("nCS"),
+            m_timing_vals("nCWL"));
+      }
+
+      /********************************************************************
+       * [P1-15/F2] I3b — **절대 시간 앵커**.
+       *
+       * 위의 I3 은 전부 관계식이라 스케일 불변이다. I1 도 nBL_min 과 tCK 가
+       * 함께 스케일되므로 tCK 가 틀려도 100 % 로 닫힌다. 즉 기존 불변식 전체가
+       * "코어 타이밍이 물리적으로 불가능하게 빠르다" 는 결함(F1)에 대해 **맹목**이었다.
+       * 실제 시간을 JEDEC 하한과 직접 비교해야 그 계열의 결함을 잡을 수 있다.
+       *
+       * ns 기준 스펙(core_ac_ns)에서 파생하는 현 구조에서는 항상 통과하지만,
+       * 누군가 다시 사이클 기반 preset 을 도입하면 즉시 발동한다.
+       *******************************************************************/
+      // 허용치: JEDEC_rounding 자신이 허용하는 미달분.
+      //   base/utils.cpp 의 식은 ((t_ps*1000/tCK) + 974)/1000 = floor(x + 0.974)
+      //   = ceil(x - 0.026) 이므로 결과가 요구치보다 최대 0.026 tCK 짧을 수 있다.
+      //   이는 JEDEC 의 반올림 규약(클럭 공차 흡수)이므로 위반이 아니다.
+      //   그래도 2배 오차 같은 실제 결함은 그대로 잡힌다.
+      const double jedec_slack_ns = 0.026 * tCK_ps / 1000.0;
+      for (const auto& [name, ac] : core_ac_ns) {
+        if (ac.ns <= 0.0f) continue;                       // nCK 하한만 있는 항목
+        const double actual_ns = m_timing_vals(name) * tCK_ps / 1000.0;
+        if (actual_ns < ac.ns - jedec_slack_ns) {
+          throw ConfigurationError(
+              "{} [I3b] absolute-time floor violated: {} = {} cycles x {} ps = {:.3f} ns "
+              "but JEDEC requires >= {:.3f} ns (JEDEC rounding slack {:.3f} ns).\n"
+              "  A cycle count that is correct at one tCK becomes physically impossible at "
+              "another. Keep the spec in ns (core_ac_ns) and derive cycles from tCK.",
+              get_name(), name, m_timing_vals(name), tCK_ps, actual_ns, ac.ns,
+              jedec_slack_ns);
+        }
+      }
     };
 
     void set_actions() {
       m_actions.resize(m_levels.size(), std::vector<ActionFunc_t<Node>>(m_commands.size()));
 
-      // Rank Actions
+      /**********************************************************************
+       * Rank Actions — WCK2CK sync 만료 시각 추적
+       *
+       * [P1-15/F-#32] **버그 수리**: 이전 코드는 `m_timings["nCL"]` 을 썼는데
+       *   `m_timings` 는 `constexpr ImplDef` 이므로 그 첨자 연산은 **타이밍 값이 아니라
+       *   배열 인덱스**를 반환한다 (예: "nCL" -> 8). 즉 만료 창이 타이밍과 무관한
+       *   쓰레기 값이었다. upstream issue #32 와 동일 결함이며, 값을 읽으려면
+       *   `m_timing_vals` (SpecLUT) 를 봐야 한다. 비캡처 람다에서는 노드를 통해
+       *   `node->m_spec->m_timing_vals(...)` 로 접근한다.
+       *   (이 결함은 ns 기준 재구조화 중 컴파일 에러로 드러났다 — nBL16 을 nBL_min 으로
+       *    바꾸자 consteval 첨자가 존재하지 않는 이름을 찾아 실패했다.)
+       *
+       * [P1-15/A-9] 만료 창도 정정: [DS] §7.4.x 는 재동기화 조건을
+       *   `RL + BL/n_max + RU(tWCKPST/tCK)` 로 규정한다. 이전에는 BL/n_**min** 을
+       *   써서 창이 짧아 CAS sync 를 스펙보다 자주 삽입했다 (소폭 비관).
+       *   tWCKPST 는 8533/9600 수치를 확보하지 못해 생략했다 `[EST]` — 창이 여전히
+       *   약간 짧으므로 sync 삽입은 보수적(과다) 방향이다.
+       *********************************************************************/
       m_actions[m_levels["rank"]][m_commands["PREA"]] = Lambdas::Action::Rank::PREab<LPDDR5X>;
       m_actions[m_levels["rank"]][m_commands["CASRD"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
-        node->m_final_synced_cycle = clk + m_timings["nCL"] + m_timings["nBL16"] + 1; 
+        auto& tv = node->m_spec->m_timing_vals;
+        node->m_final_synced_cycle = clk + tv("nCL") + tv("nBL_max") + 1;
       };
       m_actions[m_levels["rank"]][m_commands["CASWR"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
-        node->m_final_synced_cycle = clk + m_timings["nCWL"] + m_timings["nBL16"] + 1; 
+        auto& tv = node->m_spec->m_timing_vals;
+        node->m_final_synced_cycle = clk + tv("nCWL") + tv("nBL_max") + 1;
       };
       m_actions[m_levels["rank"]][m_commands["RD16"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
-        node->m_final_synced_cycle = clk + m_timings["nCL"] + m_timings["nBL16"]; 
+        auto& tv = node->m_spec->m_timing_vals;
+        node->m_final_synced_cycle = clk + tv("nCL") + tv("nBL_max");
       };
       m_actions[m_levels["rank"]][m_commands["WR16"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
-        node->m_final_synced_cycle = clk + m_timings["nCWL"] + m_timings["nBL16"]; 
+        auto& tv = node->m_spec->m_timing_vals;
+        node->m_final_synced_cycle = clk + tv("nCWL") + tv("nBL_max");
       };
       // Bank actions
       m_actions[m_levels["bank"]][m_commands["ACT-1"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
