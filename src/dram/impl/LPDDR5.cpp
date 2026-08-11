@@ -276,35 +276,43 @@ class LPDDR5 : public IDRAM, public Implementation {
 
       // Refresh timings
       // tRFC table (unit is nanosecond!)
-      constexpr int tRFCab_TABLE[4] = {
-      //  2Gb   4Gb   8Gb  16Gb
-          130,  180,  210,  280, 
+      // [P1-02/D4] 수리: org_presets 는 32Gb 를 광고하는데 density_id 는 -1 을 반환해
+      // TABLE[-1] (배열 음수 인덱싱, UB) 을 읽었다. 32Gb 열 추가 + default 를 예외로 교체.
+      // 32Gb 값은 [EST] 이며 권위 있는 정의는 LPDDR5X 쪽이다 (params/timing_ds.csv, [PLAN] §1.5).
+      constexpr int tRFCab_TABLE[5] = {
+      //  2Gb   4Gb   8Gb  16Gb  32Gb[EST]
+          130,  180,  210,  280,  390,
       };
 
-      constexpr int tRFCpb_TABLE[4] = {
-      //  2Gb   4Gb   8Gb  16Gb
-          60,   90,   120,  140, 
+      constexpr int tRFCpb_TABLE[5] = {
+      //  2Gb   4Gb   8Gb  16Gb  32Gb[EST]
+          60,   90,   120,  140,  200,
       };
 
-      constexpr int tPBR2PBR_TABLE[4] = {
-      //  2Gb   4Gb   8Gb  16Gb
-          60,   90,   90,  90, 
+      constexpr int tPBR2PBR_TABLE[5] = {
+      //  2Gb   4Gb   8Gb  16Gb  32Gb[EST]
+          60,   90,   90,   90,   90,
       };
 
-      constexpr int tPBR2ACT_TABLE[4] = {
-      //  2Gb   4Gb   8Gb  16Gb
-          8,    8,    8,   8, 
+      constexpr int tPBR2ACT_TABLE[5] = {
+      //  2Gb   4Gb   8Gb  16Gb  32Gb[EST]
+          8,    8,    8,    8,    8,
       };
 
       // tREFI(base) table (unit is nanosecond!)
       constexpr int tREFI_BASE = 3906;
-      int density_id = [](int density_Mb) -> int { 
+      int density_id = [this](int density_Mb) -> int {
         switch (density_Mb) {
           case 2048:  return 0;
           case 4096:  return 1;
           case 8192:  return 2;
           case 16384: return 3;
-          default:    return -1;
+          case 32768: return 4;
+          default:
+            // -1 반환 금지: 배열 음수 인덱싱으로 조용히 UB 가 되므로 즉시 실패시킨다.
+            throw ConfigurationError(
+                "{}: unsupported chip density {} Mb (supported: 2048/4096/8192/16384/32768)",
+                get_name(), density_Mb);
         }
       }(m_organization.density);
 
@@ -460,7 +468,12 @@ class LPDDR5 : public IDRAM, public Implementation {
           case m_states["Closed"]: return m_commands["ACT-1"];
           case m_states["Pre-Opened"]: return m_commands["ACT-2"];
           case m_states["Opened"]: {
-            if (node->m_row_state.find(0) != node->m_row_state.end()) {
+            // [P1-01/D3] 수리: 하드코딩된 row id 0 -> 실제 요청 row.
+            // 기존 코드는 find(0) 이어서 row != 0 을 열면 preq 가 영원히 PRE 를 반환하고
+            // ACT/PRE 가 무한 반복 -> 요청이 active buffer 에 잔류 -> refresh PREA 영구 차단
+            // -> priority buffer 오버플로 -> "Failed to send refresh!" abort.
+            // 증거: validation/baseline_evidence/FINDINGS.md (D3)
+            if (node->m_row_state.find(addr_vec[m_levels["row"]]) != node->m_row_state.end()) {
               Node* rank = node->m_parent_node->m_parent_node;
               if (rank->m_final_synced_cycle < clk) {
                 return m_commands["CASRD"];
@@ -482,7 +495,12 @@ class LPDDR5 : public IDRAM, public Implementation {
           case m_states["Closed"]: return m_commands["ACT-1"];
           case m_states["Pre-Opened"]: return m_commands["ACT-2"];
           case m_states["Opened"]: {
-            if (node->m_row_state.find(0) != node->m_row_state.end()) {
+            // [P1-01/D3] 수리: 하드코딩된 row id 0 -> 실제 요청 row.
+            // 기존 코드는 find(0) 이어서 row != 0 을 열면 preq 가 영원히 PRE 를 반환하고
+            // ACT/PRE 가 무한 반복 -> 요청이 active buffer 에 잔류 -> refresh PREA 영구 차단
+            // -> priority buffer 오버플로 -> "Failed to send refresh!" abort.
+            // 증거: validation/baseline_evidence/FINDINGS.md (D3)
+            if (node->m_row_state.find(addr_vec[m_levels["row"]]) != node->m_row_state.end()) {
               Node* rank = node->m_parent_node->m_parent_node;
               if (rank->m_final_synced_cycle < clk) {
                 return m_commands["CASWR"];

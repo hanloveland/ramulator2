@@ -14,6 +14,7 @@ target_sources(
   impl/DDR5-VRR.cpp
   impl/DDR5-RVRR.cpp
   impl/LPDDR5.cpp
+  impl/LPDDR5X.cpp
   impl/HBM.cpp
   impl/HBM2.cpp
   impl/HBM3.cpp
