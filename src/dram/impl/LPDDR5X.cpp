@@ -10,34 +10,9 @@ class LPDDR5X : public IDRAM, public Implementation {
   RAMULATOR_REGISTER_IMPLEMENTATION(IDRAM, LPDDR5X, "LPDDR5X", "LPDDR5X/SOCAMM Device Model")
 
   public:
-    inline static const std::map<std::string, Organization> org_presets = {
-      //   name           density   DQ   Ch Ra Bg Ba   Ro     Co
-      // [DS] JESD209-5C Table 6 / Table 10 — 전 밀도(2~32 Gb) 공통:
-      //   16 bank (BG mode = 4 BG x 4 bank), 64 column, 256-bit prefetch, page 2048 B.
-      //   밀도 스케일링은 **row 축으로만** 일어난다.
-      //
-      // ⚠ LPDDR5X 에는 8B mode 가 없다 ([DS] §2.2.3: "the contents of this standard
-      //   related to 8B Mode apply only to LPDDR5 SDRAM and do not apply to LPDDR5X",
-      //   MR3 NOTE 7 도 동일). 따라서 8B preset 은 제공하지 않는다.
-      //   ([REF] §1.1 의 "8B mode: 8Gb 미지원 / 12·16Gb 지원" 은 방향이 반대다 —
-      //    실제 경계는 밀도가 아니라 LPDDR5 vs LPDDR5X 다.)
-      {"LPDDR5X_2Gb_x16",  {2<<10,   16, {1, 1, 4, 4, 1<<13, 1<<10}}},
-      {"LPDDR5X_4Gb_x16",  {4<<10,   16, {1, 1, 4, 4, 1<<14, 1<<10}}},
-      {"LPDDR5X_8Gb_x16",  {8<<10,   16, {1, 1, 4, 4, 1<<15, 1<<10}}},
-      // 비2진 밀도: 유효 row 는 49152 개인데 주소 필드는 R[15:0] 이고
-      // **R14 = 0 when R15 = 1** 이라는 구멍이 있다 [DS] Table 6.
-      // Ramulator 의 row 개수는 유효 개수(49152)로 두는 것이 맞지만, RowHammer 처럼
-      // row 인접성이 중요한 연구에서는 이 구멍을 별도로 모델링해야 한다.
-      {"LPDDR5X_12Gb_x16", {12<<10,  16, {1, 1, 4, 4, 49152, 1<<10}}},
-      {"LPDDR5X_16Gb_x16", {16<<10,  16, {1, 1, 4, 4, 1<<16, 1<<10}}},
-      {"LPDDR5X_24Gb_x16", {24<<10,  16, {1, 1, 4, 4, 98304, 1<<10}}},   // 동일한 row 구멍
-      // ⚠ monolithic 32 Gb/channel die 는 [DS] MR8 OP[5:2]=1000b 로 표준에 정의되어
-      //   있으나 **출하 제품이 없다**. Micron 부품표의 "32Gb" 는 패키지 밀도다
-      //   (MT62F512M32D1 = 8 Gb/ch die 4개). 채널당 32 Gb 를 실제로 얻는 방법은
-      //   x8 byte-slicing 이며 (MT62F4G32D8DV-020, 16 GB x32 @9600), 그 경우
-      //   refresh 는 die 밀도(16 Gb -> 280/140)를 따른다. -> P2 에서 별 preset 으로.
-      {"LPDDR5X_32Gb_x16", {32<<10,  16, {1, 1, 4, 4, 1<<17, 1<<10}}},
-    };
+    // [P2-03] org_presets 는 params/org.csv 에서 생성된다.
+    //   재생성: python3 scripts/gen_presets.py   /  동기화 검사: --check (V-06)
+    #include "LPDDR5X_presets.inc"
 
     /**********************************************************************
      * [P1-15] 타이밍 스펙을 **ns 기준**으로 보관하고 CK 값은 전부 파생한다.
@@ -77,19 +52,35 @@ class LPDDR5X : public IDRAM, public Implementation {
                                 //       실제로는 rank-to-rank read 갭이 훨씬 크다 (교차검증 A-8) -> P6
     };
 
-    // RL / WL / nRBTP speed bin. [DS] T225/T229, CKR 4:1, RL Set 0 / WL Set A,
-    // DVFSC disabled, Link ECC off.  bin 규약: lo < rate <= hi  (JEDEC 의 `>` / `<=`)
-    struct SpeedBin { int lo, hi, RL, WL; bool is_ds; };
+    /**********************************************************************
+     * RL / WL speed bin — [DS] T225/T229, RL Set 0 / WL Set A, Link ECC off.
+     *
+     * **bin 키는 데이터율이 아니라 CK 주파수다.** RL/WL 은 CK 사이클로 규정되고
+     * 절대 시간으로는 거의 일정하므로(RL 21.25-21.82 ns, WL 11.25-12.00 ns),
+     * 사이클 수는 CK 주파수만으로 결정된다.
+     *
+     * 이렇게 하면 WCK:CK 비율이 자동으로 처리된다 — 3200 Mb/s @2:1 은
+     * CK 800 MHz 로 6400 Mb/s @4:1 과 **같은 행**이다. 데이터율로 색인하면
+     * 16B mode 의 legal 범위(<=3200, 확장 4267)가 [DS] 표(4800-8533)와
+     * 겹치지 않아 16B mode 를 아예 모델링할 수 없었다.
+     *
+     * bin 규약: lo < CK <= hi  (JEDEC 의 `>` / `<=`). 단위 kHz.
+     * CK_kHz = rate * 1000 / (2 * wck_ck_ratio)
+     *********************************************************************/
+    struct SpeedBin { int ck_lo_kHz, ck_hi_kHz, RL, WL; bool is_ds; const char* src; };
 
     inline static const std::vector<SpeedBin> speed_bins = {
-      {4800, 5500, 15,  8, true },   // [DS]
-      {5500, 6000, 16,  9, true },   // [DS]
-      {6000, 6400, 17,  9, true },   // [DS]  <- 6400 은 이 bin. 상속 preset 은 아래 행을 잘못 읽었다
-      {6400, 7500, 20, 11, true },   // [DS]
-      {7500, 8533, 23, 12, true },   // [DS]  JESD209-5C 의 MR2 인코딩은 여기서 끝난다
-      {8533, 9600, 26, 14, false},   // [EST] 9600 은 JEDEC 빈이 아니라 Micron 스피드그레이드(-020).
-                                     //       RL/WL 이 ns 로 거의 일정한 점(RL 21.25-21.82ns,
-                                     //       WL 11.25-12.0ns)을 이용한 외삽. sweep 대상.
+      // CK 하한/상한(kHz)                RL  WL  [DS]?  대응 (rate @ ratio)
+      { 600'000,  687'500, 15,  8, true,  "T225/T229  4800<r<=5500 @4:1  (2400<r<=2750 @2:1)"},
+      { 687'500,  750'000, 16,  9, true,  "T225/T229  5500<r<=6000 @4:1  (2750<r<=3000 @2:1)"},
+      { 750'000,  800'000, 17,  9, true,  "T225/T229  6000<r<=6400 @4:1  (3000<r<=3200 @2:1)"},
+      { 800'000,  937'500, 20, 11, true,  "T225/T229  6400<r<=7500 @4:1  (3200<r<=3750 @2:1)"},
+      { 937'500, 1'067'000, 23, 12, true, "T225/T229  7500<r<=8533 @4:1  (3750<r<=4267 @2:1)"},
+      // [EST] 9600 은 JEDEC 빈이 아니다 — JESD209-5C 의 MR2 인코딩은 8533 에서 끝나고
+      //   9600 은 Micron 스피드그레이드(-020)로만 존재한다. RL/WL 이 ns 로 거의 일정한
+      //   점을 이용한 외삽 (RL 21.4ns / 1200MHz = 25.7 -> 26, WL 11.5ns -> 13.8 -> 14).
+      //   sweep 대상이며 X-01 확보 시 확정.
+      {1'067'000, 1'200'000, 26, 14, false, "[EST] extrapolated (RL/WL ~constant in ns)"},
     };
 
     // 데이터율 + WCK:CK 비율 조합. 코어 타이밍은 위 표에서 파생되므로 여기엔 없다.
@@ -116,9 +107,28 @@ class LPDDR5X : public IDRAM, public Implementation {
     // const 를 뗀 이유: P2 의 8B mode 에서 32 로 바뀐다 (BL32, page 4096 B).
     int m_internal_prefetch_size = 16;
 
-    // native burst length. BG/16B mode = 16, 8B mode = 32 (P2 에서 설정).
-    // nBL16 파생과 폐합 항등식 검사의 기준값.
+    // native burst length. BL16 이 default 이고 BL32 는 RD32/WR32 로 커맨드 선택 가능하다
+    // ([DS-A] features: "Command-selectable burst lengths (BL = 16 or 32) in bank group or
+    //  16-bank modes"). 현재 모델은 BL16 만 구현한다 — BG mode + BL32 는 4:1 에서
+    // 8 tWCK 인터리브 갭이 있어 BL/n_min 이 6 tCK 가 되므로 별도 테이블이 필요하다.
     int m_native_BL = 16;
+
+    /**********************************************************************
+     * [P2] Bank mode
+     *   LPDDR5X 는 BG mode 와 16B mode 만 갖는다. **8B mode 는 없다** —
+     *   [DS] §2.2.3: "the contents of this standard related to 8B Mode apply only to
+     *   LPDDR5 SDRAM and do not apply to LPDDR5X SDRAM", MR3 NOTE 7 도 동일.
+     *   bankgroup 개수로 판별한다 (BG mode = 4 BG x 4 bank, 16B mode = 1 x 16 bank).
+     *********************************************************************/
+    enum class BankMode { BG, B16 };
+    BankMode m_bank_mode = BankMode::BG;
+
+    // RL/WL 을 [EST] 빈에서 가져왔는지. 결과에 라벨을 남기기 위한 플래그.
+    bool m_est_speed_bin = false;
+
+    static constexpr std::string_view bank_mode_name(BankMode m) {
+      return (m == BankMode::BG) ? "BG" : "16B";
+    }
 
     inline static constexpr ImplDef m_levels = {
       "channel", "rank", "bankgroup", "bank", "row", "column",    
@@ -168,15 +178,23 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
     );
 
+    // [P2/F9] open-row / close-row 추가 — 없으면 `ClosedRowPolicy` 가
+    //   m_requests("close-row") 에서 std::out_of_range 로 abort 한다
+    //   (basic_rowpolicies.cpp). RD16A/WR16A 도 아무도 생성하지 않아 도달 불가였다.
+    // [P2] rfm / per-bank-rfm 추가 — RFMManager / raa_manager 가 요구한다 (P5).
     inline static constexpr ImplDef m_requests = {
       "read16", "write16",
-      "all-bank-refresh", "per-bank-refresh"
+      "all-bank-refresh", "per-bank-refresh",
+      "rfm", "per-bank-rfm",
+      "open-row", "close-row"
     };
 
     inline static const ImplLUT m_request_translations = LUT (
       m_requests, m_commands, {
-        {"read16", "RD16"}, {"write16", "WR16"}, 
+        {"read16", "RD16"}, {"write16", "WR16"},
         {"all-bank-refresh", "REFab"}, {"per-bank-refresh", "REFpb"},
+        {"rfm", "RFMab"}, {"per-bank-rfm", "RFMpb"},
+        {"open-row", "ACT-1"}, {"close-row", "PRE"},
       }
     );
 
@@ -365,6 +383,37 @@ class LPDDR5X : public IDRAM, public Implementation {
         );
       }
 
+      /********************************************************************
+       * [P2] bank mode 판별 + 구조 검증
+       *   [DS] Table 4/6/10 — 전 밀도 공통으로 총 bank 수는 16 이다.
+       *     BG mode : 4 BG x 4 bank
+       *     16B mode: 1 x 16 bank
+       *******************************************************************/
+      const int n_bg   = m_organization.count[m_levels["bankgroup"]];
+      const int n_bank = m_organization.count[m_levels["bank"]];
+      if (n_bg == 4 && n_bank == 4) {
+        m_bank_mode = BankMode::BG;
+      } else if (n_bg == 1 && n_bank == 16) {
+        m_bank_mode = BankMode::B16;
+      } else {
+        throw ConfigurationError(
+            "{}: unsupported bank organization bankgroup={} bank={} (total {}). "
+            "LPDDR5X supports BG mode (4 BG x 4 bank) and 16B mode (1 x 16 bank) only. "
+            "8B mode does not exist in LPDDR5X ([DS] JESD209-5C section 2.2.3).",
+            get_name(), n_bg, n_bank, n_bg * n_bank);
+      }
+
+      // [P2/D-10b] rank 상한은 4 다. JESD328 SOCAMM2 Raw Card A Annex 가
+      //   "x32 LPDDR5/5X DRAM up to 4 Rank" 를 규정한다.
+      //   CS0/CS1 만 노출하는 2-rank 제한은 Micron **컴포넌트 패키지** 속성이고
+      //   모듈/프로토콜 제약이 아니다 ([REF] §6.1 이 이를 한 계층 위에 적용했다).
+      const int n_rank = m_organization.count[m_levels["rank"]];
+      if (n_rank < 1 || n_rank > 4) {
+        throw ConfigurationError(
+            "{}: rank count {} out of range (1-4). JESD328 SOCAMM2 Raw Card A allows "
+            "up to 4 ranks; a single Micron component package exposes only CS0/CS1 (2 ranks).",
+            get_name(), n_rank);
+      }
     };
 
     void set_timing_vals() {
@@ -436,20 +485,72 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   ([MU] 16B Extended Frequency 는 8533+ 등급 부품에서 4267 까지 허용하되
        *    2:1 전용 + link ECC off + DVFSC off + FSP 필수 — P2 에서 다룬다)
        *********************************************************************/
-      const int n_bankgroups = m_organization.count[m_levels["bankgroup"]];
-      const bool is_bg_mode  = n_bankgroups > 1;
+      const bool is_bg_mode = (m_bank_mode == BankMode::BG);
+
+      // 16B extended frequency 옵션 — [DS-A] Table 9. 명시적으로 켜야 한다.
+      const bool ext_16b = param_group("timing").param<bool>("extended_16b").default_val(false);
+      // link ECC / DVFSC 는 P2 시점에는 플래그만 받는다 (기능은 후속 Phase).
+      const bool link_ecc = param_group("org").param<bool>("link_ecc").default_val(false);
+      const bool dvfsc    = param_group("org").param<bool>("dvfsc").default_val(false);
+
       if (wck_ck_ratio == 2) {
         if (is_bg_mode) {
           throw ConfigurationError(
-              "{}: WCK:CK 2:1 is not supported in bank-group mode (bankgroup={}). "
+              "{}: WCK:CK 2:1 is not supported in bank-group mode. "
               "[DS] JESD209-5C Table 11 lists '2:1 / BG' as Not Supported. Use 4:1.",
-              get_name(), n_bankgroups);
+              get_name());
         }
-        if (rate > 3200) {
+        const int max_2to1 = ext_16b ? 4267 : 3200;
+        if (rate > max_2to1) {
           throw ConfigurationError(
-              "{}: WCK:CK 2:1 is limited to <= 3200 Mb/s (got {}). "
-              "[DS] JESD209-5C Table 195: the 2:1 MR2 encoding stops at 3200.",
-              get_name(), rate);
+              "{}: WCK:CK 2:1 is limited to <= {} Mb/s (got {}). "
+              "[DS] Table 195: the 2:1 MR2 encoding stops at 3200; Micron's extended 16B "
+              "mode reaches 4267 only on 8533-or-faster bins (set timing.extended_16b: true).",
+              get_name(), max_2to1, rate);
+        }
+      }
+
+      /**********************************************************************
+       * [P2] 16B mode 제약 — [DS] §2.2.3 + [DS-A] Table 9
+       *
+       *   기준선: LPDDR5X 는 "BG Mode for more than 3200 Mbps, 16B Mode for equal or
+       *           less than 3200 Mbps". 즉 16B 는 <= 3200.
+       *   확장  : Micron extended 16B 는 **4267 까지**, 단 8533 이상 등급 부품에서만,
+       *           그리고 WCK:CK 2:1 전용 / link ECC off / DVFSC off / FSP 필수.
+       *   기전  : 16B 는 WCK <= 1600 MHz 제한. 확장 시 2133 MHz (= 4267 MT/s).
+       *   추가  : 16B + DVFSC 는 1600 Mbps 상한 (MR3 NOTE 5).
+       *
+       *   -> 8533 / 9600 에서 16B mode 는 사용 불가. BG mode 강제.
+       *********************************************************************/
+      if (!is_bg_mode) {
+        const int max_16b = ext_16b ? 4267 : 3200;
+        if (rate > max_16b) {
+          throw ConfigurationError(
+              "{}: 16B mode is limited to <= {} Mb/s (got {}). "
+              "[DS] JESD209-5C section 2.2.3: LPDDR5X uses BG mode above 3200 Mb/s. "
+              "Micron's extended 16B mode reaches 4267 Mb/s but only on 8533-or-faster "
+              "bins and only with WCK:CK 2:1, link ECC off, DVFSC off and FSP "
+              "(set timing.extended_16b: true).",
+              get_name(), max_16b, rate);
+        }
+        if (ext_16b) {
+          if (wck_ck_ratio != 2) {
+            throw ConfigurationError(
+                "{}: extended 16B mode requires WCK:CK 2:1 (got {}:1). "
+                "[DS-A] Table 9 note 1: '4:1 ratio not supported'.",
+                get_name(), wck_ck_ratio);
+          }
+          if (link_ecc || dvfsc) {
+            throw ConfigurationError(
+                "{}: extended 16B mode requires link ECC and DVFSC disabled "
+                "(link_ecc={}, dvfsc={}). [DS-A] Table 9 note 1.",
+                get_name(), link_ecc, dvfsc);
+          }
+        }
+        if (dvfsc && rate > 1600) {
+          throw ConfigurationError(
+              "{}: 16B mode with DVFSC enabled is limited to <= 1600 Mb/s (got {}). "
+              "[DS] MR3 NOTE 5.", get_name(), rate);
         }
       }
 
@@ -511,8 +612,30 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   → nCCD_S = BL/n_min, nCCD_L = BL/n_max. tCCD 는 순수 tCK 카운트이며
        *     DDR4/DDR5 와 달리 ns 하한이 없다.
        *********************************************************************/
-      m_timing_vals("nCCD_S") = m_timing_vals("nBL_min");
-      m_timing_vals("nCCD_L") = m_timing_vals("nBL_max");
+      /**********************************************************************
+       * [P2] tCCD 는 **bank mode 에 의존한다** — [DS] Table 306
+       *
+       *  | Bank ORG | 제약             | WCK       | BL/n (= tCCD min) | BL/n_max |
+       *  |----------|------------------|-----------|-------------------|----------|
+       *  | 16B      | Any Bank to Bank | <=1600MHz | BL/n_min (2 tCK)  | 2 tCK    |
+       *  | BG       | Different BG     | >1600MHz  | BL/n_min (2 tCK)  | 4 tCK    |
+       *  | BG       | Same BG          | >1600MHz  | BL/n_max (4 tCK)  | 4 tCK    |
+       *
+       * 즉 **16B mode 에는 tCCD_L 이 없다** — "Any Bank to Bank" 단일 값뿐이다.
+       * BG mode 가 존재하는 이유는 tCCD 이득이 아니라, WCK > 1600 MHz 에서 array 가
+       * 2 tCK 마다 사이클할 수 없어(BL/n_max 가 2->4 tCK 상승) bank group 인터리빙으로
+       * 버스 속도를 유지하기 위한 것이다.
+       * ([REF] §1.2 의 "BG mode 는 BLP 가 높아 DDR5 에 가깝다" 는 근거가 약하다 —
+       *  BG mode 의 정당화는 "고속에서 유일하게 legal 한 모드" 다.)
+       *********************************************************************/
+      if (m_bank_mode == BankMode::B16) {
+        m_timing_vals("nBL_max") = m_timing_vals("nBL_min");   // 16B: BL/n_max = BL/n_min
+        m_timing_vals("nCCD_S")  = m_timing_vals("nBL_min");
+        m_timing_vals("nCCD_L")  = m_timing_vals("nBL_min");   // tCCD_L 없음 -> 단일값
+      } else {
+        m_timing_vals("nCCD_S") = m_timing_vals("nBL_min");
+        m_timing_vals("nCCD_L") = m_timing_vals("nBL_max");
+      }
 
       /**********************************************************************
        * [P1-15] 코어 AC 타이밍을 ns 스펙에서 파생한다 (F1 근본 수리)
@@ -529,18 +652,24 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   6400 을 `6400 < r <= 7500` 행으로 잘못 읽어 nCL 20 / nCWL 11 을 썼다
        *   (정답 17 / 9). 읽기 지연이 30 ns 대신 26.25 ns 다.
        *********************************************************************/
+      const int ck_kHz = (int)std::lround(rate * 1000.0 / (2.0 * wck_ck_ratio));
       const SpeedBin* bin = nullptr;
       for (const auto& b : speed_bins) {
-        if (rate > b.lo && rate <= b.hi) { bin = &b; break; }
+        if (ck_kHz > b.ck_lo_kHz && ck_kHz <= b.ck_hi_kHz) { bin = &b; break; }
       }
       if (bin == nullptr) {
         throw ConfigurationError(
-            "{}: no RL/WL speed bin covers {} Mb/s (supported {} - {}). "
-            "[DS] JESD209-5C Table 225/229.",
-            get_name(), rate, speed_bins.front().lo + 1, speed_bins.back().hi);
+            "{}: no RL/WL speed bin covers CK = {:.2f} MHz (rate {} Mb/s at WCK:CK {}:1). "
+            "Covered CK range is {:.0f} - {:.0f} MHz. [DS] JESD209-5C Table 225/229.",
+            get_name(), ck_kHz / 1000.0, rate, wck_ck_ratio,
+            speed_bins.front().ck_lo_kHz / 1000.0, speed_bins.back().ck_hi_kHz / 1000.0);
       }
       m_timing_vals("nCL")  = bin->RL;
       m_timing_vals("nCWL") = bin->WL;
+      if (!bin->is_ds) {
+        // [EST] 빈을 쓰는 구성은 결과 파일에 라벨이 남아야 한다 (check_labels.py).
+        m_est_speed_bin = true;
+      }
 
       /**********************************************************************
        * [P1-15/F12] rate 검증. 이전에는 dq_id / rate_id 를 계산해 놓고 쓰지 않아
@@ -971,24 +1100,50 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_preqs[m_levels["rank"]][m_commands["REFab"]] = Lambdas::Preq::Rank::RequireAllBanksClosed<LPDDR5X>;
       m_preqs[m_levels["rank"]][m_commands["RFMab"]] = Lambdas::Preq::Rank::RequireAllBanksClosed<LPDDR5X>;
 
+      /********************************************************************
+       * [P2/F5] REFpb / RFMpb 선행 조건 — 전면 재작성
+       *
+       * 이전 구현의 결함 2건 (둘 다 상속):
+       *  (1) rank 레벨에 등록되었는데 `node->m_state` 를 검사했다. LPDDR5X 는 rank
+       *      state 를 아무 곳에서도 쓰지 않으므로(action 은 m_final_synced_cycle 만
+       *      건드리고 PREab/REFab 람다는 bank state 만 쓴다) rank 는 영원히
+       *      초기값 "PowerUp" 이고 **어떤 case 도 매치되지 않아 본문이 도달 불가**였다.
+       *      즉 REFpb 를 열린 bank 에 발행할 수 있었다.
+       *  (2) `flat_bankid`(0-15) 를 `addr_vec[bank]`(BG 내 0-3) 와 비교했다 —
+       *      **주소 공간 불일치**. bankgroup 좌표를 참조하지 않았고, refresh manager
+       *      경로에서는 addr_vec[bank] == -1 이라 `+8` 분기가 flat bank 7 에
+       *      무조건 매치되었다.
+       *
+       * [DS] §7.5 는 REFpb 가 **bank 쌍**을 refresh 한다고 서술하고 (tREFIpb = tREFI/8,
+       * IDD5PB 조건이 tRC = tREFI/8), 이는 RAA counter 의 "2 bank 당 1개 (1 of 8)"
+       * 와 동일한 8-way 페어링이다 (MR57 OP[5:4]=00b, 전 밀도 기본값이며 lock).
+       * 따라서 대상 bank 와 그 짝을 함께 precharge 해야 한다.
+       *******************************************************************/
       m_preqs[m_levels["rank"]][m_commands["REFpb"]] = [this] (Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
+        const int n_bank_per_bg = m_organization.count[m_levels["bank"]];
+        const int tgt_bg   = addr_vec[m_levels["bankgroup"]];
+        const int tgt_bank = addr_vec[m_levels["bank"]];
+
+        // 대상 flat bank id (미지정이면 전 bank 검사 = 보수적)
+        const int tgt_flat = (tgt_bg >= 0 && tgt_bank >= 0)
+                           ? tgt_bg * n_bank_per_bg + tgt_bank : -1;
 
         for (auto bg : node->m_child_nodes) {
           for (auto bank : bg->m_child_nodes) {
-            int num_banks_per_bg = m_organization.count[m_levels["bank"]];
-            int flat_bankid = bank->m_node_id + bg->m_node_id * num_banks_per_bg;
-            if (flat_bankid == addr_vec[LPDDR5X::m_levels["bank"]] || flat_bankid == addr_vec[LPDDR5X::m_levels["bank"]] + 8) {
-              switch (node->m_state) {
-                case m_states["Pre-Opened"]: return m_commands["PRE"];
-                case m_states["Opened"]: return m_commands["PRE"];
-              }
+            const int flat = bg->m_node_id * n_bank_per_bg + bank->m_node_id;
+            // REFpb 는 bank 쌍 연산이므로 짝(flat/2 동일)까지 포함해 검사한다.
+            if (tgt_flat >= 0 && (flat / 2) != (tgt_flat / 2)) {
+              continue;
+            }
+            if (bank->m_state == m_states["Opened"] ||
+                bank->m_state == m_states["Pre-Opened"]) {
+              return m_commands["PRE"];
             }
           }
         }
-
         return cmd;
       };
-      
+
       m_preqs[m_levels["rank"]][m_commands["RFMpb"]] = m_preqs[m_levels["rank"]][m_commands["REFpb"]];
 
       // Bank Preqs
@@ -1046,6 +1201,9 @@ class LPDDR5X : public IDRAM, public Implementation {
           } 
         }
       };
+
+      // [P2/F9] close-row(PRE) 선행 조건 — DDR5 와 동일 패턴.
+      m_preqs[m_levels["bank"]][m_commands["PRE"]] = Lambdas::Preq::Bank::RequireBankClosed<LPDDR5X>;
     };
 
     void set_rowhits() {
