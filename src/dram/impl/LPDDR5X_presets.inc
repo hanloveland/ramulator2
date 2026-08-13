@@ -68,3 +68,107 @@ inline static const std::map<std::string, Organization> org_presets = {
   {"LPDDR5X_socamm2_192GB",                { 24576, 16, { 8,  4,  4,  4,  98304,   1024}}},  // [DERIVED] 동상 — 8ch x 4rank x 24Gb. 출하 구성
   {"LPDDR5X_socamm2_256GB",                { 32768, 16, { 8,  4,  4,  4, 131072,   1024}}},  // [DERIVED] 동상 — 8ch x 4rank x 32Gb. 2026-03 샘플
 };
+
+// --- 코어 AC 타이밍 (ns 기준) — params/timing_core.csv -------------------
+// ---------------------------------------------------------------------------
+// P3-01/05 : LPDDR5X 코어 AC 타이밍 (ns 기준)
+//
+// 각 항목은 max(ns
+// **ns 로 보관하는 것이 핵심이다** — 사이클로 보관하면 WCK:CK 비율이 바뀔 때
+// tCK 만 변하고 사이클 수는 그대로여서 코어 배열이 물리적으로 불가능하게
+// 빨라진다 (P1-15 F1
+//
+// LPDDR5 와 LPDDR5X 가 다른 항목: tRRD (5.00 -> 3.75)
+// -> JESD209-5C T396. LPDDR5 값을 쓰면 activate 밀도가 과소평가된다.
+//
+// sweep 범위는 [EST] 항목에만 필수 (V-06 이 강제).
+// ---------------------------------------------------------------------------
+inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
+  {"nRCD",     { 18.00f, 2}},         // [DS] JESD209-5C T381 max(18ns 2nCK)
+  {"nRPpb",    { 18.00f, 2}},         // [DS] JESD209-5C T381
+  {"nRPab",    { 21.00f, 2}},         // [DS] JESD209-5C T381
+  {"nRAS",     { 42.00f, 3}},         // [DS] JESD209-5C T381 — tRAS max = min(9*tREFI*rate 70.2us) 는 미모델
+  {"nWR",      { 34.00f, 3}},         // [DS] JESD209-5C T381
+  {"nRRD",     {  3.75f, 2}},         // [DS] JESD209-5C T396 LPDDR5X BG/16B — LPDDR5 는 5.00ns / 8B mode 는 10.00ns
+  {"nFAW",     { 15.00f, 0}},         // [DS] JESD209-5C T396 LPDDR5X BG/16B — LPDDR5 는 20.00ns. tFAW = 4 x tRRD 로 의도적 non-binding
+  {"nWTRS",    {  6.25f, 4}},         // [DS] JESD209-5C T381
+  {"nWTRL",    { 12.00f, 4}},         // [DS] JESD209-5C T381
+  {"nRBTP",    {  5.00f, 0}},         // [DS] JESD209-5C max(7.5ns 2nCK)-2nCK @4:1 — RD->PRE = nBL_min + nRBTP (burst end 기준이므로)
+  {"nRCDW",    {  8.00f, 2}},         // [DS] JESD209-5C T396 LPDDR5X ACT-2 -> WR — ACT-2 기준의 별도 제약. tRCD(ACT-1 기준)와 병행 적용
+  {"nPPD",     {  0.00f, 2}},         // [DS] JESD209-5C T381 tPPD = 2 nCK — ns 하한 없음
+  {"nXP",      {  7.00f, 3}},         // [DS] JESD209-5C max(7ns 3nCK) — power-down exit. P4 의 IDD2P/IDD3P 상태에 필요
+  {"nSR",      { 15.00f, 2}},         // [DS] JESD209-5C max(15ns 2nCK) — self-refresh entry. P4 의 IDD6 에 필요
+  {"nCS",      {  0.00f, 2}},         // [EST] modeling convention (gem5 도 default 라 호칭) — JEDEC 파라미터가 아니다. rank 전환 표준값은 tWCK2CK_rank2rank(0-650ps) 뿐. 실제 rank-to-rank read 갭은 훨씬 크다 (WCK2CK sync 재수행) -> P6
+};
+
+// --- RL/WL speed bin (CK 주파수 색인) — params/timing_speedbin.csv -------
+// ---------------------------------------------------------------------------
+// P3-04 : RL / WL speed bin — RL Set 0 / WL Set A
+//
+// **bin 키는 데이터율이 아니라 CK 주파수다.** RL/WL 은 CK 사이클로 규정되고
+// 절대 시간으로는 거의 일정하므로 (RL 21.25-21.82 ns / WL 11.25-12.00 ns)
+// 사이클 수는 CK 주파수만으로 결정된다.
+// 이렇게 하면 WCK:CK 비율이 자동 처리된다 — 3200@2:1 은 CK 800 MHz 로
+// 6400@4:1 과 같은 행이다. 데이터율로 색인하면 16B mode 의 legal 범위
+// (<=3200 / 확장 4267) 가 [DS] 표(4800-8533)와 겹치지 않아 모델링 불가였다.
+//
+// bin 규약: lo < CK <= hi   (JEDEC 의 `>` / `<=`)
+// CK_kHz = rate * 1000 / (2 * wck_ck_ratio)
+//
+// Link ECC on 은 RL 에 +2~3 nCK (T228: 상위 3 bin 에서 19/23/26) — 미모델
+// ---------------------------------------------------------------------------
+inline static const std::vector<SpeedBin> speed_bins = {
+  {  600000,   687500, 15,  8, true , "[DS] JESD209-5C T225/T229 — 4800<r<=5500 @4:1  (2400<r<=2750 @2:1)"},
+  {  687500,   750000, 16,  9, true , "[DS] JESD209-5C T225/T229 — 5500<r<=6000 @4:1  (2750<r<=3000 @2:1)"},
+  {  750000,   800000, 17,  9, true , "[DS] JESD209-5C T225/T229 — 6000<r<=6400 @4:1  (3000<r<=3200 @2:1). 상속 preset 은 아래 행을 잘못 읽어 20/11 이었다"},
+  {  800000,   937500, 20, 11, true , "[DS] JESD209-5C T225/T229 — 6400<r<=7500 @4:1  (3200<r<=3750 @2:1)"},
+  {  937500,  1067000, 23, 12, true , "[DS] JESD209-5C T225/T229 — 7500<r<=8533 @4:1  (3750<r<=4267 @2:1). MR2 인코딩은 여기서 끝난다"},
+  { 1067000,  1200000, 26, 14, false, "[EST] extrapolated — 9600 은 JEDEC 빈이 아니라 Micron 스피드그레이드(-020). RL/WL 이 ns 로 일정한 점을 이용 (21.4ns/1200MHz=25.7->26)"},
+};
+
+// --- 밀도별 refresh / RFM — params/timing_refresh.csv --------------------
+// ---------------------------------------------------------------------------
+// P3-01 : 밀도별 refresh / RFM 타이밍 (BG / 16B mode
+//
+// JEDEC 은 밀도를 **쌍으로** 묶는다 (6/8 -> 210
+// 따라서 16 Gb 값에 비율을 곱하는 외삽은 방법 자체가 틀렸다
+// (P1 의 [EST] 390/200 은 폐기. 실제 [DS] 값은 380/190).
+//
+// tRFMpb > tRFCpb 다 (170 vs 120). RFM 을 REFpb 비용으로 모델링하면
+// RFM 오버헤드를 약 40 % 과소계상한다.
+// -1 = RFM 미정의 (8 Gb 미만)
+//
+// 공통: tPBR2ACT 7.5 ns (전 밀도) / tREFW 32 ms / R = 8192 REFab per tREFW
+// tREFI 3906.25 ns / tREFIpb 488 ns (= tREFI/8
+// postpone 최대 8 / pull-in 최대 8 / REFab 간 최대 9 x tREFI
+// E-DVFSC 활성 시 별도 표: tRFCab 230/300/300/410/410
+// tPBR2PBR 100  -> P4 의 DVFSC 시나리오에서 사용
+// ---------------------------------------------------------------------------
+inline static const std::map<int, RefreshSpec> refresh_by_density = {
+  //  density_Mb   tRFCab tRFCpb tPBR2PBR  tRFMab tRFMpb
+  {  2048, { 130,   60,  60,   -1,   -1}},  // [DS] JESD209-5C T240
+  {  3072, { 180,   90,  90,   -1,   -1}},  // [DS] JESD209-5C T240
+  {  4096, { 180,   90,  90,   -1,   -1}},  // [DS] JESD209-5C T240
+  {  6144, { 210,  120,  90,   -1,   -1}},  // [DS] JESD209-5C T240
+  {  8192, { 210,  120,  90,  210,  170}},  // [DS] JESD209-5C T240 / DS-A
+  { 12288, { 280,  140,  90,  280,  190}},  // [DS] JESD209-5C T240 / DS-B — [REF] §2 와 일치
+  { 16384, { 280,  140,  90,  280,  190}},  // [DS] JESD209-5C T240 / DS-C
+  { 24576, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240
+  { 32768, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240 — monolithic 32Gb 는 Micron 2026-03-03 샘플 출하
+};
+
+// --- 데이터율 x WCK:CK 조합 — params/timing_speedpoint.csv ---------------
+// ---------------------------------------------------------------------------
+// P3-07 : 데이터율 + WCK:CK 조합. 코어 타이밍은 timing_core.csv 에서 파생되므로
+// 여기엔 없다.
+//
+// BG mode 는 WCK:CK 4:1 만 legal 하다 — [DS] T11 이 "2:1 / BG" 를 Not Supported 로
+// 규정하고 2:1 자체가 3200 Mb/s 이하로 제한된다. 따라서 4:1 preset 만 제공한다.
+// 16B mode (<=3200 / 확장 4267) 는 preset 없이 rate + wck_ck_ratio 직접 지정으로 쓴다.
+// ---------------------------------------------------------------------------
+inline static const std::map<std::string, SpeedPoint> timing_presets = {
+  {"LPDDR5X_6400_4to1",      {6400, 4}},  // [DS] JEDEC speed bin
+  {"LPDDR5X_7500_4to1",      {7500, 4}},  // [DS] JEDEC speed bin
+  {"LPDDR5X_8533_4to1",      {8533, 4}},  // [DS] JEDEC speed bin — JESD209-5C 최대
+  {"LPDDR5X_9600_4to1",      {9600, 4}},  // [EST] Micron 스피드그레이드 -020 — JEDEC 빈이 아니다. RL/WL 외삽 -> sweep 대상
+};

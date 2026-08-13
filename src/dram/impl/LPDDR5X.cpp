@@ -10,6 +10,17 @@ class LPDDR5X : public IDRAM, public Implementation {
   RAMULATOR_REGISTER_IMPLEMENTATION(IDRAM, LPDDR5X, "LPDDR5X", "LPDDR5X/SOCAMM Device Model")
 
   public:
+    // 아래 4개 테이블은 params/*.csv 에서 생성되어 LPDDR5X_presets.inc 에 들어간다.
+    //   core_ac_ns          <- params/timing_core.csv
+    //   speed_bins          <- params/timing_speedbin.csv
+    //   refresh_by_density  <- params/timing_refresh.csv
+    //   timing_presets      <- params/timing_speedpoint.csv
+    // 구조체 정의만 여기 둔다 (생성물은 값만 갖는다).
+    struct CoreAC    { float ns; int nck_floor; };
+    struct SpeedBin  { int ck_lo_kHz, ck_hi_kHz, RL, WL; bool is_ds; const char* src; };
+    struct SpeedPoint{ int rate, wck_ck_ratio; };
+    struct RefreshSpec { int tRFCab_ns, tRFCpb_ns, tPBR2PBR_ns, tRFMab_ns, tRFMpb_ns; };
+
     // [P2-03] org_presets 는 params/org.csv 에서 생성된다.
     //   재생성: python3 scripts/gen_presets.py   /  동기화 검사: --check (V-06)
     #include "LPDDR5X_presets.inc"
@@ -32,68 +43,6 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   T240  refresh / RFM
      *********************************************************************/
 
-    // max(ns, nCK) 형태의 코어 AC 타이밍. `[DS]` 표기가 없는 것은 본문 주석 참조.
-    struct CoreAC { float ns; int nck_floor; };
-
-    inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
-      {"nRCD",  {18.00f, 2}},   // [DS] T381 max(18ns, 2nCK)
-      {"nRPpb", {18.00f, 2}},   // [DS] T381
-      {"nRPab", {21.00f, 2}},   // [DS] T381
-      {"nRAS",  {42.00f, 3}},   // [DS] T381 (tRAS max = min(9*tREFI*rate, 70.2us) 는 미모델)
-      {"nWR",   {34.00f, 3}},   // [DS] T381
-      {"nRRD",  { 3.75f, 2}},   // [DS] T396 LPDDR5X BG/16B.  LPDDR5 는 5.00ns, 8B mode 는 10.00ns
-      {"nFAW",  {15.00f, 0}},   // [DS] T396 LPDDR5X BG/16B.  LPDDR5 는 20.00ns, 8B mode 는 40.00ns
-      {"nWTRS", { 6.25f, 4}},   // [DS] T381
-      {"nWTRL", {12.00f, 4}},   // [DS] T381
-      {"nRBTP", { 5.00f, 0}},   // [DS] max(7.5ns,2nCK)-2nCK @4:1. RD->PRE = nBL_min + nRBTP
-      {"nPPD",  { 0.00f, 2}},   // [DS] T381 tPPD = 2 nCK (ns 하한 없음)
-      {"nCS",   { 0.00f, 2}},   // [EST] JEDEC 파라미터가 아니다. rank 전환은 tWCK2CK_rank2rank
-                                //       (0-650ps) 뿐이고 2 nCK 는 gem5 도 "default" 라 부르는 관례.
-                                //       실제로는 rank-to-rank read 갭이 훨씬 크다 (교차검증 A-8) -> P6
-    };
-
-    /**********************************************************************
-     * RL / WL speed bin — [DS] T225/T229, RL Set 0 / WL Set A, Link ECC off.
-     *
-     * **bin 키는 데이터율이 아니라 CK 주파수다.** RL/WL 은 CK 사이클로 규정되고
-     * 절대 시간으로는 거의 일정하므로(RL 21.25-21.82 ns, WL 11.25-12.00 ns),
-     * 사이클 수는 CK 주파수만으로 결정된다.
-     *
-     * 이렇게 하면 WCK:CK 비율이 자동으로 처리된다 — 3200 Mb/s @2:1 은
-     * CK 800 MHz 로 6400 Mb/s @4:1 과 **같은 행**이다. 데이터율로 색인하면
-     * 16B mode 의 legal 범위(<=3200, 확장 4267)가 [DS] 표(4800-8533)와
-     * 겹치지 않아 16B mode 를 아예 모델링할 수 없었다.
-     *
-     * bin 규약: lo < CK <= hi  (JEDEC 의 `>` / `<=`). 단위 kHz.
-     * CK_kHz = rate * 1000 / (2 * wck_ck_ratio)
-     *********************************************************************/
-    struct SpeedBin { int ck_lo_kHz, ck_hi_kHz, RL, WL; bool is_ds; const char* src; };
-
-    inline static const std::vector<SpeedBin> speed_bins = {
-      // CK 하한/상한(kHz)                RL  WL  [DS]?  대응 (rate @ ratio)
-      { 600'000,  687'500, 15,  8, true,  "T225/T229  4800<r<=5500 @4:1  (2400<r<=2750 @2:1)"},
-      { 687'500,  750'000, 16,  9, true,  "T225/T229  5500<r<=6000 @4:1  (2750<r<=3000 @2:1)"},
-      { 750'000,  800'000, 17,  9, true,  "T225/T229  6000<r<=6400 @4:1  (3000<r<=3200 @2:1)"},
-      { 800'000,  937'500, 20, 11, true,  "T225/T229  6400<r<=7500 @4:1  (3200<r<=3750 @2:1)"},
-      { 937'500, 1'067'000, 23, 12, true, "T225/T229  7500<r<=8533 @4:1  (3750<r<=4267 @2:1)"},
-      // [EST] 9600 은 JEDEC 빈이 아니다 — JESD209-5C 의 MR2 인코딩은 8533 에서 끝나고
-      //   9600 은 Micron 스피드그레이드(-020)로만 존재한다. RL/WL 이 ns 로 거의 일정한
-      //   점을 이용한 외삽 (RL 21.4ns / 1200MHz = 25.7 -> 26, WL 11.5ns -> 13.8 -> 14).
-      //   sweep 대상이며 X-01 확보 시 확정.
-      {1'067'000, 1'200'000, 26, 14, false, "[EST] extrapolated (RL/WL ~constant in ns)"},
-    };
-
-    // 데이터율 + WCK:CK 비율 조합. 코어 타이밍은 위 표에서 파생되므로 여기엔 없다.
-    struct SpeedPoint { int rate, wck_ck_ratio; };
-
-    inline static const std::map<std::string, SpeedPoint> timing_presets = {
-      // BG mode 는 WCK:CK 4:1 만 legal 하다 ([DS] T11: "2:1 / BG -> Not Supported",
-      // 그리고 2:1 자체가 3200 Mb/s 이하로 제한). 따라서 4:1 preset 만 제공한다.
-      {"LPDDR5X_6400_4to1", {6400, 4}},   // [DS] JEDEC 빈
-      {"LPDDR5X_7500_4to1", {7500, 4}},   // [DS] JEDEC 빈
-      {"LPDDR5X_8533_4to1", {8533, 4}},   // [DS] JEDEC 빈 (JESD209-5C 최대)
-      {"LPDDR5X_9600_4to1", {9600, 4}},   // [EST] Micron 스피드그레이드 -020. RL/WL 외삽
-    };
 
 
   /************************************************
@@ -212,6 +161,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       // 코어 AC
       "nCL", "nCWL", "nRCD", "nRPab", "nRPpb", "nRAS", "nRC", "nRCab", "nWR", "nRBTP",
       "nRRD", "nWTRS", "nWTRL", "nFAW", "nPPD", "nCS",
+      "nRCDW", "nXP", "nSR", "nXSR", "nAAD",
       // refresh
       "nRFCab", "nRFCpb", "nREFI", "nREFIpb",
       "nRFMab", "nRFMpb",
@@ -226,7 +176,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     inline static const std::set<std::string> m_derived_timings = {
       "rate", "wck_ck_ratio",
       "nBL_min", "nBL_max", "nCCD_S", "nCCD_L",
-      "nCL", "nCWL", "nRC", "nRCab", "nRBTP",
+      "nCL", "nCWL", "nRC", "nRCab", "nRBTP", "nXSR", "nAAD",
       "tWCK_ps", "tCK_ps"
     };
 
@@ -691,25 +641,6 @@ class LPDDR5X : public IDRAM, public Implementation {
        * [P1-15] tPBR2ACT 는 전 밀도 7.5 ns (이전 8 ns 는 +1 cycle 보수적 반올림).
        *   8B mode 에서는 10 ns — P2 에서 mode 분기.
        *********************************************************************/
-      // [P1-15/★4] tRFMab / tRFMpb 를 함께 등록한다.
-      //   tRFMpb > tRFCpb 다 (8Gb 170 vs 120, 12/16Gb 190 vs 140, 24/32Gb 260 vs 190).
-      //   RFM 을 REFpb 비용으로 모델링하면 RFM 오버헤드를 약 40 % 과소계상한다.
-      //   8 Gb 미만 밀도에는 RFM 자체가 정의되지 않는다 (-1 로 표시).
-      // [P1-15/★3] JEDEC 은 밀도를 **쌍으로** 묶는다 (6/8 -> 210, 12/16 -> 280, 24/32 -> 380).
-      //   따라서 16 Gb 값에 비율을 곱하는 외삽은 방법 자체가 틀렸다 (P1 의 390/200).
-      struct RefreshSpec { int tRFCab_ns, tRFCpb_ns, tPBR2PBR_ns, tRFMab_ns, tRFMpb_ns; };
-      static const std::map<int, RefreshSpec> refresh_by_density = {
-        //  density_Mb   tRFCab tRFCpb tPBR2PBR  tRFMab tRFMpb      label
-        {  2048, { 130,  60,  60,   -1,  -1}},   // [DS] T240  RFM 미정의
-        {  3072, { 180,  90,  90,   -1,  -1}},   // [DS] T240
-        {  4096, { 180,  90,  90,   -1,  -1}},   // [DS] T240
-        {  6144, { 210, 120,  90,   -1,  -1}},   // [DS] T240
-        {  8192, { 210, 120,  90,  210, 170}},   // [DS] T240
-        { 12288, { 280, 140,  90,  280, 190}},   // [DS] T240   <- [REF] §2 와 일치
-        { 16384, { 280, 140,  90,  280, 190}},   // [DS] T240
-        { 24576, { 380, 190,  90,  380, 260}},   // [DS] T240
-        { 32768, { 380, 190,  90,  380, 260}},   // [DS] T240   <- P1 의 [EST] 390/200 을 대체
-      };
       constexpr float tPBR2ACT_ns = 7.5f;   // [DS] T240 (BG/16B). 8B mode 는 10 ns
 
       // [DS] T240: tREFW = 32 ms @1x, R = 8192 REFab/tREFW -> tREFI = 32ms/8192
@@ -791,6 +722,19 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_timing_vals("nRC")   = m_timing_vals("nRAS") + m_timing_vals("nRPpb");
       m_timing_vals("nRCab") = m_timing_vals("nRAS") + m_timing_vals("nRPab");
 
+      /**********************************************************************
+       * [P3] 파생 타이밍 추가
+       *   nXSR = tRFCab + 7.5 ns   [DS]  self-refresh exit. P4 의 IDD6 -> active 전이
+       *   nAAD = 8 nCK             [DS]  ACT-1 -> ACT-2 **최대** 간격
+       *
+       *   ⚠ nAAD 는 *최대* 제약이라 Ramulator 의 timing_cons(최소 간격 전용)로는
+       *     표현할 수 없다. 값만 등록하고 강제는 컨트롤러 지원이 필요하다 (P5 이후).
+       *     현재 컨트롤러는 RD16 의 선행조건으로 ACT-2 를 곧바로 발행하므로 실제
+       *     간격은 작다 — 위반 가능성은 낮으나 보장은 없다.
+       *********************************************************************/
+      m_timing_vals("nXSR") = JEDEC_rounding(rs.tRFCab_ns + 7.5f, tCK_ps);
+      m_timing_vals("nAAD") = 8;
+
       // Check if there is any uninitialized timings
       for (int i = 0; i < m_timing_vals.size(); i++) {
         if (m_timing_vals(i) == -1) {
@@ -867,6 +811,9 @@ class LPDDR5X : public IDRAM, public Implementation {
           /*** Bank ***/
           {.level = "bank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRC")},
           {.level = "bank", .preceding = {"ACT-1"}, .following = {"RD16", "RD16A", "WR16", "WR16A"}, .latency = V("nRCD")},
+          // [P3] LPDDR5X 는 ACT-2 -> WR 을 별도로 규정한다 (max(8ns, 2nCK)) — [DS] T396.
+          //   tRCD(ACT-1 기준)와 **병행** 적용된다. 둘 중 늦은 쪽이 지배.
+          {.level = "bank", .preceding = {"ACT-2"}, .following = {"WR16", "WR16A"}, .latency = V("nRCDW")},
           {.level = "bank", .preceding = {"ACT-1"}, .following = {"PRE"}, .latency = V("nRAS")},
           {.level = "bank", .preceding = {"PRE"}, .following = {"ACT-1"}, .latency = V("nRPpb")},
           {.level = "bank", .preceding = {"RD16"},  .following = {"PRE"}, .latency = V("nBL_min") + V("nRBTP")},
