@@ -73,7 +73,9 @@ class LPDDR5X : public IDRAM, public Implementation {
     BankMode m_bank_mode = BankMode::BG;
 
     // RL/WL 을 [EST] 빈에서 가져왔는지. 결과에 라벨을 남기기 위한 플래그.
+    // [P4-00] stat 으로 노출한다 — 이전에는 설정만 하고 아무도 읽지 않는 죽은 변수였다.
     bool m_est_speed_bin = false;
+    int  m_est_speed_bin_i = 0;
 
     static constexpr std::string_view bank_mode_name(BankMode m) {
       return (m == BankMode::BG) ? "BG" : "16B";
@@ -107,10 +109,17 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
     );
 
+    // [P4-00/CODE-02] ACT-1 의 is_opening 을 true 로 둔다.
+    //   컨트롤러는 is_opening 커맨드를 발행한 요청을 m_active_buffer 로 옮긴다
+    //   (generic_dram_controller.cpp:216-219). ACT-1 이 false 이면 요청이 read/write
+    //   버퍼에 남아, ACT-1 과 ACT-2 사이에 **다른 요청이 끼어들 수 있다**.
+    //   실측 결과 R/W mode 전환이 그 사이에 일어나면 A 가 연 ACT-1(row X) 에
+    //   B 의 ACT-2(row Y) 가 짝지어져 상태 머신이 깨졌다 (act2_row_mismatch=63,
+    //   tAAD 위반 659건). true 로 두면 ACT-1/ACT-2 가 사실상 원자적으로 발행된다.
     inline static const ImplLUT m_command_meta = LUT<DRAMCommandMeta> (
       m_commands, {
                 // open?   close?   access?  refresh?
-        {"ACT-1",  {false,  false,   false,   false}},
+        {"ACT-1",  {true,   false,   false,   false}},   // [P4-00/CODE-02] 아래 주석 참조
         {"ACT-2",  {true,   false,   false,   false}},
         {"PRE",    {false,  true,    false,   false}},
         {"PREA",   {false,  true,    false,   false}},
@@ -747,6 +756,24 @@ class LPDDR5X : public IDRAM, public Implementation {
 
       check_invariants();
 
+      /**********************************************************************
+       * [P4-00/HARN-02] 파생 타이밍을 **stat 으로 노출한다.**
+       *
+       * 왜: 외부 검증 하네스가 시뮬레이터가 실제로 쓰는 값을 읽을 방법이 없어,
+       *   Tier-1 불변식 중 I4/I5/I3b 가 자기 자신의 딕셔너리로 기대값을 만들어
+       *   자기와 비교하는 **항진명제**가 되어 있었다. 실측: nRCD 를 18 ns -> 2 ns 로
+       *   망가뜨리고 .inc 재생성 + 풀 빌드해도 9/9 통과.
+       * 이제 하네스가 `timing_nRCD` 등을 읽어 ns 하한과 대조할 수 있다.
+       *
+       * ⚠ m_timing_vals 는 이 시점 이후 크기가 바뀌면 안 된다
+       *   (register_stat 이 vector 원소의 **참조**를 잡는다).
+       *********************************************************************/
+      for (int i = 0; i < m_timings.size(); i++) {
+        register_stat(m_timing_vals(i)).name("timing_{}", std::string(m_timings(i)));
+      }
+      register_stat(m_est_speed_bin_i).name("est_speed_bin");
+      m_est_speed_bin_i = m_est_speed_bin ? 1 : 0;
+
       // Populate the timing constraints
       #define V(timing) (m_timing_vals(timing))
       populate_timingcons(this, {
@@ -878,6 +905,17 @@ class LPDDR5X : public IDRAM, public Implementation {
             "{} [I5]: per-channel row span from address mapper ({} B) != "
             "device page size ({} B). Check channel_width / prefetch / column.",
             get_name(), page_from_mapper, page_from_spec);
+      }
+      // [P4-00/HARN-02] **[DS] 절대값 대조.** 위 검사는 매퍼와 org 의 *내부 정합*만
+      //   본다 — column 을 512 로 줄이면 양쪽 다 1024 B 가 되어 조용히 통과한다.
+      //   LPDDR5X 의 page 는 BG / 16B mode 모두 2048 B 다 ([DS] T6/T10).
+      constexpr long DS_PAGE_BYTES = 2048;
+      if (page_from_spec != DS_PAGE_BYTES) {
+        throw ConfigurationError(
+            "{} [I5]: device page size {} B != [DS] {} B. "
+            "LPDDR5X page is 2048 B in both BG and 16B mode (JESD209-5C Table 6/10); "
+            "column must be 1024 (= 64 datasheet columns x native BL 16) at dq=16.",
+            get_name(), page_from_spec, DS_PAGE_BYTES);
       }
 
       // ---- I1 버스 폐합 -------------------------------------------------
@@ -1097,7 +1135,15 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_preqs[m_levels["bank"]][m_commands["RD16"]] = [] (Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
         switch (node->m_state) {
           case m_states["Closed"]: return m_commands["ACT-1"];
-          case m_states["Pre-Opened"]: return m_commands["ACT-2"];
+          case m_states["Pre-Opened"]: {
+            // [P4-00/CODE-02] ACT-2 는 **선행 ACT-1 이 연 row** 에만 짝지어야 한다.
+            //   Pre-Opened 상태의 m_row_state 는 원소가 정확히 1개(ACT-1 이 넣은 row)다.
+            //   다른 row 요청이면 그 ACT-2 를 발행해선 안 된다.
+            if (node->m_row_state.find(addr_vec[m_levels["row"]]) != node->m_row_state.end()) {
+              return m_commands["ACT-2"];
+            }
+            return cmd;   // 이 bank 의 ACT-1/ACT-2 가 끝날 때까지 대기
+          }
           case m_states["Opened"]: {
             // [P1-01/D3] 수리: 하드코딩된 row id 0 -> 실제 요청 row.
             // 기존 코드는 find(0) 이어서 row != 0 을 열면 preq 가 영원히 PRE 를 반환하고
@@ -1124,7 +1170,15 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_preqs[m_levels["bank"]][m_commands["WR16"]] = [] (Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
         switch (node->m_state) {
           case m_states["Closed"]: return m_commands["ACT-1"];
-          case m_states["Pre-Opened"]: return m_commands["ACT-2"];
+          case m_states["Pre-Opened"]: {
+            // [P4-00/CODE-02] ACT-2 는 **선행 ACT-1 이 연 row** 에만 짝지어야 한다.
+            //   Pre-Opened 상태의 m_row_state 는 원소가 정확히 1개(ACT-1 이 넣은 row)다.
+            //   다른 row 요청이면 그 ACT-2 를 발행해선 안 된다.
+            if (node->m_row_state.find(addr_vec[m_levels["row"]]) != node->m_row_state.end()) {
+              return m_commands["ACT-2"];
+            }
+            return cmd;   // 이 bank 의 ACT-1/ACT-2 가 끝날 때까지 대기
+          }
           case m_states["Opened"]: {
             // [P1-01/D3] 수리: 하드코딩된 row id 0 -> 실제 요청 row.
             // 기존 코드는 find(0) 이어서 row != 0 을 열면 preq 가 영원히 PRE 를 반환하고
@@ -1156,16 +1210,57 @@ class LPDDR5X : public IDRAM, public Implementation {
     void set_rowhits() {
       m_rowhits.resize(m_levels.size(), std::vector<RowhitFunc_t<Node>>(m_commands.size()));
 
-      m_rowhits[m_levels["bank"]][m_commands["RD16"]] = Lambdas::RowHit::Bank::RDWR<LPDDR5X>;
-      m_rowhits[m_levels["bank"]][m_commands["WR16"]] = Lambdas::RowHit::Bank::RDWR<LPDDR5X>;
+      /********************************************************************
+       * [P4-00/CODE-01] **CRITICAL 수리** — Pre-Opened 상태를 처리한다.
+       *
+       * upstream 의 `Lambdas::RowHit::Bank::RDWR` 는 switch 에 Closed/Opened/
+       * Refreshing 만 있고 `default:` 가 `std::exit(-1)` 이다. LPDDR5X 는 2단 ACT
+       * 때문에 **Pre-Opened 라는 추가 상태**를 갖는데, 통계 조회가 그 상태에서
+       * 일어나면 시뮬레이터가 즉사한다.
+       *   실측: write 가 2% 만 섞인 무작위 트레이스에서 rc=255,
+       *         "[RowHit::Bank] Invalid bank state for an RD/WR command!"
+       * 검증 트레이스 9종이 전부 100% read 이거나 순차라 이 결함이 P3 까지 숨어 있었다.
+       *
+       * ⚠ 공유 헤더(rowhit.h/rowopen.h)에 case 를 추가하면 안 된다 —
+       *   DDR3/DDR4x3/DDR5x3/HBM2/HBM3 인스턴스화가 전부
+       *   "expression '<throw-expression>' is not a constant expression" 으로 실패한다
+       *   (Pre-Opened 가 그 표준들의 m_states 에 없어 consteval 첨자가 던진다).
+       *   이 코드베이스의 관례도 LPDDR5X 로컬 람다다 (ACT-1 action, REFpb preq,
+       *   RD16/WR16 preq 가 모두 인라인).
+       *
+       * `default:` 에서 exit 하지 않는 것도 의도적이다 — 통계 조회는 부작용이 없는
+       * 질의이므로 모르는 상태에서는 false 를 반환하는 것이 옳다.
+       *******************************************************************/
+      auto lp5x_rowhit = [] (Node* node, int cmd, int target_id, Clk_t clk) -> bool {
+        switch (node->m_state) {
+          case m_states["Pre-Opened"]:
+          case m_states["Opened"]:
+            return node->m_row_state.find(target_id) != node->m_row_state.end();
+          default:
+            return false;      // Closed / Refreshing / 그 외
+        }
+      };
+      m_rowhits[m_levels["bank"]][m_commands["RD16"]] = lp5x_rowhit;
+      m_rowhits[m_levels["bank"]][m_commands["WR16"]] = lp5x_rowhit;
     }
 
 
     void set_rowopens() {
       m_rowopens.resize(m_levels.size(), std::vector<RowhitFunc_t<Node>>(m_commands.size()));
 
-      m_rowopens[m_levels["bank"]][m_commands["RD16"]] = Lambdas::RowOpen::Bank::RDWR<LPDDR5X>;
-      m_rowopens[m_levels["bank"]][m_commands["WR16"]] = Lambdas::RowOpen::Bank::RDWR<LPDDR5X>;
+      // [P4-00/CODE-01] rowhit 과 동일한 이유. "어떤 row 가 열려 있는가" 이므로
+      //   Pre-Opened 도 열린 것으로 센다 (row conflict 판정에 쓰인다).
+      auto lp5x_rowopen = [] (Node* node, int cmd, int target_id, Clk_t clk) -> bool {
+        switch (node->m_state) {
+          case m_states["Pre-Opened"]:
+          case m_states["Opened"]:
+            return true;
+          default:
+            return false;
+        }
+      };
+      m_rowopens[m_levels["bank"]][m_commands["RD16"]] = lp5x_rowopen;
+      m_rowopens[m_levels["bank"]][m_commands["WR16"]] = lp5x_rowopen;
     }
 
 
