@@ -174,6 +174,8 @@ class LPDDR5X : public IDRAM, public Implementation {
     std::string m_voltage_corner = "typ";
     bool   m_voltage_overridden = false;
     bool   m_operating_point_mismatch = false;
+    int    m_idd_set_edvfsc = 0;
+    std::string m_idd_set_grade = "?";
     bool   s_refpb_warned = false;
     // [§5.1-4] per-bank refresh 에너지 항이 이 실행에서 활성화됐는가.
     //   그 항의 진폭 IDD5pb_burst 는 **한 번도 검증된 적이 없는 [EST]** 다.
@@ -547,9 +549,12 @@ class LPDDR5X : public IDRAM, public Implementation {
       if (s_bus_utilization < 0.99)
         why.push_back(fmt::format(
             "bus_utilization = {:.4f} < 0.99 (the anchors assume a gapless read burst; "
-            "absolute mW/ch scales with utilization, pJ/bit does not - report pJ/bit, or "
-            "raise Frontend.clock_ratio so the trace can issue one request per channel "
-            "per nBL_min)", s_bus_utilization));
+            "absolute mW/ch scales with utilization, pJ/bit does not - report pJ/bit). "
+            "NOTE: raising Frontend.clock_ratio does NOT fix this for many-channel runs - "
+            "measured 32-channel utilization stays at 0.499 for clock_ratio 8 / 32 / 64. "
+            "Saturating N channels needs a trace whose addresses actually span them and a "
+            "frontend that can keep N x nBL_min transfers in flight; that is an open "
+            "harness item, not a config knob", s_bus_utilization));
       if (m_idd_scale != 1.0)
         why.push_back(fmt::format(
             "current.idd_scale = {:.4f} != 1 (the anchors are datasheet-max by "
@@ -724,8 +729,13 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   즉 scale = tRFCab / (8 x tRFCpb) = 210/(8x120) = 0.21875.  [EST]
         //   (이전 구현의 `/8` 은 진폭을 tRFCpb 창에 걸면서 개수만 나눠 전하가 안 맞았다
         //    — 등가 row coverage 기준으로 REFab 초과에너지의 0.571배만 청구했다.)
-        //   IDD5PB 역산은 채택하지 않는다: 같은 역산을 IDD5AB/IDD5(창평균과 버스트를
-        //   둘 다 아는 유일한 쌍)에 적용하면 VDD2H +28%, VDD1 3.02배로 스스로 실패한다.
+        //   ⚠ 이 가정은 데이터시트로 **교차 확인된다**: 전하 보존이 성립하면
+        //   IDD5PB(tREFIpb 창평균)와 IDD5AB(tREFI 창평균)가 대수적으로 **항등**이고,
+        //   [REF] §3.1 은 실제로 두 값을 같게 적는다. (한때 그 등식을 "성립 불가" 로
+        //   ERRATA E-9 에 올렸는데 틀렸다 — duty 가 큰 만큼 진폭이 작아 상쇄된다.)
+        //   유도값 33.16 vs 표기 35 = +5.5% 가 이 추정의 불확실도 하한이다.
+        //   IDD5PB 역산은 채택하지 않는다 — 관계식이 모순이어서가 아니라,
+        //   역산이 tREFIpb/tRFCpb = 4.07 배로 증폭해 그 5.5% 를 +15.3% 로 키우기 때문이다.
         const double pb_scale = TS("nRFCab") / (8.0 * TS("nRFCpb"));
         const double idd5pb_burst = CE("IDD2N_" + R)
                                   + (CE("IDD5_" + R) - CE("IDD2N_" + R)) * pb_scale;
@@ -1653,13 +1663,24 @@ class LPDDR5X : public IDRAM, public Implementation {
           "rate", "wck_ck_ratio", "tCK_ps", "tWCK_ps",   // 보고/파생 전용
           "nREFI", "nREFIpb",        // RefreshManager 가 소비
           "nAAD",                    // **최대** 제약 — timing_cons(최소 전용)로 표현 불가
-          "nXP", "nSR", "nXSR",      // power-down / self-refresh — P4 전력 모델이 소비
           "nRCab",                   // all-bank 경로 합성식 안에서만 (V() 로 등장하므로 실제론 잡힘)
+        };
+        // ⚠ **여기는 "소비된다" 가 아니라 "아직 아무도 안 쓴다" 목록이다.**
+        //   한때 nXP/nSR/nXSR 이 위 화이트리스트에 "P4 전력 모델이 소비" 라는 사유로
+        //   들어 있었다. **거짓이었다** — power-down / self-refresh 전이가 구현되지
+        //   않아 소비처가 0 이다 (H4). 그 거짓 사유가 이 방어 검사를 면제받는 데
+        //   쓰였고, 즉 검사가 자기 목적을 배반한 상태였다 (3차 검증 F-05).
+        //   목록을 갈라 두면 "소비된다" 와 "미구현이라 안 쓴다" 가 섞이지 않는다.
+        static const std::set<std::string> declared_but_unconsumed = {
+          // P7-09 (power-down / self-refresh 전이)가 착지하면 소비된다.
+          //   그때 이 목록에서 빼고 timing_cons 에 배선할 것.
+          "nXP", "nSR", "nXSR",
         };
         std::vector<std::string> unused;
         for (int i = 0; i < m_timings.size(); i++) {
           const std::string name(m_timings(i));
-          if (consumed_elsewhere.count(name) || used.count(name)) continue;
+          if (consumed_elsewhere.count(name) || declared_but_unconsumed.count(name)
+              || used.count(name)) continue;
           unused.push_back(name);
         }
         if (!unused.empty()) {
@@ -2210,6 +2231,23 @@ class LPDDR5X : public IDRAM, public Implementation {
         ps.cmd_counters[m_cmds_counted("WR")]++;
         if (cmd == m_commands["WR16A"]) ps.cmd_counters[m_cmds_counted("PRE")]++;
       };
+      // [F7] auto-precharge 는 대상 bank 를 닫는다. 그것이 랭크의 **마지막** 개방이면
+      //   랭크가 IDLE 로 내려가야 하는데, rank 레벨 람다가 없어 ACTIVE 에 갇혔다.
+      //   오늘 도달 불가다 — 어떤 RowPolicy 도 RD16A/WR16A 를 생성하지 않는다.
+      //   그러나 H-3 이 정확히 그 형태(도달 불가라 안 보이던 결함)로 SIGSEGV 였으므로
+      //   미루지 않는다. 명시 PRE 와 **같은 술어**를 쓴다 (비대칭이 곧 결함이었다).
+      auto rank_autopre = [] (Node* n, int, const AddrVec_t& addr, Clk_t clk) {
+        const int bg = addr[m_levels["bankgroup"]];
+        const int bk = addr[m_levels["bank"]];
+        if (bg < 0 || bk < 0) return;              // auto-precharge 는 항상 주소가 있다
+        if (!bank_is_open(n->m_child_nodes[bg]->m_child_nodes[bk])) return;
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        if (open_bank_count(n) == 1)
+          enter_state(ps, PowerStats::PowerState::IDLE, clk);
+      };
+      m_powers[m_levels["rank"]][m_commands["RD16A"]] = rank_autopre;
+      m_powers[m_levels["rank"]][m_commands["WR16A"]] = rank_autopre;
+
       m_powers[m_levels["bank"]][m_commands["RD16"]]  = cnt_rd;
       m_powers[m_levels["bank"]][m_commands["RD16A"]] = cnt_rd;
       m_powers[m_levels["bank"]][m_commands["WR16"]]  = cnt_wr;
@@ -2292,6 +2330,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [P4-15] max->typical 스케일. 1.0 이 아니면 절대값이 [EST] 다 (V-06 (b)).
       register_stat(m_idd_scale).name("idd_scale_applied");
       register_stat(s_refpb_energy_unvalidated).name("refpb_energy_unvalidated");
+      register_stat(m_idd_set_edvfsc).name("idd_set_is_edvfsc");
       // [P4-11] 항별 에너지 분해 (nJ). P4-17 열 계산과 논문 breakdown 의 입력.
       register_stat(s_e_background).name("energy_nJ_background");
       register_stat(s_e_refab).name("energy_nJ_refab");
@@ -2430,6 +2469,21 @@ class LPDDR5X : public IDRAM, public Implementation {
         if (meta.density_Mb != cfg_density)
           bad.push_back(fmt::format("density {} Mb vs config {} Mb",
                                     meta.density_Mb, cfg_density));
+        // [F6] `edvfsc` / `temp_grade` 는 저장만 하고 아무도 대조하지 않았다.
+        //   config 에 대응 필드가 없으므로 자동 대조는 불가하지만, **어떤 세트를
+        //   썼는지는 결과 파일에 남아야 한다** — E-DVFSC 세트는 전혀 다른 DVFS
+        //   동작점의 값이고, 그것을 모르고 인용하면 3배 낮은 전력이 그냥 낮은 전력으로
+        //   읽힌다 (3차 검증 F6).
+        m_idd_set_edvfsc = meta.edvfsc ? 1 : 0;
+        m_idd_set_grade = meta.temp_grade;
+        if (meta.edvfsc) {
+          m_logger->warn(
+              "{}: IDD preset '{}' is an **Enhanced DVFSC** table. Its currents describe a "
+              "different DVFS operating point (VDD2H load moves to VDD2L), so absolute power "
+              "from this run is not comparable to a non-E-DVFSC run at the same data rate. "
+              "The rail breakdown is the meaningful output here, not the total.",
+              get_name(), set_id);
+        }
         if (!bad.empty()) {
           auto msg = fmt::format(
               "{}: IDD preset '{}' was measured at a different operating point than this "
@@ -2525,7 +2579,9 @@ class LPDDR5X : public IDRAM, public Implementation {
           m_current_vals(key) = m_current_vals("IDD2N_" + rail);
           continue;
         }
-        m_current_vals(key) = interp_idd6(rit->second, m_temperature_C, rail, t6_set);
+        auto mit2 = idd6_interp.find({t6_set, rail});
+        const std::string mode = (mit2 != idd6_interp.end()) ? mit2->second : "exp";
+        m_current_vals(key) = interp_idd6(rit->second, m_temperature_C, rail, t6_set, mode);
       }
       // IDD6 도 같은 데이터시트 max 전제에서 온 값이다 (P4-15 스케일 대상).
       for (int i = 0; i < m_voltages.size(); i++) {
@@ -2621,7 +2677,8 @@ class LPDDR5X : public IDRAM, public Implementation {
     Idd6Extrap m_idd6_extrap = Idd6Extrap::Reject;
 
     double interp_idd6(const std::vector<std::pair<int, double>>& pts, double T,
-                       const std::string& rail, const std::string& set_id) const {
+                       const std::string& rail, const std::string& set_id,
+                       const std::string& mode = "exp") const {
       if (pts.empty()) {
         // [LOW-I] 조용히 0 을 반환하면 IDD6 표 누락이 self-refresh 에너지를 통째로
         //   0 으로 만든다. 완전성 검사는 `< 0` 만 거부하므로 0 은 통과한다.
@@ -2630,7 +2687,37 @@ class LPDDR5X : public IDRAM, public Implementation {
             "current of zero would silently remove all self-refresh energy for that rail.",
             get_name(), set_id, rail);
       }
-      if (T <= pts.front().first) return pts.front().second;
+      // ⚠ [F13] 아래쪽 끝도 **측정 범위 밖**이다. 한때 위쪽만 정책을 적용하고
+      //   아래쪽은 경고도 없이 조용히 클램프했다 — `temperature_C=-40` 이 25 C 값을
+      //   말없이 썼다. 저온 외삽은 고온만큼 위험하지는 않지만(누설이 줄어드는 방향),
+      //   "정책이 적용되고 있다" 는 인상을 주면서 실제로는 아닌 상태가 문제다.
+      if (T < pts.front().first) {
+        if (m_idd6_extrap == Idd6Extrap::Reject) {
+          throw ConfigurationError(
+              "{}: current.temperature_C = {:.1f} is below the first measured point of "
+              "IDD6 preset '{}' (rail {}, measured from {} C). Extrapolating below the "
+              "measured range is less dangerous than above it - leakage falls - but it is "
+              "still extrapolation. Choose current.idd6_extrapolation explicitly "
+              "(clamp holds the {} C value, which is what you probably want here).",
+              get_name(), T, set_id, rail, pts.front().first, pts.front().first);
+        }
+        return pts.front().second;   // clamp / global_B / last_segment_B 모두 하단은 클램프
+      }
+      if (T == pts.front().first) return pts.front().second;
+
+      // [D6] 계단 보간 (zero-order hold): 그 온도 이하 **최대 측정점**의 값을 유지한다.
+      //   VDD2L/VDDQ 가 이 모드다 — 0.01/0.03 은 데이터시트 **표기 하한**이고 85 C 의
+      //   0.2/0.6 은 IDD2N 과 같은 플로어라, 그 사이를 잇는 곡선은 측정된 물리가 아니라
+      //   표기 해상도의 산물이다. 지수로 이으면 B=0.1498/C 로 125 C 에서 VDDQ 240 mA
+      //   (플로어의 400배)를 예측한다.
+      //   ⚠ 이 규칙을 "행을 지워 IDD2N 플로어로 폴백" 으로 구현했던 적이 있는데,
+      //     IDD2N 이 온도 무관이라 25/45/65 C 에서도 85 C 값을 보고했다 —
+      //     데이터시트 0.01/0.03 대비 **20배 과대**. 계단이 아니라 상수였다 (2차 D6).
+      if (mode == "step") {
+        double v = pts.front().second;
+        for (const auto& [t, i] : pts) { if (T >= t) v = i; else break; }
+        return v;      // 측정 범위 밖 위쪽도 마지막 값 유지 — 계단의 정의상 외삽이 없다
+      }
 
       for (size_t k = 0; k + 1 < pts.size(); k++) {
         if (T >= pts[k].first && T <= pts[k + 1].first) {

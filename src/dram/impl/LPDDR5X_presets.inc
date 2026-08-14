@@ -80,7 +80,7 @@ inline static const std::map<std::string, Organization> org_presets = {
   {"LPDDR5X_socamm2_16Gbdie",              { 16384, 16, { 8,  4,  4,  4,  65536,   1024}}},  // [EST] SK hynix/NVIDIA/Micron 공개값 — 8ch x 4rank x 16Gb. die->rank 매핑 미공개 -> sweep 축: dies_per_rank 1(8R x x16 die 1개) vs 2(4R x x8 byte-slice die 2개). 둘 다 모듈당 64 die 를 준다
   // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
   // LPDDR5X_socamm2_24Gbdie
-  {"LPDDR5X_socamm2_32Gbdie",              { 32768, 16, { 8,  4,  4,  4, 131072,   1024}}},  // [EST] 동상 — 8ch x 4rank x 32Gb (2026-03 샘플). sweep 축 2개: dies_per_rank 1 vs 2
+  {"LPDDR5X_socamm2_32Gbdie",              { 32768, 16, { 8,  4,  4,  4, 131072,   1024}}},  // [EST] 동상 — 8ch x 4rank x 32Gb (2026-03 샘플). sweep 축 2개: dies_per_rank 1 vs 2, 그리고 32Gb die 의 채널 구성 x16 1ch(tRFCab 380) vs x32 2ch(280) -> 후자는 -p org.preset=LPDDR5X_16Gb_x16 -p org.channel=16 으로 표현
 };
 
 // [ORG-01] dies_per_rank — **회계 전용**. 주소 매퍼/I5 에 반영 금지 (D5 재발).
@@ -446,9 +446,24 @@ inline static const std::map<std::string,
   {"DSA_8Gb_WT", {
     {"VDD1", {{25, 0.17}, {45, 0.23}, {65, 0.4}, {85, 1.2}}},
     {"VDD2H", {{25, 0.42}, {45, 0.75}, {65, 2.0}, {85, 7.0}}},
+    {"VDD2L", {{25, 0.01}, {45, 0.01}, {65, 0.01}, {85, 0.2}}},
+    {"VDDQ", {{25, 0.03}, {45, 0.03}, {65, 0.03}, {85, 0.6}}},
   }},
   {"DSC_16Gb_AUT", {
     {"VDD1", {{25, 0.27}, {95, 3.7}, {105, 4.8}, {125, 8.0}}},
     {"VDD2H", {{25, 0.6}, {95, 16.0}, {105, 23.0}, {125, 45.0}}},
   }},
+};
+
+// [D6] 레일별 보간 모드. `step` 은 zero-order hold — 그 온도 이하 최대
+//   측정점의 값을 유지한다. VDD2L/VDDQ 의 0.01/0.03 은 데이터시트 표기
+//   하한이라 그 사이를 잇는 곡선이 물리가 아니기 때문이다.
+inline static const std::map<std::pair<std::string, std::string>,
+    std::string> idd6_interp = {
+  {{"DSA_8Gb_WT", "VDD1"}, "exp"},
+  {{"DSA_8Gb_WT", "VDD2H"}, "exp"},
+  {{"DSA_8Gb_WT", "VDD2L"}, "step"},
+  {{"DSA_8Gb_WT", "VDDQ"}, "step"},
+  {{"DSC_16Gb_AUT", "VDD1"}, "exp"},
+  {{"DSC_16Gb_AUT", "VDD2H"}, "exp"},
 };
