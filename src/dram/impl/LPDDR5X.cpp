@@ -22,6 +22,27 @@ class LPDDR5X : public IDRAM, public Implementation {
     struct SpeedPoint{ int rate, wck_ck_ratio; };
     struct RefreshSpec { int tRFCab_ns, tRFCpb_ns, tPBR2PBR_ns, tRFMab_ns, tRFMpb_ns; };
 
+    /**********************************************************************
+     * [P4-02] 전력 파라미터 구조 (생성물 LPDDR5X_presets.inc 가 채운다)
+     *
+     * `IddWindow` 가 핵심이다 — **에너지 식이 어느 시간 창에 이 전류를 곱해야 하는지를
+     * 데이터가 들고 있게** 한다. 하드코딩 가정 대신 데이터에서 창을 읽으면
+     * `IDD5AB x nRFCab` 같은 차원 오류가 구조적으로 불가능해진다
+     * (실측: 그 조합은 refresh 에너지를 18.6배 과소계상한다).
+     * 동시에 논문 부록의 "측정 조건" 표가 자동 생성된다.
+     *********************************************************************/
+    enum class IddWindow {
+      per_cycle_background,   // 매 사이클 배경 (active / idle / power-down)
+      tRC_decomposed,         // IDD0. (IDD0-IDD3N)xnRAS + (IDD0-IDD2N)xnRPpb 로 분해
+      per_burst_nBLmin,       // (IDD-IDD3N) x n_CAS x nBL_min  ⚠ nBL_max 아님 (+91.4%)
+      tRFCab_burst,           // IDD5 x n_REFab x nRFCab (refresh 구간의 순간 전류)
+      tREFI_avg,              // IDD5AB. tREFI 창의 평균 — 에너지 식에 직접 쓰지 않는다
+      tREFIpb_avg,            // IDD5PB. 동일
+    };
+
+    struct IddEntry   { float current_mA; IddWindow window; bool is_max; };
+    struct VoltageSpec{ float v_min, v_typ, v_max; };
+
     // [P2-03] org_presets 는 params/org.csv 에서 생성된다.
     //   재생성: python3 scripts/gen_presets.py   /  동기화 검사: --check (V-06)
     #include "LPDDR5X_presets.inc"
