@@ -137,6 +137,18 @@ class LPDDR5X : public IDRAM, public Implementation {
     double s_pJ_per_bit = 0.0;
     int    s_neg_delta_clamped = 0;      // 음수 차분 클램프 발동 횟수 (은폐 금지)
     double s_rail_energy[4] = {0, 0, 0, 0};
+
+    // [P4-11] 항별 에너지 분해 (nJ, 전 채널·전 랭크 합산).
+    //   합 == total_energy 여야 한다 (finalize 에서 assert). 이것이 P4-17 열 계산과
+    //   논문 breakdown 그림의 입력이다 — 후처리가 에너지를 **재유도하지 않게** 한다.
+    double s_e_background = 0.0;   // IDD3N x active + IDD2N x idle (+ 도달 불가 PD/SR)
+    double s_e_refab      = 0.0;   // IDD5 x refreshing  (절대값)
+    double s_e_act        = 0.0;   // (IDD0 - IDD3N) x n_ACT x nRAS
+    double s_e_pre        = 0.0;   // (IDD0 - IDD2N) x n_PRE x nRPpb
+    double s_e_rd         = 0.0;   // (IDD4R - IDD3N) x n_RD x nBL_min
+    double s_e_wr         = 0.0;   // (IDD4W - IDD3N) x n_WR x nBL_min
+    double s_e_refpb      = 0.0;   // (IDD5pb_burst - IDD3N) x (REFpb + RFMpb 창)
+
     float  m_temperature_C = 85.0f;
     int    m_dies_per_rank = 1;
     std::string m_org_preset_name;
@@ -467,6 +479,25 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   (앵커 검증이 이 1000배 오차를 즉시 잡았다 — pJ/bit 은 맞는데 mW 만 -99.9% 였다)
         s_avg_power_mW_per_channel = s_total_energy / elapsed_ns * 1000.0 / n_ch;
       }
+      // [P4-11] 항별 분해의 합이 총 에너지와 같은가.
+      //   레일별 합(I9)은 "레일 루프가 빠짐없이 돌았는가" 를 보고, 이것은
+      //   "**항**이 빠짐없이 계상됐는가" 를 본다 — 둘은 서로 다른 축이다.
+      //   새 항을 추가하고 분해에 등록하지 않으면 여기서 걸린다.
+      {
+        const double parts = s_e_background + s_e_refab + s_e_act + s_e_pre
+                           + s_e_rd + s_e_wr + s_e_refpb;
+        const double tol = std::max(1e-9, std::abs(s_total_energy) * 1e-12);
+        if (std::abs(parts - s_total_energy) > tol) {
+          throw ConfigurationError(
+              "{} [P4-11]: energy breakdown sums to {:.6f} nJ but total_energy is {:.6f} nJ "
+              "(difference {:.3e}). Every term of the energy equation must be registered in "
+              "the breakdown - an unregistered term is invisible to the thermal "
+              "post-processing (P4-17) and to the paper's breakdown figure, while still "
+              "counting toward the total.",
+              get_name(), parts, s_total_energy, parts - s_total_energy);
+        }
+      }
+
       const double bits = (double)(s_n_cas_rd + s_n_cas_wr)
                         * m_internal_prefetch_size * m_channel_width;
       if (bits > 0) {
@@ -656,16 +687,19 @@ class LPDDR5X : public IDRAM, public Implementation {
         const double d_refpb = delta_val(idd5pb_burst - CE("IDD3N_" + R),
                                          "IDD5PBburst_" + R, "IDD3N_" + R);
 
-        const double cmd =
-              delta("IDD0_"  + R, "IDD3N_" + R) * n_ACT * TS("nRAS")
-            + delta("IDD0_"  + R, "IDD2N_" + R) * n_PRE * TS("nRPpb")
-            + delta("IDD4R_" + R, "IDD3N_" + R) * n_RD  * TS("nBL_min")
-            + delta("IDD4W_" + R, "IDD3N_" + R) * n_WR  * TS("nBL_min")
-            // [M2] RFMpb 는 tRFMpb 를 점유한다. REFpb 와 창을 합치면 RFM 오버헤드가
-            //   29.7% 과소계상된다 (170ns vs 120ns). 진폭은 하나를 공유한다 —
-            //   `params/idd.csv` 에 RFM 전용 전류 행이 없고 d_refpb 자체가 [EST] 라,
-            //   별도 진폭이 필요하면 하드코딩이 아니라 CSV 를 경유해야 한다.
-            + d_refpb * (n_REFpb * TS("nRFCpb") + n_RFMpb * TS("nRFMpb"));
+        // [P4-11] **항별 분해.** 각 항을 따로 유지한다 — 합쳐 놓으면 후처리
+        //   (P4-17 열 계산)와 논문 breakdown 그림이 에너지를 재유도해야 하고,
+        //   그 재유도는 여기 식과 갈라질 수 있다.
+        const double c_act   = delta("IDD0_"  + R, "IDD3N_" + R) * n_ACT * TS("nRAS");
+        const double c_pre   = delta("IDD0_"  + R, "IDD2N_" + R) * n_PRE * TS("nRPpb");
+        const double c_rd    = delta("IDD4R_" + R, "IDD3N_" + R) * n_RD  * TS("nBL_min");
+        const double c_wr    = delta("IDD4W_" + R, "IDD3N_" + R) * n_WR  * TS("nBL_min");
+        // [M2] RFMpb 는 tRFMpb 를 점유한다. REFpb 와 창을 합치면 RFM 오버헤드가
+        //   29.7% 과소계상된다 (170ns vs 120ns). 진폭은 하나를 공유한다 —
+        //   `params/idd.csv` 에 RFM 전용 전류 행이 없고 d_refpb 자체가 [EST] 라,
+        //   별도 진폭이 필요하면 하드코딩이 아니라 CSV 를 경유해야 한다.
+        const double c_refpb = d_refpb * (n_REFpb * TS("nRFCpb") + n_RFMpb * TS("nRFMpb"));
+        const double cmd = c_act + c_pre + c_rd + c_wr + c_refpb;
 
         // [§2-H] 이 항은 **오늘 도달 불가**다 — `refresh/` 에 PerBankRefresh 구현이 없고
         //   RFM 플러그인은 RFMab 만 보낸다. 그래서 변이시험에서 이 항을 통째로 삭제해도
@@ -693,6 +727,18 @@ class LPDDR5X : public IDRAM, public Implementation {
         s_rail_energy[i] += e_bg + e_cmd;
         bg_total  += e_bg;
         cmd_total += e_cmd;
+
+        // [P4-11] 항별 누적 (nJ). 계수는 위 e_bg / e_cmd 와 **같은 것**을 쓴다 —
+        //   여기서 다시 유도하면 분해가 총합과 갈라진다.
+        const double kb = V * m_k_bg  * tCK_ns / 1e3;
+        const double kc = V * m_k_cmd * tCK_ns / 1e3;
+        s_e_background += kb * bg;
+        s_e_refab      += kb * refab;
+        s_e_act        += kc * c_act;
+        s_e_pre        += kc * c_pre;
+        s_e_rd         += kc * c_rd;
+        s_e_wr         += kc * c_wr;
+        s_e_refpb      += kc * c_refpb;
       }
 
       ps.total_background_energy = bg_total;
@@ -2136,6 +2182,14 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(m_power_anchor_valid).name("power_anchor_valid");
       // [P4-15] max->typical 스케일. 1.0 이 아니면 절대값이 [EST] 다 (V-06 (b)).
       register_stat(m_idd_scale).name("idd_scale_applied");
+      // [P4-11] 항별 에너지 분해 (nJ). P4-17 열 계산과 논문 breakdown 의 입력.
+      register_stat(s_e_background).name("energy_nJ_background");
+      register_stat(s_e_refab).name("energy_nJ_refab");
+      register_stat(s_e_act).name("energy_nJ_act");
+      register_stat(s_e_pre).name("energy_nJ_pre");
+      register_stat(s_e_rd).name("energy_nJ_rd");
+      register_stat(s_e_wr).name("energy_nJ_wr");
+      register_stat(s_e_refpb).name("energy_nJ_refpb");
       // [H3] 어느 die 계수가 실제로 적용됐는지 — 84% 차이를 내는 선택이므로 노출한다.
       register_stat(m_dies_per_rank).name("dies_per_rank_applied");
       register_stat(m_k_bg).name("die_scale_background");
