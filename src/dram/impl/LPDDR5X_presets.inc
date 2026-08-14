@@ -30,13 +30,17 @@ inline static const std::map<std::string, Organization> org_presets = {
   // ---------------------------------------------------------------------------
   // === die 단위 : BG mode (4 BG x 4 bank = 16 bank
   {"LPDDR5X_2Gb_x16",                      {  2048, 16, { 1,  1,  4,  4,   8192,   1024}}},  // [DS] JESD209-5C T6/T10
-  {"LPDDR5X_3Gb_x16",                      {  3072, 16, { 1,  1,  4,  4,  12288,   1024}}},  // [DS] JESD209-5C T6/T10 — 비2진: 주소 필드에 구멍
+  // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
+  // LPDDR5X_3Gb_x16
   {"LPDDR5X_4Gb_x16",                      {  4096, 16, { 1,  1,  4,  4,  16384,   1024}}},  // [DS] JESD209-5C T6/T10
-  {"LPDDR5X_6Gb_x16",                      {  6144, 16, { 1,  1,  4,  4,  24576,   1024}}},  // [DS] JESD209-5C T6/T10 — 비2진: 주소 필드에 구멍
+  // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
+  // LPDDR5X_6Gb_x16
   {"LPDDR5X_8Gb_x16",                      {  8192, 16, { 1,  1,  4,  4,  32768,   1024}}},  // [DS] DS-A Table 4 Rev G / T6 — R[14:0]
-  {"LPDDR5X_12Gb_x16",                     { 12288, 16, { 1,  1,  4,  4,  49152,   1024}}},  // [DS] DS-B / T6 — R[15:0] with R14=0 when R15=1 (phantom row 16384개)
+  // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
+  // LPDDR5X_12Gb_x16
   {"LPDDR5X_16Gb_x16",                     { 16384, 16, { 1,  1,  4,  4,  65536,   1024}}},  // [DS] DS-C / T6 — R[15:0]
-  {"LPDDR5X_24Gb_x16",                     { 24576, 16, { 1,  1,  4,  4,  98304,   1024}}},  // [DS] JESD209-5C T6 — 비2진: 주소 필드에 구멍
+  // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
+  // LPDDR5X_24Gb_x16
   {"LPDDR5X_32Gb_x16",                     { 32768, 16, { 1,  1,  4,  4, 131072,   1024}}},  // [DS] JESD209-5C T6 / Micron 2026-03-03 — R[16:0]. monolithic 32Gb 는 2026-03 샘플 출하
   // === die 단위 : 16B mode (1 x 16 bank
   {"LPDDR5X_8Gb_x16_16B",                  {  8192, 16, { 1,  1,  1, 16,  32768,   1024}}},  // [DS] JESD209-5C T6/T10 — 16B mode 는 tCCD 단일 (Any Bank to Bank)
@@ -49,8 +53,17 @@ inline static const std::map<std::string, Organization> org_presets = {
   {"LPDDR5X_pkg_x64_4ch_1r_8Gb",           {  8192, 16, { 4,  1,  4,  4,  32768,   1024}}},  // [DS] DS-A 512M64 D2 — 32 Gb 패키지
   {"LPDDR5X_pkg_x64_4ch_1r_16Gb",          { 16384, 16, { 4,  1,  4,  4,  65536,   1024}}},  // [DS] DS-C 1G64 D4 — 64 Gb 패키지
   {"LPDDR5X_pkg_x64_4ch_2r_16Gb",          { 16384, 16, { 4,  2,  4,  4,  65536,   1024}}},  // [DS] DS-C 2G64 D8 — 128 Gb 패키지
-  {"LPDDR5X_pkg_x64_4ch_2r_12Gb",          { 12288, 16, { 4,  2,  4,  4,  49152,   1024}}},  // [DS] DS-B 1536M64 D8 — 96 Gb 패키지
+  // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
+  // LPDDR5X_pkg_x64_4ch_2r_12Gb
   // === SOCAMM2 모듈 단위 =======================================================
+  // ⚠ [ORG-01] **preset 이름을 실제 모델링 용량으로 바꿨다.**
+  // Ramulator 의 총용량 = channel x rank x density(die 당) 이므로
+  // 8ch x 4rank x 16Gb = 512 Gb = **64 GiB** 이지 128 GB 가 아니다.
+  // 모듈 128 GB 는 rank 당 **x8 byte-slice die 2개**를 전제하는데 모델은 dq=16 die
+  // 1개만 둔다 (byte-slice 를 매퍼에 반영하면 D5(channel_width != dq) 가 재발한다).
+  // -> 이름을 die 밀도로 바꾸고
+  // 매퍼/I5 에는 절대 반영하지 말 것. 총용량 리포트와 **P4 에너지 최종 곱셈 계수**로만 쓴다.
+  // 라벨도 [DERIVED] -> [EST] (주석 자신이 "die->rank 매핑 미공개" 라 적고 있었다)
   // [DERIVED] 공개값에서 유도. 근거:
   // SK hynix 제품 페이지  : 모듈당 153.6 GB/s
   // NVIDIA Vera 백서      : "SOCAMM2 modules each have a 128-bit data width...
@@ -64,9 +77,10 @@ inline static const std::map<std::string, Organization> org_presets = {
   // 대역폭 : 8 ch x 19.2 GB/s @9600 = 153.6 GB/s  (벤더 공개값과 일치)
   // 주의: 패키지 내부 die->rank 매핑은 미공개다. "4 rank x byte-slice 2" 와
   // "8 rank x x16 1" 이 모두 64 die 를 준다 -> [EST]. P6 의 sensitivity 축.
-  {"LPDDR5X_socamm2_128GB",                { 16384, 16, { 8,  4,  4,  4,  65536,   1024}}},  // [DERIVED] SK hynix/NVIDIA/Micron 공개값 — 8ch x 4rank x 16Gb (byte-slice 미모델)
-  {"LPDDR5X_socamm2_192GB",                { 24576, 16, { 8,  4,  4,  4,  98304,   1024}}},  // [DERIVED] 동상 — 8ch x 4rank x 24Gb. 출하 구성
-  {"LPDDR5X_socamm2_256GB",                { 32768, 16, { 8,  4,  4,  4, 131072,   1024}}},  // [DERIVED] 동상 — 8ch x 4rank x 32Gb. 2026-03 샘플
+  {"LPDDR5X_socamm2_16Gbdie",              { 16384, 16, { 8,  4,  4,  4,  65536,   1024}}},  // [EST] SK hynix/NVIDIA/Micron 공개값 — 8ch x 4rank x 16Gb. die->rank 매핑 미공개 -> sweep 축: dies_per_rank 1(8R x x16 die 1개) vs 2(4R x x8 byte-slice die 2개). 둘 다 모듈당 64 die 를 준다
+  // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
+  // LPDDR5X_socamm2_24Gbdie
+  {"LPDDR5X_socamm2_32Gbdie",              { 32768, 16, { 8,  4,  4,  4, 131072,   1024}}},  // [EST] 동상 — 8ch x 4rank x 32Gb (2026-03 샘플). sweep 축 2개: dies_per_rank 1 vs 2
 };
 
 // --- 코어 AC 타이밍 (ns 기준) — params/timing_core.csv -------------------
@@ -103,27 +117,53 @@ inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
 
 // --- RL/WL speed bin (CK 주파수 색인) — params/timing_speedbin.csv -------
 // ---------------------------------------------------------------------------
-// P3-04 : RL / WL speed bin — RL Set 0 / WL Set A
+// P3-04 / SBIN-01 : RL / WL speed bin — RL Set 0 / WL Set A
 //
-// **bin 키는 데이터율이 아니라 CK 주파수다.** RL/WL 은 CK 사이클로 규정되고
-// 절대 시간으로는 거의 일정하므로 (RL 21.25-21.82 ns / WL 11.25-12.00 ns)
-// 사이클 수는 CK 주파수만으로 결정된다.
-// 이렇게 하면 WCK:CK 비율이 자동 처리된다 — 3200@2:1 은 CK 800 MHz 로
-// 6400@4:1 과 같은 행이다. 데이터율로 색인하면 16B mode 의 legal 범위
-// (<=3200 / 확장 4267) 가 [DS] 표(4800-8533)와 겹치지 않아 모델링 불가였다.
+// ⚠ **SBIN-01 정정 (2026-08-14)**
+// 이전 판은 bin 키를 **CK 주파수 단독**으로 잡고 "RL/WL 은 CK 주파수만으로
+// 결정된다" 고 서술했다. **틀렸다.** JESD209-5C T225(RL Set 0) / T229(WL Set A) 는
+// **WCK:CK 비율별로 별도 표**를 갖는다. 반례가 이전 판의 헤더에 예시로 실려 있었다:
+// 3200 Mb/s @2:1  -> CK 800 MHz -> RL **18** / WL **10**
+// 6400 Mb/s @4:1  -> CK 800 MHz -> RL **17** / WL **9**
+// 같은 CK 인데 값이 다르다 (ns 로는 22.50 vs 21.25 — WCK 도메인 granularity 차이).
+// 이전 판은 3200@2:1 에 4:1 행(17/9)을 먹여 **`[DS]` 라벨이 붙은 채 틀린 값**을
+// Tier-1 이 돌리고 있었다. I1(대역폭 폐합)은 RL/WL 에 둔감해 그냥 통과했다.
 //
-// bin 규약: lo < CK <= hi   (JEDEC 의 `>` / `<=`)
-// CK_kHz = rate * 1000 / (2 * wck_ck_ratio)
+// 색인 = JEDEC 자신의 색인: **(wck_ck_ratio
+// bin 규약: rate_lo < rate <= rate_hi   (JEDEC 의 `>` / `<=`)
+// CK 는 조회 키가 아니라 legality 검사·보고용으로만 쓴다 (CK = rate / (2*ratio)).
 //
-// Link ECC on 은 RL 에 +2~3 nCK (T228: 상위 3 bin 에서 19/23/26) — 미모델
+// ⚠ RL 의 ns 일정성은 **CK >= 600 MHz 구간에서만** 성립한다
+// (고속: RL ~21-23 ns 일정 / 저속: 최소 사이클 수가 지배해 45 ns 까지 커진다).
+// 생성기의 ns 일정성 검사도 그 구간으로 한정되어 있다.
+//
+// Link ECC on 은 RL 에 +2~3 nCK (T228: 상위 3 bin 에서 19/23/26) — 미모델.
 // ---------------------------------------------------------------------------
+// === WCK:CK = 4:1 =============================================================
+// 저속 구간 (16B mode @4:1 경로 복구용). CK < 600 MHz 라 ns 일정성 검사 대상 아님.
 inline static const std::vector<SpeedBin> speed_bins = {
-  {  600000,   687500, 15,  8, true , "[DS] JESD209-5C T225/T229 — 4800<r<=5500 @4:1  (2400<r<=2750 @2:1)"},
-  {  687500,   750000, 16,  9, true , "[DS] JESD209-5C T225/T229 — 5500<r<=6000 @4:1  (2750<r<=3000 @2:1)"},
-  {  750000,   800000, 17,  9, true , "[DS] JESD209-5C T225/T229 — 6000<r<=6400 @4:1  (3000<r<=3200 @2:1). 상속 preset 은 아래 행을 잘못 읽어 20/11 이었다"},
-  {  800000,   937500, 20, 11, true , "[DS] JESD209-5C T225/T229 — 6400<r<=7500 @4:1  (3200<r<=3750 @2:1)"},
-  {  937500,  1067000, 23, 12, true , "[DS] JESD209-5C T225/T229 — 7500<r<=8533 @4:1  (3750<r<=4267 @2:1). MR2 인코딩은 여기서 끝난다"},
-  { 1067000,  1200000, 26, 14, false, "[EST] extrapolated — 9600 은 JEDEC 빈이 아니라 Micron 스피드그레이드(-020). RL/WL 이 ns 로 일정한 점을 이용 (21.4ns/1200MHz=25.7->26)"},
+  //  ratio  rate_lo  rate_hi   RL  WL   is_ds
+  { 4,     40,    533,   3,   2, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,    533,   1067,   4,   2, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,   1067,   1600,   5,   3, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,   1600,   2133,   6,   4, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,   2133,   2750,   8,   4, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,   2750,   3200,   9,   5, true , "[DS] JESD209-5C T225/T229 — 16B mode @4:1 상한 (JEDEC 기준선 3200)"},
+  { 4,   3200,   3733,  10,   6, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,   4800,   5500,  15,   8, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,   5500,   6000,  16,   9, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,   6000,   6400,  17,   9, true , "[DS] JESD209-5C T225/T229 — 6400 은 이 행이다. 상속 preset 은 아래 행(20/11)을 잘못 읽었다"},
+  { 4,   6400,   7500,  20,  11, true , "[DS] JESD209-5C T225/T229 — "},
+  { 4,   7500,   8533,  23,  12, true , "[DS] JESD209-5C T225/T229 — MR2 인코딩은 여기서 끝난다"},
+  { 4,   8533,   9600,  26,  14, false, "[EST] extrapolated (RL/WL ~constant in ns above 600MHz) — 9600 은 JEDEC 빈이 아니라 Micron 스피드그레이드 -020. RL 21.4ns/1200MHz=25.7->26 / WL 11.5ns->13.8->14. sweep: RL 25-27 WL 13-15"},
+  { 2,     40,    533,   6,   4, true , "[DS] JESD209-5C T225/T229 — "},
+  { 2,    533,   1067,   8,   4, true , "[DS] JESD209-5C T225/T229 — "},
+  { 2,   1067,   1600,  10,   6, true , "[DS] JESD209-5C T225/T229 — 16B + DVFSC 상한 (MR3 NOTE 5)"},
+  { 2,   1600,   2133,  12,   8, true , "[DS] JESD209-5C T225/T229 — "},
+  { 2,   2133,   2750,  16,   8, true , "[DS] JESD209-5C T225/T229 — "},
+  { 2,   2750,   3200,  18,  10, true , "[DS] JESD209-5C T225/T229 — **3200@2:1 = 18/10.** 이전 판은 CK 800MHz 색인으로 4:1 의 17/9 를 먹였다. 웹 독립 확인됨"},
+  { 2,   3200,   3733,  20,  11, false, "[MU] Micron 315b_y52q Rev.G Table 8 — extended 16B. link ECC off / DVFSC off / FSP 필수"},
+  { 2,   3733,   4267,  23,  12, false, "[MU] Micron 315b_y52q Rev.G Table 8 — extended 16B 상한 4267"},
 };
 
 // --- 밀도별 refresh / RFM — params/timing_refresh.csv --------------------

@@ -17,7 +17,8 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   timing_presets      <- params/timing_speedpoint.csv
     // 구조체 정의만 여기 둔다 (생성물은 값만 갖는다).
     struct CoreAC    { float ns; int nck_floor; };
-    struct SpeedBin  { int ck_lo_kHz, ck_hi_kHz, RL, WL; bool is_ds; const char* src; };
+    // [SBIN-01] 색인은 (wck_ck_ratio, rate 구간) 이다 — CK 단독이 아니다.
+    struct SpeedBin  { int ratio, rate_lo, rate_hi, RL, WL; bool is_ds; const char* src; };
     struct SpeedPoint{ int rate, wck_ck_ratio; };
     struct RefreshSpec { int tRFCab_ns, tRFCpb_ns, tPBR2PBR_ns, tRFMab_ns, tRFMpb_ns; };
 
@@ -362,6 +363,38 @@ class LPDDR5X : public IDRAM, public Implementation {
             get_name(), n_bg, n_bank, n_bg * n_bank);
       }
 
+      /********************************************************************
+       * [ORG-02] **비2진 row 수를 거부한다.**
+       *
+       * Ramulator 의 주소 매퍼는 각 레벨에 `calc_log2(count)` 비트를 할당한다
+       * (linear_mappers.cpp:31). 2의 거듭제곱이 아니면 **내림**되어 조용히 잘린다:
+       *     row 49,152 (12 Gb) -> 15 bit -> 32,768 만 주소화 (33.3% 손실)
+       *     row 98,304 (24 Gb) -> 16 bit -> 65,536 만 주소화 (33.3% 손실)
+       * density sanity check 는 선언값끼리만 대조하므로 이를 통과시키고,
+       * I6 도 마찬가지다. 결과적으로 "12 Gb refresh 타이밍 + 8 Gb 주소공간" 이라는
+       * **어느 실제 부품과도 대응하지 않는 잡종**이 조용히 만들어진다.
+       *
+       * JEDEC 은 12/24 Gb 를 R[15:0] with "R14 = 0 when R15 = 1" 같은 **주소 구멍**으로
+       * 표현하는데, 이는 이진 매퍼로 표현할 수 없다. 잘라 쓰거나 늘려 쓰는 것 둘 다
+       * 틀리므로 **거부하는 것이 정직하다.**
+       *******************************************************************/
+      const int n_row = m_organization.count[m_levels["row"]];
+      if (n_row <= 0 || (n_row & (n_row - 1)) != 0) {
+        int addressable = 1;
+        while ((addressable << 1) <= n_row) addressable <<= 1;
+        throw ConfigurationError(
+            "{}: row count {} is not a power of two. The linear address mapper allocates "
+            "calc_log2(rows) = {} bits, so only {} rows ({:.1f} %) would be addressable and "
+            "the rest silently dropped - giving a hybrid that matches no real device "
+            "({} Mb refresh timings over a {} Mb address space).\n"
+            "  JEDEC expresses non-binary densities as an address hole (e.g. 12 Gb is "
+            "R[15:0] with R14 = 0 when R15 = 1), which a binary mapper cannot represent. "
+            "Use a power-of-two density, or model the hole explicitly.",
+            get_name(), n_row, __builtin_ctz(addressable), addressable,
+            100.0 * addressable / n_row, m_organization.density,
+            (long)m_organization.density * addressable / n_row);
+      }
+
       // [P2/D-10b] rank 상한은 4 다. JESD328 SOCAMM2 Raw Card A Annex 가
       //   "x32 LPDDR5/5X DRAM up to 4 Rank" 를 규정한다.
       //   CS0/CS1 만 노출하는 2-rank 제한은 Micron **컴포넌트 패키지** 속성이고
@@ -611,17 +644,23 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   6400 을 `6400 < r <= 7500` 행으로 잘못 읽어 nCL 20 / nCWL 11 을 썼다
        *   (정답 17 / 9). 읽기 지연이 30 ns 대신 26.25 ns 다.
        *********************************************************************/
-      const int ck_kHz = (int)std::lround(rate * 1000.0 / (2.0 * wck_ck_ratio));
+      // [SBIN-01] **(ratio, rate)** 로 조회한다. 이전에는 CK 주파수 단독으로 찾아
+      //   3200@2:1 이 4:1 행(RL 17/WL 9)을 먹었다 — 정답은 18/10 이다.
+      //   JESD209-5C T225/T229 는 WCK:CK 비율별로 별도 표를 갖는다.
       const SpeedBin* bin = nullptr;
       for (const auto& b : speed_bins) {
-        if (ck_kHz > b.ck_lo_kHz && ck_kHz <= b.ck_hi_kHz) { bin = &b; break; }
+        if (b.ratio == wck_ck_ratio && rate > b.rate_lo && rate <= b.rate_hi) {
+          bin = &b; break;
+        }
       }
       if (bin == nullptr) {
         throw ConfigurationError(
-            "{}: no RL/WL speed bin covers CK = {:.2f} MHz (rate {} Mb/s at WCK:CK {}:1). "
-            "Covered CK range is {:.0f} - {:.0f} MHz. [DS] JESD209-5C Table 225/229.",
-            get_name(), ck_kHz / 1000.0, rate, wck_ck_ratio,
-            speed_bins.front().ck_lo_kHz / 1000.0, speed_bins.back().ck_hi_kHz / 1000.0);
+            "{}: no RL/WL speed bin covers (WCK:CK {}:1, rate {} Mb/s). "
+            "[DS] JESD209-5C Table 225/229 is indexed by (ratio, data rate), not by CK "
+            "frequency alone. If this rate is inside a gap in params/timing_speedbin.csv, "
+            "the table was not obtained for that range - it is deliberately left empty "
+            "rather than filled with invented values (see task X-01).",
+            get_name(), wck_ck_ratio, rate);
       }
       m_timing_vals("nCL")  = bin->RL;
       m_timing_vals("nCWL") = bin->WL;
@@ -775,7 +814,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_est_speed_bin_i = m_est_speed_bin ? 1 : 0;
 
       // Populate the timing constraints
-      #define V(timing) (m_timing_vals(timing))
+      // [CODE-04 재발 방지] V() 를 계측해 어떤 타이밍이 실제로 제약에 쓰였는지 기록한다.
+      //   값 비교로는 별칭을 구분할 수 없다 (6400/8Gb 에서 nRFMab == nRFCab == 168).
+      std::set<std::string> used;
+      #define V(timing) (used.insert(timing), m_timing_vals(timing))
       populate_timingcons(this, {
           /*** Channel ***/
           // 데이터 버스 점유 — BL/n_min [DS] T339
@@ -824,6 +866,26 @@ class LPDDR5X : public IDRAM, public Implementation {
           {.level = "rank", .preceding = {"REFpb"}, .following = {"ACT-1"}, .latency = V("nPBR2ACT")},
           {.level = "rank", .preceding = {"REFpb"}, .following = {"REFpb"}, .latency = V("nPBR2PBR")},
 
+          /*** RFM — [CODE-04] 이전에는 nRFMab/nRFMpb 를 계산만 하고 **어떤 제약에도
+           *   쓰지 않아 RFM 커맨드의 비용이 0 이었다.** 실측: RFMab -> ACT-1 간격이
+           *   16 cycle (tRFMab = 210 ns = 168 CK 여야 함). 대조로 REFab 는 168 정확.
+           *   RFM 은 refresh 와 같은 계열의 유지보수 커맨드이므로 REF 와 동형으로 건다.
+           *   [DS] T240: tRFMpb > tRFCpb (170 vs 120) — RFM 을 REFpb 비용으로 모델링하면
+           *   약 40 % 과소계상한다.
+           *
+           *   ⚠ bank 레벨의 following 목록에 rank-scope 커맨드(REFpb/RFMpb)를 넣지 말 것.
+           *     node.h::check_ready 가 scope 레벨에서 재귀를 멈추므로 조회되지 않는 死코드다.
+           ***/
+          {.level = "rank", .preceding = {"ACT-1"}, .following = {"RFMab"}, .latency = V("nRCab")},
+          {.level = "rank", .preceding = {"PRE"},   .following = {"RFMab"}, .latency = V("nRPpb")},
+          {.level = "rank", .preceding = {"PREA"},  .following = {"RFMab"}, .latency = V("nRPab")},
+          {.level = "rank", .preceding = {"RD16A"}, .following = {"RFMab"}, .latency = V("nBL_min") + V("nRBTP") + V("nRPpb")},
+          {.level = "rank", .preceding = {"WR16A"}, .following = {"RFMab"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR") + V("nRPpb")},
+          {.level = "rank", .preceding = {"REFab"}, .following = {"RFMab", "RFMpb"}, .latency = V("nRFCab")},
+          {.level = "rank", .preceding = {"RFMab"}, .following = {"ACT-1", "REFab", "REFpb", "RFMab", "RFMpb"}, .latency = V("nRFMab")},
+          {.level = "rank", .preceding = {"RFMpb"}, .following = {"ACT-1"}, .latency = V("nPBR2ACT")},
+          {.level = "rank", .preceding = {"RFMpb"}, .following = {"REFpb", "RFMpb"}, .latency = V("nPBR2PBR")},
+
           /*** Same Bank Group ***/
           // CAS <-> CAS : tCCD_L = BL/n_max [DS] Figure 109
           {.level = "bankgroup", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCCD_L")},
@@ -849,10 +911,45 @@ class LPDDR5X : public IDRAM, public Implementation {
           {.level = "bank", .preceding = {"WR16A"}, .following = {"ACT-1"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR") + V("nRPpb")},
           /// [P1-15/F6] REFpb 가 대상 bank 를 실제로 블로킹하도록 nRFCpb 를 건다.
           ///   이전에는 nRFCpb 가 어떤 제약에도 쓰이지 않아 REFpb 직후 ACT 가 가능했다.
-          {.level = "bank", .preceding = {"REFpb"}, .following = {"ACT-1", "RD16", "WR16", "REFpb"}, .latency = V("nRFCpb")},
+          {.level = "bank", .preceding = {"REFpb"}, .following = {"ACT-1", "RD16", "WR16"}, .latency = V("nRFCpb")},
+          {.level = "bank", .preceding = {"RFMpb"}, .following = {"ACT-1", "RD16", "WR16"}, .latency = V("nRFMpb")},
         }
       );
       #undef V
+
+      /**********************************************************************
+       * [CODE-04 재발 방지] 선언되었으나 **어떤 timing constraint 에도 쓰이지 않는**
+       * 타이밍을 검출한다. nRFMab/nRFMpb 가 정확히 그 상태였다 — 계산만 하고
+       * 소비처가 0 이라 **RFM 커맨드의 비용이 0** 이었다 (실측 RFMab->ACT-1 간격
+       * 16 cycle, tRFMab=168 CK 여야 함). nPPD 도 P3 전까지 같았다.
+       * 이 검사만 있었으면 즉시 걸렸다.
+       *********************************************************************/
+      {
+        static const std::set<std::string> consumed_elsewhere = {
+          "rate", "wck_ck_ratio", "tCK_ps", "tWCK_ps",   // 보고/파생 전용
+          "nREFI", "nREFIpb",        // RefreshManager 가 소비
+          "nAAD",                    // **최대** 제약 — timing_cons(최소 전용)로 표현 불가
+          "nXP", "nSR", "nXSR",      // power-down / self-refresh — P4 전력 모델이 소비
+          "nRCab",                   // all-bank 경로 합성식 안에서만 (V() 로 등장하므로 실제론 잡힘)
+        };
+        std::vector<std::string> unused;
+        for (int i = 0; i < m_timings.size(); i++) {
+          const std::string name(m_timings(i));
+          if (consumed_elsewhere.count(name) || used.count(name)) continue;
+          unused.push_back(name);
+        }
+        if (!unused.empty()) {
+          std::string joined;
+          for (const auto& u : unused) joined += (joined.empty() ? "" : ", ") + u;
+          throw ConfigurationError(
+              "{}: timing parameter(s) [{}] are declared and computed but appear in no "
+              "timing constraint - they cost nothing in simulation. Wire them into "
+              "populate_timingcons(), or add them to the consumed_elsewhere whitelist "
+              "with a reason. (This check exists because nRFMab/nRFMpb silently made "
+              "RFM commands free.)",
+              get_name(), joined);
+        }
+      }
 
     };
 
