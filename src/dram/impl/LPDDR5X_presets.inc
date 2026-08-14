@@ -112,18 +112,18 @@ inline static const std::map<std::string, int> dies_per_rank_presets = {
 //   lockstep         : die 마다 x16 을 병렬 구동 — 모든 항 x N (org.dq 도 배가 필요).
 //   두 해석의 차이가 보고 전력의 84% 이므로 **단정하지 말고 기록**한다.
 inline static const std::map<std::string, std::string> die_arrangement_presets = {
-  {"LPDDR5X_2Gb_x16", "byte_slice"},
-  {"LPDDR5X_4Gb_x16", "byte_slice"},
-  {"LPDDR5X_8Gb_x16", "byte_slice"},
-  {"LPDDR5X_16Gb_x16", "byte_slice"},
-  {"LPDDR5X_32Gb_x16", "byte_slice"},
-  {"LPDDR5X_8Gb_x16_16B", "byte_slice"},
-  {"LPDDR5X_16Gb_x16_16B", "byte_slice"},
-  {"LPDDR5X_32Gb_x16_16B", "byte_slice"},
-  {"LPDDR5X_pkg_x32_2ch_1r_8Gb", "byte_slice"},
-  {"LPDDR5X_pkg_x64_4ch_1r_8Gb", "byte_slice"},
-  {"LPDDR5X_pkg_x64_4ch_1r_16Gb", "byte_slice"},
-  {"LPDDR5X_pkg_x64_4ch_2r_16Gb", "byte_slice"},
+  {"LPDDR5X_2Gb_x16", "monolithic"},
+  {"LPDDR5X_4Gb_x16", "monolithic"},
+  {"LPDDR5X_8Gb_x16", "monolithic"},
+  {"LPDDR5X_16Gb_x16", "monolithic"},
+  {"LPDDR5X_32Gb_x16", "monolithic"},
+  {"LPDDR5X_8Gb_x16_16B", "monolithic"},
+  {"LPDDR5X_16Gb_x16_16B", "monolithic"},
+  {"LPDDR5X_32Gb_x16_16B", "monolithic"},
+  {"LPDDR5X_pkg_x32_2ch_1r_8Gb", "monolithic"},
+  {"LPDDR5X_pkg_x64_4ch_1r_8Gb", "monolithic"},
+  {"LPDDR5X_pkg_x64_4ch_1r_16Gb", "monolithic"},
+  {"LPDDR5X_pkg_x64_4ch_2r_16Gb", "monolithic"},
   {"LPDDR5X_socamm2_16Gbdie", "byte_slice"},
   {"LPDDR5X_socamm2_32Gbdie", "byte_slice"},
 };
@@ -263,7 +263,7 @@ inline static const std::map<std::string, VoltageSpec> voltage_presets = {
   {"VDD1", {1.70, 1.80, 1.95}},   // [DS] 전 문서 공통 Features
   {"VDD2H", {1.01, 1.05, 1.12}},   // [DS] 전 문서 공통 Features
   {"VDD2L", {0.87, 0.90, 0.97}},   // [DS] 전 문서 공통 Features
-  {"VDDQ", {0.45, 0.50, 0.50}},   // [DS] 전 문서 공통 Features
+  {"VDDQ", {0.50, 0.50, 0.50}},   // [DS] 전 문서 공통 Features
 };
 
 // --- IDD (mA) — params/idd.csv ------------------------------------------

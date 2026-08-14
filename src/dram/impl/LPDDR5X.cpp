@@ -993,7 +993,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [H3] die 배치 해석 -> 항별 곱셈 계수. 코드가 아니라 **데이터**가 정한다.
       //   교차검증에서 통째 곱셈이 I/O·접근 에너지를 die 수만큼 과대계상한다는 것이
       //   확인됐다 (dies=2 에서 pJ/bit 3.596 -> 7.192, 커맨드 수·주소가능 용량은 불변).
-      m_die_arrangement = "byte_slice";
+      // [D10] 기본값은 **monolithic** 이다. 한때 byte_slice 였는데, 그것은
+      //   dies>1 에서 배경을 die 수만큼 곱하는 해석이라 **가장 큰 에너지 효과를 갖는
+      //   해석이 침묵의 기본값**이었다. 프리셋을 못 찾으면 dies 도 1 이므로 안전하다.
+      m_die_arrangement = "monolithic";
       if (!m_org_preset_name.empty()) {
         auto it = die_arrangement_presets.find(m_org_preset_name);
         if (it != die_arrangement_presets.end()) m_die_arrangement = it->second;
@@ -1001,7 +1004,25 @@ class LPDDR5X : public IDRAM, public Implementation {
       if (auto a = param_group("org").param<std::string>("die_arrangement").optional()) {
         m_die_arrangement = *a;
       }
-      if (m_die_arrangement == "byte_slice") {
+      if (m_die_arrangement == "monolithic") {
+        // [D10] 단일 die — 슬라이싱이라는 개념 자체가 없다. dies_per_rank 는 1 이어야 한다.
+        //   한때 모든 프리셋이 `byte_slice` 였다. dies=1 에서는 수치가 같아 무해했지만,
+        //   **가장 큰 에너지 효과를 갖는 해석이 침묵의 기본값**이라는 것이 문제였다.
+        if (m_dies_per_rank != 1) {
+          throw ConfigurationError(
+              "{}: org.die_arrangement = monolithic with dies_per_rank = {}. A monolithic "
+              "die is one die; if there are more, say how they share the bus "
+              "(byte_slice | separate_channel).", get_name(), m_dies_per_rank);
+        }
+        m_k_bg = m_k_cmd = 1.0;
+      } else if (m_die_arrangement == "byte_slice") {
+        if (m_dies_per_rank == 1) {
+          throw ConfigurationError(
+              "{}: org.die_arrangement = byte_slice with dies_per_rank = 1. A single die "
+              "is not byte-sliced - it drives the whole bus. Use monolithic, so that the "
+              "interpretation with the largest energy effect is never a silent default.",
+              get_name());
+        }
         // x8 die 2개가 하나의 x16 채널을 나눠 구동한다. 배경·refresh 는 die 마다
         // 독립이지만 IDD4R/IDD4W/IDD0 은 x16 표가 이미 버스 전체를 덮는다.
         m_k_bg  = (double)m_dies_per_rank;
@@ -1037,8 +1058,8 @@ class LPDDR5X : public IDRAM, public Implementation {
         m_k_cmd = (double)m_dies_per_rank;
       } else {
         throw ConfigurationError(
-            "{}: unknown org.die_arrangement \"{}\". Expected byte_slice | separate_channel | "
-            "lockstep. This value decides whether the x16 IDD table already covers the whole "
+            "{}: unknown org.die_arrangement \"{}\". Expected monolithic | byte_slice | "
+            "separate_channel | lockstep. This value decides whether the x16 IDD table already covers the whole "
             "bus (byte_slice) or must be multiplied by the die count (lockstep) - the two "
             "readings differ by 84 % of the reported power, so it must be stated, not guessed.",
             get_name(), m_die_arrangement);
