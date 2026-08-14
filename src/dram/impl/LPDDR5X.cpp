@@ -2671,7 +2671,15 @@ class LPDDR5X : public IDRAM, public Implementation {
      *
      *   그래서 기본 동작은 **거부**다. 외삽하려면 정책을 명시해야 한다:
      *     current.idd6_extrapolation: clamp | global_B | last_segment_B
-     *   실측 오차 (125C, VDD2H, DS-C 기준): global_B **+2.4%** / last_segment_B +90.6%.
+     *   실측 오차 (125 C, [DS-C] 기준) — ⚠ **레일마다 순서가 뒤집힌다**:
+     *
+     *              global_B          last_segment_B     [DS-C] 125C
+     *        VDD1   4.33 mA (-45.9%)  10.80 mA (+35.0%)   8.00 mA
+     *        VDD2H 46.07 mA ( +2.4%)  85.75 mA (+90.6%)  45.00 mA
+     *
+     *   VDD2H 는 global_B 가 낫고 **VDD1 은 last_segment_B 가 낫다.**
+     *   어느 정책도 두 레일을 동시에 만족시키지 못한다 — 그것이 4점 외삽의
+     *   실제 불확실도다 (3차 검증 F-06). 레일별로 따로 보고할 것.
      *********************************************************************/
     enum class Idd6Extrap { Reject, Clamp, GlobalB, LastSegmentB };
     Idd6Extrap m_idd6_extrap = Idd6Extrap::Reject;
@@ -2744,7 +2752,8 @@ class LPDDR5X : public IDRAM, public Implementation {
               "  current.idd6_preset: DSC_16Gb_AUT   (measured to 125 C; automotive grade, "
               "not a server part - label results [EST])\n"
               "  current.idd6_extrapolation: global_B         (least-squares B over all "
-              "points; +2.4 % vs DS-C at 125 C)\n"
+              "points; VDD2H +2.4 % but VDD1 -45.9 % vs DS-C at 125 C - no policy "
+              "satisfies both rails, report per rail)\n"
               "  current.idd6_extrapolation: clamp            (hold the last measured value; "
               "understates)\n"
               "  current.idd6_extrapolation: last_segment_B   (previous behaviour; +90.6 %)",
