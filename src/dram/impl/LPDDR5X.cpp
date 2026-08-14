@@ -78,6 +78,25 @@ class LPDDR5X : public IDRAM, public Implementation {
     bool m_est_speed_bin = false;
     int  m_est_speed_bin_i = 0;
 
+    /**********************************************************************
+     * [P4 전제] DQ 버스 이용률 — 전력 앵커 검증의 **선행 게이트**.
+     *
+     * T4-1/T4-2/T4-3 의 합격선(447.3/490.6/528.3 mW/ch)은 JEDEC IDD4R 측정 조건,
+     * 즉 **버스가 100 % 찬 연속 버스트**에서 정의된 값이다. 이용률 u < 1 이면
+     * 배경 항만 1/u 로 희석되어 mW/ch 는 u 에 민감해진다 (u=0.87 에서 -11.5 %).
+     * 따라서 u 를 측정해 보고하고, 앵커 검증은 u >= 0.99 에서만 유효하다고
+     * 선언할 수 있어야 한다.
+     *
+     *   bus_utilization = (n_RD + n_WR) x nBL_min / m_clk
+     *
+     * 참고: pJ/bit 은 같은 조건에서 +1.16 % 로 훨씬 견고하다
+     *   (P/(BW_peak·u) = [IDD3N/u + (IDD4R-IDD3N)]·V/BW_peak — 배경 항만 희석)
+     * -> P4 의 **1차 지표는 pJ/bit**, mW/ch 는 2차.
+     *********************************************************************/
+    size_t s_n_cas_rd = 0;      // RD16 + RD16A 발행 수
+    size_t s_n_cas_wr = 0;      // WR16 + WR16A 발행 수
+    double s_bus_utilization = 0.0;
+
     // [ORG-02] 주소 매퍼가 실제로 접근 가능한 row 수 (2의 거듭제곱으로 내림).
     //   선언 row 수와 다르면 주소 공간이 접힌다 — stat 으로 노출해 보이게 한다.
     int m_addressable_rows = 0;
@@ -270,7 +289,28 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_channels[channel_id]->update_powers(command, addr_vec, m_clk);   // [P1-10] 배선
       m_channels[channel_id]->update_states(command, addr_vec, m_clk);
 
+      // [P4 전제] DQ 버스 점유 커맨드를 센다. 채널 합산이므로 다채널 구성에서는
+      //   채널당 이용률로 나누어 해석해야 한다 (아래 finalize 참조).
+      if (command == m_commands("RD16") || command == m_commands("RD16A")) {
+        s_n_cas_rd++;
+      } else if (command == m_commands("WR16") || command == m_commands("WR16A")) {
+        s_n_cas_wr++;
+      }
+
       check_future_action(command, addr_vec);
+    };
+
+    /**********************************************************************
+     * [P4 전제] 시뮬레이션 종료 시 DQ 버스 이용률을 확정한다.
+     *   전력 앵커(T4-1/2/3)의 **선행 게이트** — u >= 0.99 가 아니면 전력값을
+     *   보고하지 않는다는 규칙을 이 stat 으로 강제할 수 있다.
+     *********************************************************************/
+    void finalize() override {
+      const int n_ch = m_organization.count[m_levels["channel"]];
+      if (m_clk > 0 && n_ch > 0) {
+        s_bus_utilization = (double)(s_n_cas_rd + s_n_cas_wr) * m_timing_vals("nBL_min")
+                          / ((double)m_clk * n_ch);
+      }
     };
 
     // [P1-10] 배선만. 실제 커맨드 등록은 P4-07.
@@ -849,6 +889,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
       register_stat(m_est_speed_bin_i).name("est_speed_bin");
       register_stat(m_addressable_rows).name("addressable_rows");
+      register_stat(s_n_cas_rd).name("n_cas_rd");
+      register_stat(s_n_cas_wr).name("n_cas_wr");
+      register_stat(s_bus_utilization).name("bus_utilization");
       register_stat(m_declared_rows).name("declared_rows");
       m_declared_rows = m_organization.count[m_levels["row"]];
       m_est_speed_bin_i = m_est_speed_bin ? 1 : 0;
