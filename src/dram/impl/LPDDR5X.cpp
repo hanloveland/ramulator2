@@ -181,6 +181,9 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   그 항의 진폭 IDD5pb_burst 는 **한 번도 검증된 적이 없는 [EST]** 다.
     //   1 이면 그 실행의 refresh 에너지를 결과로 쓸 수 없다.
     int    s_refpb_energy_unvalidated = 0;
+    bool   s_rfmab_warned = false;
+    // [F9] RFMab 에너지가 REFab 진폭(IDD5)을 빌려 썼는가. RFM 전용 전류 행이 없다.
+    int    s_refab_amplitude_borrowed = 0;
     // [P4-15] IDD max -> typical 스케일. 데이터가 아니라 sweep 축이므로 런타임 파라미터다.
     //   ⚠ **double 이어야 한다.** float 로 두면 0.8f = 0.80000001 이라 P(k) == k*P(1)
     //     선형성 검사가 2.5e-8 만큼 어긋난다 (0.5 / 2.0 은 2의 거듭제곱이라 우연히 통과).
@@ -719,6 +722,11 @@ class LPDDR5X : public IDRAM, public Implementation {
             + CE("IDD6_"  + R) * (double)ps.self_refresh_cycles;
 
         // refresh 는 **모든 die** 를 새로 고쳐야 하므로 die 수에 비례한다.
+        //   ⚠ 이 항은 REFab 과 **RFMab 을 같은 진폭(IDD5)으로** 적분한다.
+        //   RFMab 은 RFMManager 플러그인으로 **오늘 도달 가능**한데,
+        //   `params/idd.csv` 에 RFM 전용 전류 행이 없어 IDD5 를 빌려 쓴다 —
+        //   그 선택이 어떤 앵커·골든·불변식에도 걸리지 않는다 (3차 검증 F9).
+        //   REFpb 쪽은 자기신고를 달았는데 여기는 없었다. 같은 형식으로 맞춘다.
         const double refab = CE("IDD5_" + R) * (double)ps.refreshing_cycles;
 
         // per-bank refresh 는 배경이 계속 도는 만큼 **차분**으로 얹는다.
@@ -784,6 +792,18 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   경고이기를 그만둔다. stat 이면 값이 1 인 채로 고정되고, 그것을 0 으로
         //   되돌리려면 진짜로 검증해야 한다.
         s_refpb_energy_unvalidated = (n_REFpb > 0 || n_RFMpb > 0) ? 1 : s_refpb_energy_unvalidated;
+        const double n_RFMab = (double)ps.cmd_counters[m_cmds_counted("RFMab")];
+        if (n_RFMab > 0 && !s_rfmab_warned) {
+          s_rfmab_warned = true;
+          s_refab_amplitude_borrowed = 1;
+          m_logger->warn(
+              "{}: RFMab is being issued ({} commands) and its energy is integrated with the "
+              "**IDD5 amplitude borrowed from REFab** over the tRFMab window. params/idd.csv "
+              "has no RFM current row, so that borrow is [EST] and no anchor, golden, or "
+              "invariant constrains it. RFM refreshes more rows than REF, so the true "
+              "amplitude is probably higher. Do not report RFM energy without stating this.",
+              get_name(), (long long)n_RFMab);
+        }
         if ((n_REFpb > 0 || n_RFMpb > 0) && !s_refpb_warned) {
           s_refpb_warned = true;
           m_logger->warn(
@@ -2352,6 +2372,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(m_idd_scale).name("idd_scale_applied");
       register_stat(s_refpb_energy_unvalidated).name("refpb_energy_unvalidated");
       register_stat(m_idd_set_edvfsc).name("idd_set_is_edvfsc");
+      register_stat(s_refab_amplitude_borrowed).name("rfm_amplitude_borrowed_from_idd5");
       // [P4-11] 항별 에너지 분해 (nJ). P4-17 열 계산과 논문 breakdown 의 입력.
       register_stat(s_e_background).name("energy_nJ_background");
       register_stat(s_e_refab).name("energy_nJ_refab");
