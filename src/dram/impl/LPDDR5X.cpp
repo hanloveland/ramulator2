@@ -157,6 +157,12 @@ class LPDDR5X : public IDRAM, public Implementation {
     bool   m_power_anchor_valid = true;
     bool   m_temperature_C_explicit = false;
     bool   s_refpb_warned = false;
+    // [P4-15] IDD max -> typical 스케일. 데이터가 아니라 sweep 축이므로 런타임 파라미터다.
+    //   ⚠ **double 이어야 한다.** float 로 두면 0.8f = 0.80000001 이라 P(k) == k*P(1)
+    //     선형성 검사가 2.5e-8 만큼 어긋난다 (0.5 / 2.0 은 2의 거듭제곱이라 우연히 통과).
+    double m_idd_scale = 1.0;
+    int    m_n_scaled_currents = 0;
+    std::vector<char> m_current_is_max;   // m_currents 와 같은 인덱스
     double s_idd6_mA[4] = {0, 0, 0, 0};   // 보간된 IDD6 — 온도를 **관측 가능**하게 만든다
 
     // [CODE-05] RD -> PRE 커맨드 기준 하한 (ns). nRBTP 는 여기서 파생한다.
@@ -483,7 +489,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   깨끗하고 권위 있어 보이는 mW/ch 가 그대로 인쇄된다 — 실측으로 286.80 /
       //   149.49 mW/ch 가 아무 경고 없이 나왔다. pJ/bit 은 이용률에 강건하므로
       //   포화되지 않은 구성에서는 그쪽을 1차 지표로 쓸 것.
-      m_power_anchor_valid = (s_bus_utilization >= 0.99);
+      // ⚠ `idd_scale != 1` 이면 절대값이 [REF] §0.2 와 비교 대상이 아니다 (앵커는
+      //   구성상 max 기반이다). 이용률 조건과 **함께** 판정한다.
+      m_power_anchor_valid = (s_bus_utilization >= 0.99) && (m_idd_scale == 1.0);
       if (!m_power_anchor_valid) {
         m_logger->warn(
             "{}: bus_utilization = {:.4f} < 0.99, so avg_power_mW_per_channel = {:.2f} is "
@@ -2126,6 +2134,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(s_neg_delta_clamped).name("idd_negative_delta_clamped");
       // [M6] 앵커 전제가 실제로 성립했는지 — 주석이 아니라 출력으로.
       register_stat(m_power_anchor_valid).name("power_anchor_valid");
+      // [P4-15] max->typical 스케일. 1.0 이 아니면 절대값이 [EST] 다 (V-06 (b)).
+      register_stat(m_idd_scale).name("idd_scale_applied");
       // [H3] 어느 die 계수가 실제로 적용됐는지 — 84% 차이를 내는 선택이므로 노출한다.
       register_stat(m_dies_per_rank).name("dies_per_rank_applied");
       register_stat(m_k_bg).name("die_scale_background");
@@ -2215,6 +2225,7 @@ class LPDDR5X : public IDRAM, public Implementation {
      *********************************************************************/
     void load_currents() {
       m_current_vals.resize(m_currents.size(), -1);
+      m_current_is_max.assign(m_currents.size(), 0);
 
       const std::string set_id = param_group("current").param<std::string>("preset").required();
       auto pit = idd_presets.find(set_id);
@@ -2297,7 +2308,11 @@ class LPDDR5X : public IDRAM, public Implementation {
             for (int i = 0; i < m_currents.size(); i++) k.insert(std::string(m_currents(i)));
             return k;
           }();
-          if (known.count(key)) m_current_vals(key) = entry.current_mA;
+          if (known.count(key)) {
+            m_current_vals(key) = entry.current_mA;
+            // [P4-15] 데이터시트 max 인지 기록한다 — max->typical 스케일의 적용 대상.
+            m_current_is_max[m_currents(key)] = entry.is_max ? 1 : 0;
+          }
         }
       }
 
@@ -2342,8 +2357,12 @@ class LPDDR5X : public IDRAM, public Implementation {
         }
         m_current_vals(key) = interp_idd6(rit->second, m_temperature_C, rail, t6_set);
       }
-      for (int i = 0; i < m_voltages.size(); i++)
-        s_idd6_mA[i] = m_current_vals("IDD6_" + std::string(m_voltages(i)));
+      // IDD6 도 같은 데이터시트 max 전제에서 온 값이다 (P4-15 스케일 대상).
+      for (int i = 0; i < m_voltages.size(); i++) {
+        const std::string key = "IDD6_" + std::string(m_voltages(i));
+        m_current_is_max[m_currents(key)] = 1;
+        s_idd6_mA[i] = m_current_vals(key);
+      }
 
       // 전 항목이 채워졌는지 — -1 방치는 D4 계열의 조용한 오류다
       for (int i = 0; i < m_currents.size(); i++) {
@@ -2353,6 +2372,61 @@ class LPDDR5X : public IDRAM, public Implementation {
               "must be present - a missing one silently zeroes that term of the energy sum.",
               get_name(), std::string(m_currents(i)), set_id);
         }
+      }
+
+      /********************************************************************
+       * [P4-15] IDD max -> typical 스케일.
+       *
+       * [REF] §0.2 가 경고하듯 데이터시트 IDD 는 **worst-case max** 다
+       * (IDD4RQ 제외). params/idd.csv 의 432 행이 전부 `is_max=true` 다.
+       * "max IDD ~= 실제 typical 소비" 라는 상쇄가 우연히 맞은 것일 수 있으므로,
+       * Grace 앵커 일치의 해석 전체가 이 계수에 걸려 있다.
+       *
+       * ## 왜 CSV 에 굽지 않고 **런타임 축**으로 두는가
+       *
+       * k 는 데이터가 아니라 **sweep 축**이다. CSV 에 구우면
+       *   (a) `gen_presets.py` 의 앵커 검산(sum V*IDD4R vs [REF] §0.2 +-0.5%)이
+       *       거부한다 — 그리고 그것은 **옳은 동작**이다. CSV 는 원본 데이터이고
+       *       [REF] §0.2 를 재현해야 한다. 그 검사를 완화하면 원본 오염을 못 잡는다.
+       *   (b) single source of truth 가 둘로 갈린다.
+       *
+       * 물리 정합 검사(단조성 / 음수 차분 / refresh 창)는 **균일 스케일에 불변**이라
+       * 완화할 필요가 없다 — 양변이 같이 k 배 되기 때문이다 (실측 확인).
+       * 따라서 완화해야 할 것은 앵커 검산뿐이고, 그것은 런타임에서 하면 애초에
+       * 마주치지 않는다.
+       *
+       * ## 무엇에 적용하는가
+       *
+       * `is_max=true` 인 행에만 적용한다. 현재 432 행이 전부 그러므로 실질적으로
+       * 균일 스케일이다. typical 이 등재된 행이 생기면 그 행은 스케일하지 않는다 —
+       * 이미 typical 이기 때문이다.
+       * IDD6 도 함께 스케일한다 (같은 max 전제에서 온 값이다).
+       *
+       * ## 결과 라벨
+       *
+       * k != 1 인 실행의 절대값은 **[EST]** 다. `idd_scale_applied` stat 으로
+       * 노출해 결과 파일만 보고 판정할 수 있게 한다 (V-06 (b)).
+       *******************************************************************/
+      m_idd_scale = param_group("current").param<double>("idd_scale").default_val(1.0);
+      if (m_idd_scale <= 0.0) {
+        throw ConfigurationError(
+            "{}: current.idd_scale = {} must be positive.", get_name(), m_idd_scale);
+      }
+      if (m_idd_scale != 1.0) {
+        for (int i = 0; i < m_currents.size(); i++) {
+          // `is_max=false` 인 항목은 이미 typical 이므로 스케일하지 않는다.
+          if (!m_current_is_max[i]) continue;
+          m_current_vals(i) *= m_idd_scale;
+          m_n_scaled_currents++;
+        }
+        for (int i = 0; i < m_voltages.size(); i++) s_idd6_mA[i] *= m_idd_scale;
+        m_logger->warn(
+            "{}: current.idd_scale = {:.3f} applied to {} datasheet-max IDD values "
+            "(preset '{}'). Absolute power and pJ/bit from this run are [EST] and are NOT "
+            "comparable to the [REF] section 0.2 anchors, which are max-based by "
+            "construction. Report them as a band against the k=1.0 run, never alone. "
+            "The idd_scale_applied stat records this.",
+            get_name(), m_idd_scale, m_n_scaled_currents, set_id);
       }
     };
 
