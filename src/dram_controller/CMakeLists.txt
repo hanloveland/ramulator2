@@ -23,6 +23,7 @@ target_sources(
 
   impl/refresh/all_bank_refresh.cpp
   impl/refresh/no_refresh.cpp
+  impl/refresh/per_bank_probe.cpp
   
   impl/rowpolicy/basic_rowpolicies.cpp
 

@@ -168,6 +168,12 @@ class LPDDR5X : public IDRAM, public Implementation {
     std::string m_die_arrangement = "byte_slice";
     bool   m_power_anchor_valid = true;
     bool   m_temperature_C_explicit = false;
+    // [§3-3] 프로비넌스 — 결과 파일만 보고 "이 수치가 어떤 조건에서 나왔는가" 를
+    //   판정할 수 있어야 한다. corner 를 기록하는 stat 이 하나도 없어 corner 실행이
+    //   결과 파일만으로 판독 불가였다.
+    std::string m_voltage_corner = "typ";
+    bool   m_voltage_overridden = false;
+    bool   m_operating_point_mismatch = false;
     bool   s_refpb_warned = false;
     // [P4-15] IDD max -> typical 스케일. 데이터가 아니라 sweep 축이므로 런타임 파라미터다.
     //   ⚠ **double 이어야 한다.** float 로 두면 0.8f = 0.80000001 이라 P(k) == k*P(1)
@@ -522,16 +528,44 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   포화되지 않은 구성에서는 그쪽을 1차 지표로 쓸 것.
       // ⚠ `idd_scale != 1` 이면 절대값이 [REF] §0.2 와 비교 대상이 아니다 (앵커는
       //   구성상 max 기반이다). 이용률 조건과 **함께** 판정한다.
-      m_power_anchor_valid = (s_bus_utilization >= 0.99) && (m_idd_scale == 1.0);
+      // ⚠ 술어는 **앵커 전제 전부**를 덮어야 한다. 한때 u 와 idd_scale 두 축만 봐서,
+      //   같은 라운드가 추가한 voltage.corner(±5~6%)와 die 축(+8.4%)이 켜져 있어도
+      //   `valid: true` 를 냈다. 그리고 경고문이 u 절만 인쇄해 `idd_scale=0.8` 실행에서
+      //   "bus_utilization = 0.9978 < 0.99" 라는 **산술적으로 거짓인 문장**과
+      //   효과 없는 처방(clock_ratio 상향)을 안내했다 (P4 마무리 교차검증 §3-2).
+      //   -> 실패한 절 **각각에서** 문자열을 만든다.
+      std::vector<std::string> why;
+      if (s_bus_utilization < 0.99)
+        why.push_back(fmt::format(
+            "bus_utilization = {:.4f} < 0.99 (the anchors assume a gapless read burst; "
+            "absolute mW/ch scales with utilization, pJ/bit does not - report pJ/bit, or "
+            "raise Frontend.clock_ratio so the trace can issue one request per channel "
+            "per nBL_min)", s_bus_utilization));
+      if (m_idd_scale != 1.0)
+        why.push_back(fmt::format(
+            "current.idd_scale = {:.4f} != 1 (the anchors are datasheet-max by "
+            "construction; report scaled figures only as a band against the k=1 run)",
+            m_idd_scale));
+      if (m_k_bg != 1.0 || m_k_cmd != 1.0)
+        why.push_back(fmt::format(
+            "die scaling is active (background x{:g}, access x{:g} from "
+            "dies_per_rank={} / die_arrangement={}); [REF] section 0.2 is a per-x16-channel "
+            "single-die figure", m_k_bg, m_k_cmd, m_dies_per_rank, m_die_arrangement));
+      if (m_voltage_corner != "typ")
+        why.push_back(fmt::format(
+            "voltage.corner = {} (anchors are at typical rail voltages)", m_voltage_corner));
+      if (m_voltage_overridden)
+        why.push_back("a rail voltage was overridden explicitly");
+      if (m_operating_point_mismatch)
+        why.push_back("current.allow_operating_point_mismatch is set - the IDD table was "
+                      "measured at a different rate/bank-mode/density than this run");
+
+      m_power_anchor_valid = why.empty();
       if (!m_power_anchor_valid) {
         m_logger->warn(
-            "{}: bus_utilization = {:.4f} < 0.99, so avg_power_mW_per_channel = {:.2f} is "
-            "NOT comparable to the JEDEC IDD4R anchors ([REF] section 0.2), which assume a "
-            "gapless read burst. Absolute mW/ch scales with utilization; pJ/bit does not. "
-            "Report pJ/bit for this configuration, or saturate the bus "
-            "(raise Frontend.clock_ratio so the trace can issue one request per channel "
-            "per nBL_min) before quoting mW/ch.",
-            get_name(), s_bus_utilization, s_avg_power_mW_per_channel);
+            "{}: avg_power_mW_per_channel = {:.2f} is NOT comparable to the JEDEC IDD4R "
+            "anchors ([REF] section 0.2) - {}. Label this figure [EST].",
+            get_name(), s_avg_power_mW_per_channel, fmt::join(why, "; "));
       }
 
       // [H4] IDD6 항은 현재 도달 불가다. 온도를 지정한 사용자가 그 사실을 모르면
@@ -698,8 +732,14 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   29.7% 과소계상된다 (170ns vs 120ns). 진폭은 하나를 공유한다 —
         //   `params/idd.csv` 에 RFM 전용 전류 행이 없고 d_refpb 자체가 [EST] 라,
         //   별도 진폭이 필요하면 하드코딩이 아니라 CSV 를 경유해야 한다.
+        //   ⚠ 이 항은 **refresh 계수 k_bg 로 곱한다** (접근 계수 k_cmd 가 아니다).
+        //   refresh 는 die 전체 연산이므로 die 수에 비례한다 — 바로 위 REFab 이
+        //   같은 이유로 e_bg 에 들어간다. 한때 k_cmd 로 곱했는데, byte_slice 해석에서
+        //   k_cmd=1 이므로 SOCAMM 프리셋(dies=2)에서 REFpb 에너지를 2배 과소계상했다
+        //   (P4 마무리 교차검증 §3-1). 오늘은 n_REFpb ≡ 0 이라 증명 가능한 no-op 이고,
+        //   그래서 **지금 고치는 것이 가장 싸다** — P5 착지 후에는 재골든이 따른다.
         const double c_refpb = d_refpb * (n_REFpb * TS("nRFCpb") + n_RFMpb * TS("nRFMpb"));
-        const double cmd = c_act + c_pre + c_rd + c_wr + c_refpb;
+        const double cmd = c_act + c_pre + c_rd + c_wr;
 
         // [§2-H] 이 항은 **오늘 도달 불가**다 — `refresh/` 에 PerBankRefresh 구현이 없고
         //   RFM 플러그인은 RFMab 만 보낸다. 그래서 변이시험에서 이 항을 통째로 삭제해도
@@ -722,8 +762,9 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   I/O 와 접근 에너지를 2배로 청구한다 — 두 x8 die 는 같은 16 DQ 를 **나눠**
         //   구동하므로 x16 IDD 표의 IDD4R/IDD4W 가 이미 버스 전체를 덮는다.
         //   해석은 코드가 아니라 `params/org.csv` 의 `die_arrangement` 가 정한다.
-        const double e_bg  = V * (bg * m_k_bg + refab * m_k_bg) * tCK_ns / 1e3;   // nJ
-        const double e_cmd = V * cmd * m_k_cmd * tCK_ns / 1e3;
+        //   배경·REFab·REFpb 는 k_bg, 접근(ACT/PRE/RD/WR)은 k_cmd.
+        const double e_bg  = V * (bg + refab + c_refpb) * m_k_bg  * tCK_ns / 1e3;   // nJ
+        const double e_cmd = V *  cmd                   * m_k_cmd * tCK_ns / 1e3;
         s_rail_energy[i] += e_bg + e_cmd;
         bg_total  += e_bg;
         cmd_total += e_cmd;
@@ -738,7 +779,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         s_e_pre        += kc * c_pre;
         s_e_rd         += kc * c_rd;
         s_e_wr         += kc * c_wr;
-        s_e_refpb      += kc * c_refpb;
+        s_e_refpb      += kb * c_refpb;   // refresh 계수 (위 e_bg 와 동일)
       }
 
       ps.total_background_energy = bg_total;
@@ -932,8 +973,28 @@ class LPDDR5X : public IDRAM, public Implementation {
         m_k_bg  = 1.0;
         m_k_cmd = 1.0;
       } else if (m_die_arrangement == "lockstep") {
-        // 두 die 가 x16 씩 병렬 구동 (폭이 2배가 되는 배치). 모든 항이 비례한다.
-        // 이 해석을 쓰려면 org.dq 도 2배여야 하므로 실질적으로는 쓰이지 않는다.
+        // 두 die 가 x16 씩 **병렬 구동**하는 배치. 모든 항이 die 수에 비례한다.
+        //
+        // ⚠ 그러려면 `org.dq` 도 die 수만큼 커야 한다 — 그런데 그 구성은 density
+        //   검사(bg x ba x ro x co x dq >> 20 == density)가 거부한다. 즉 **실행 가능한
+        //   lockstep 은 x16 버스에 접근 에너지만 2배가 된 상태**이고, 그것은 H3 가
+        //   없애려던 바로 그 과대계상이다 (실측: pJ/bit 3.5959 -> 7.1919, 무경고).
+        //   골든으로 고정하면 물리적으로 틀린 상태를 고정하게 되므로 **거부**한다.
+        if (m_dies_per_rank > 1) {
+          throw ConfigurationError(
+              "{}: org.die_arrangement = lockstep with dies_per_rank = {} is not "
+              "representable. Lockstep means each die drives its own x{} slice in "
+              "parallel, so the rank's data width would be {} - but org.dq is {} and the "
+              "density check (bg x ba x row x col x dq) pins it there. What you would "
+              "actually get is a x{} bus with access energy multiplied by {}, which is "
+              "exactly the over-counting the per-term die coefficients exist to prevent. "
+              "Use byte_slice (x8 slices sharing one x16 bus; the x16 IDD table already "
+              "covers the whole bus) or separate_channel (model each die as its own "
+              "channel on the channel axis).",
+              get_name(), m_dies_per_rank, m_organization.dq,
+              m_organization.dq * m_dies_per_rank, m_organization.dq,
+              m_organization.dq, m_dies_per_rank);
+        }
         m_k_bg  = (double)m_dies_per_rank;
         m_k_cmd = (double)m_dies_per_rank;
       } else {
@@ -2135,10 +2196,24 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   open_bank_count 는 그대로인데 IDLE 전이가 일어나 배경 요율이 잘못 바뀐다
       //   (실측: spurious IDLE 2건 / 4 사이클).
       m_powers[m_levels["rank"]][m_commands["PRE"]] = [] (Node* n, int, const AddrVec_t& addr, Clk_t clk) {
-        Node* bank = n->m_child_nodes[addr[m_levels["bankgroup"]]]
-                      ->m_child_nodes[addr[m_levels["bank"]]];
-        if (!bank_is_open(bank)) return;
         auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        // ⚠ **주소가 미지정(-1)일 수 있다.** RefreshManager 는
+        //   `std::vector<int> addr_vec(m_levels.size(), -1)` 에 channel/rank 만 채워
+        //   요청을 만들고(all_bank_refresh.cpp:46-48), REFpb preq(위 1872행)는 그
+        //   형태를 **명시적으로 지원**하며 `m_commands["PRE"]` 를 반환한다.
+        //   그것을 -1 검사 없이 인덱싱하면 wild read 후 SIGSEGV 다.
+        //   오늘은 per-bank refresh 매니저가 없어 도달하지 않지만, P5-01 이 착지하는
+        //   순간 발현한다 (P4 마무리 교차검증 H-3).
+        const int bg = addr[m_levels["bankgroup"]];
+        const int bk = addr[m_levels["bank"]];
+        if (bg < 0 || bk < 0) {
+          // 미지정 PRE 는 **랭크 범위 연산**으로 해석한다. bare return 을 쓰면
+          //   랭크가 ACTIVE 에 갇혀 배경 요율이 틀린다 (실측: idle_cycles 64372 → 1).
+          //   커맨드 카운터는 bank 레벨 람다가 열린 bank 수만큼 이미 올린다.
+          if (open_bank_count(n) > 0) enter_state(ps, PowerStats::PowerState::IDLE, clk);
+          return;
+        }
+        if (!bank_is_open(n->m_child_nodes[bg]->m_child_nodes[bk])) return;
         if (open_bank_count(n) == 1) enter_state(ps, PowerStats::PowerState::IDLE, clk);
       };
       // PREA 는 scope=rank 라 bank 람다가 안 불린다 -> 열린 bank 수만큼 PRE 를 보정.
@@ -2234,6 +2309,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   동시에 전압 코너를 1급 sweep 축으로 만든다: 전 레일 min<->max 는 +-5.3% 밴드다.
       const std::string corner = param_group("voltage").param<std::string>("corner")
                                .default_val(std::string("typ"));
+      m_voltage_corner = corner;
       if (corner != "typ" && corner != "min" && corner != "max") {
         throw ConfigurationError("{}: unknown voltage.corner '{}'. Expected typ | min | max.",
                                  get_name(), corner);
@@ -2249,10 +2325,13 @@ class LPDDR5X : public IDRAM, public Implementation {
         m_voltage_vals(i) = (corner == "min") ? vp.v_min
                           : (corner == "max") ? vp.v_max
                                               : vp.v_typ;
-        if (auto v = param_group("voltage").param<float>(rail).optional()) {
+        // ⚠ **double 이어야 한다.** float 로 받으면 `-p voltage.VDD2H=1.05` 처럼
+          //   기본값과 같은 값을 명시하는 것만으로도 total_energy 가 상대 3.7e-8
+          //   움직여 Layer 2 독립 재계산 허용치(1e-8)를 넘는다.
+          if (auto v = param_group("voltage").param<double>(rail).optional()) {
           // 명시적 오버라이드는 허용하되 데이터시트 범위 밖이면 거부한다.
           //   sweep 은 voltage.corner 로 하고, 그 밖의 값은 의도를 밝혀야 한다.
-          if (*v <= 0.0f) {
+          if (*v <= 0.0) {
             throw ConfigurationError(
                 "{}: voltage.{} = {} must be positive - a non-positive rail voltage produces "
                 "negative energy, which the model would report as a clean negative mW figure.",
@@ -2266,6 +2345,7 @@ class LPDDR5X : public IDRAM, public Implementation {
                 get_name(), rail, *v, vp.v_min, vp.v_max);
           }
           m_voltage_vals(i) = *v;
+          m_voltage_overridden = true;
         }
       }
     };
@@ -2325,6 +2405,7 @@ class LPDDR5X : public IDRAM, public Implementation {
               "resulting figure [EST].",
               get_name(), set_id, fmt::join(bad, "; "));
           if (!allow) throw ConfigurationError("{}", msg);
+          m_operating_point_mismatch = true;
           m_logger->warn("{} (proceeding: allow_operating_point_mismatch)", msg);
         }
       }
