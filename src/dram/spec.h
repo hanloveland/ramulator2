@@ -300,7 +300,13 @@ struct PowerStats {
     enum class PowerState {
       IDLE = 0,
       ACTIVE = 1,
-      REFRESHING = 2
+      REFRESHING = 2,
+      // [P4-06] LPDDR5X 4-rail 전력 모델용 추가 상태.
+      //   ⚠ **REFRESHING 뒤에만** 붙인다 — 기존 3개는 명시적 값을 갖고 DDR4/DDR5 가
+      //     이미 쓰고 있으므로 앞에 끼워 넣으면 인덱스가 밀린다.
+      PRECHARGE_PD = 3,   // IDD2P / IDD2PS
+      ACTIVE_PD    = 4,   // IDD3P
+      SELF_REFRESH = 5,   // IDD6(T)
     };
     PowerState cur_power_state = PowerState::IDLE;
 
@@ -318,6 +324,18 @@ struct PowerStats {
 
     Clk_t active_start_cycle = -1; // initially rank is not active
     Clk_t idle_start_cycle = 0;
+
+    // [P4-06] 추가 상태의 누적 사이클. **기존 필드는 건드리지 않는다** —
+    //   DDR4/DDR5 골든이 active_cycles/idle_cycles 를 그대로 보고하므로.
+    //   불변식: active + idle + refreshing + precharge_pd + active_pd + self_refresh == m_clk
+    //   (P4-07 이 REFab_end 를 넣기 전에는 refreshing 구간이 회수되지 않아 이 합이 깨진다 —
+    //    그래서 P4-07 을 P4-08 보다 먼저 한다)
+    Clk_t refreshing_cycles = 0;
+    Clk_t precharge_pd_cycles = 0;
+    Clk_t active_pd_cycles = 0;
+    Clk_t self_refresh_cycles = 0;
+
+    Clk_t refreshing_start_cycle = -1;
     
 };        
 

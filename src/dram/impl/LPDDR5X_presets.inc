@@ -83,6 +83,25 @@ inline static const std::map<std::string, Organization> org_presets = {
   {"LPDDR5X_socamm2_32Gbdie",              { 32768, 16, { 8,  4,  4,  4, 131072,   1024}}},  // [EST] 동상 — 8ch x 4rank x 32Gb (2026-03 샘플). sweep 축 2개: dies_per_rank 1 vs 2
 };
 
+// [ORG-01] dies_per_rank — **회계 전용**. 주소 매퍼/I5 에 반영 금지 (D5 재발).
+//   총용량 리포트와 P4 에너지 최종 곱셈 계수로만 쓴다.
+inline static const std::map<std::string, int> dies_per_rank_presets = {
+  {"LPDDR5X_2Gb_x16", 1},
+  {"LPDDR5X_4Gb_x16", 1},
+  {"LPDDR5X_8Gb_x16", 1},
+  {"LPDDR5X_16Gb_x16", 1},
+  {"LPDDR5X_32Gb_x16", 1},
+  {"LPDDR5X_8Gb_x16_16B", 1},
+  {"LPDDR5X_16Gb_x16_16B", 1},
+  {"LPDDR5X_32Gb_x16_16B", 1},
+  {"LPDDR5X_pkg_x32_2ch_1r_8Gb", 1},
+  {"LPDDR5X_pkg_x64_4ch_1r_8Gb", 1},
+  {"LPDDR5X_pkg_x64_4ch_1r_16Gb", 1},
+  {"LPDDR5X_pkg_x64_4ch_2r_16Gb", 1},
+  {"LPDDR5X_socamm2_16Gbdie", 2},
+  {"LPDDR5X_socamm2_32Gbdie", 2},
+};
+
 // --- 코어 AC 타이밍 (ns 기준) — params/timing_core.csv -------------------
 // ---------------------------------------------------------------------------
 // P3-01/05 : LPDDR5X 코어 AC 타이밍 (ns 기준)
@@ -302,9 +321,11 @@ inline static const std::map<std::string,
     {"IDD5PB", {{"VDD1", {3.3f, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {18.0f, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {14.0f, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6f, IddWindow::tREFIpb_avg, true}}, }},
     {"IDD3N", {{"VDD1", {5.59f, IddWindow::per_cycle_background, true}}, {"VDD2H", {15.3f, IddWindow::per_cycle_background, true}}, {"VDD2L", {17.19f, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6f, IddWindow::per_cycle_background, true}}, }},
     {"IDD2N", {{"VDD1", {2.69f, IddWindow::per_cycle_background, true}}, {"VDD2H", {12.24f, IddWindow::per_cycle_background, true}}, {"VDD2L", {13.75f, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6f, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2NS", {{"VDD1", {2.69f, IddWindow::per_cycle_background, true}}, {"VDD2H", {12.24f, IddWindow::per_cycle_background, true}}, {"VDD2L", {13.75f, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6f, IddWindow::per_cycle_background, true}}, }},
     {"IDD0", {{"VDD1", {7.24f, IddWindow::tRC_decomposed, true}}, {"VDD2H", {17.49f, IddWindow::tRC_decomposed, true}}, {"VDD2L", {19.64f, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6f, IddWindow::tRC_decomposed, true}}, }},
     {"IDD3P", {{"VDD1", {5.17f, IddWindow::per_cycle_background, true}}, {"VDD2H", {5.25f, IddWindow::per_cycle_background, true}}, {"VDD2L", {5.89f, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6f, IddWindow::per_cycle_background, true}}, }},
     {"IDD2P", {{"VDD1", {2.9f, IddWindow::per_cycle_background, true}}, {"VDD2H", {1.01f, IddWindow::per_cycle_background, true}}, {"VDD2L", {1.13f, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6f, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2PS", {{"VDD1", {2.9f, IddWindow::per_cycle_background, true}}, {"VDD2H", {1.01f, IddWindow::per_cycle_background, true}}, {"VDD2L", {1.13f, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6f, IddWindow::per_cycle_background, true}}, }},
   }},
   {"DSA_8Gb_IT_8533_BG", {
     {"IDD4R", {{"VDD1", {16.0f, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {421.0f, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2f, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0f, IddWindow::per_burst_nBLmin, true}}, }},

@@ -123,6 +123,15 @@ class LPDDR5X : public IDRAM, public Implementation {
     int m_addressable_rows = 0;
     int m_declared_rows = 0;
 
+    // [P4-09] 전력 결과
+    double s_avg_power_mW_per_channel = 0.0;
+    double s_pJ_per_bit = 0.0;
+    int    s_neg_delta_clamped = 0;      // 음수 차분 클램프 발동 횟수 (은폐 금지)
+    double s_rail_energy[4] = {0, 0, 0, 0};
+    float  m_temperature_C = 85.0f;
+    int    m_dies_per_rank = 1;
+    std::string m_org_preset_name;
+
     // [CODE-05] RD -> PRE 커맨드 기준 하한 (ns). nRBTP 는 여기서 파생한다.
     //   [DS] JESD209-5C T381/T221. nRBTP 표 5개 bin 을 전부 역산 재현했다.
     float m_rd2pre_ns = 7.50f;
@@ -146,6 +155,13 @@ class LPDDR5X : public IDRAM, public Implementation {
       "RD16",   "WR16",   "RD16A",   "WR16A",
       "REFab",  "REFpb",
       "RFMab",  "RFMpb",
+      // [P4-07] refresh/RFM **종료** 커맨드. 실제 CA 커맨드가 아니라
+      //   m_future_actions 로 스케줄되는 내부 상태 전이다 (DDR5.cpp 와 동일 패턴).
+      //   이것이 없으면 REFRESHING 진입 후 복귀 경로가 없어 **첫 refresh 이후
+      //   배경 에너지가 0** 이 된다. 100% read 앵커에서 배경은 9% 뿐이라
+      //   "거의 맞는" 값이 나오는 가장 발견하기 어려운 형태의 오류다.
+      "REFab_end", "REFpb_end",
+      "RFMab_end", "RFMpb_end",
     };
 
     inline static const ImplLUT m_command_scopes = LUT (
@@ -156,6 +172,8 @@ class LPDDR5X : public IDRAM, public Implementation {
         {"RD16",  "column"}, {"WR16",   "column"}, {"RD16A", "column"}, {"WR16A", "column"},
         {"REFab", "rank"},   {"REFpb",  "rank"},
         {"RFMab", "rank"},   {"RFMpb",  "rank"},
+        {"REFab_end", "rank"}, {"REFpb_end", "rank"},
+        {"RFMab_end", "rank"}, {"RFMpb_end", "rank"},
       }
     );
 
@@ -183,6 +201,11 @@ class LPDDR5X : public IDRAM, public Implementation {
         {"REFpb",  {false,  false,   false,   true }},
         {"RFMab",  {false,  false,   false,   true }},
         {"RFMpb",  {false,  false,   false,   true }},
+        // *_end 는 상태를 닫는다 (Refreshing -> Closed).
+        {"REFab_end", {false, true,   false,   false}},
+        {"REFpb_end", {false, true,   false,   false}},
+        {"RFMab_end", {false, true,   false,   false}},
+        {"RFMpb_end", {false, true,   false,   false}},
       }
     );
 
@@ -239,6 +262,39 @@ class LPDDR5X : public IDRAM, public Implementation {
       "tWCK_ps", "tCK_ps"
     };
 
+
+  /************************************************
+   *                   Power
+   ***********************************************/
+    // [P4-05] **4-rail 을 독립 적분한다.** 레일을 합치면 E-DVFSC 연구가 원리적으로
+    //   불가능해진다 — 진입 시 부하가 VDD2H(416->32) 에서 VDD2L(0.2->100) 로
+    //   **이동**하기 때문이다 ([REF] §5.3).
+    inline static constexpr ImplDef m_voltages = {
+      "VDD1", "VDD2H", "VDD2L", "VDDQ"
+    };
+
+    // 11 state x 4 rail = 44. `IDD5`(burst) 가 반드시 있어야 한다 —
+    //   IDD5AB 는 tREFI **창의 평균**이라 tRFCab 창에 곱하면 18.6배 과소계상된다.
+    inline static constexpr ImplDef m_currents = {
+      "IDD0_VDD1",   "IDD0_VDD2H",   "IDD0_VDD2L",   "IDD0_VDDQ",
+      "IDD2P_VDD1",  "IDD2P_VDD2H",  "IDD2P_VDD2L",  "IDD2P_VDDQ",
+      "IDD2PS_VDD1", "IDD2PS_VDD2H", "IDD2PS_VDD2L", "IDD2PS_VDDQ",
+      "IDD2N_VDD1",  "IDD2N_VDD2H",  "IDD2N_VDD2L",  "IDD2N_VDDQ",
+      "IDD2NS_VDD1", "IDD2NS_VDD2H", "IDD2NS_VDD2L", "IDD2NS_VDDQ",
+      "IDD3P_VDD1",  "IDD3P_VDD2H",  "IDD3P_VDD2L",  "IDD3P_VDDQ",
+      "IDD3N_VDD1",  "IDD3N_VDD2H",  "IDD3N_VDD2L",  "IDD3N_VDDQ",
+      "IDD4R_VDD1",  "IDD4R_VDD2H",  "IDD4R_VDD2L",  "IDD4R_VDDQ",
+      "IDD4W_VDD1",  "IDD4W_VDD2H",  "IDD4W_VDD2L",  "IDD4W_VDDQ",
+      "IDD5_VDD1",   "IDD5_VDD2H",   "IDD5_VDD2L",   "IDD5_VDDQ",
+      "IDD5AB_VDD1", "IDD5AB_VDD2H", "IDD5AB_VDD2L", "IDD5AB_VDDQ",
+      "IDD5PB_VDD1", "IDD5PB_VDD2H", "IDD5PB_VDD2L", "IDD5PB_VDDQ",
+      // IDD6 는 온도 의존이라 별 테이블(idd6_presets)에서 보간해 채운다.
+      "IDD6_VDD1",   "IDD6_VDD2H",   "IDD6_VDD2L",   "IDD6_VDDQ",
+    };
+
+    inline static constexpr ImplDef m_cmds_counted = {
+      "ACT", "PRE", "RD", "WR", "REFab", "REFpb", "RFMab", "RFMpb"
+    };
 
   /************************************************
    *                 Node States
@@ -332,15 +388,186 @@ class LPDDR5X : public IDRAM, public Implementation {
         s_bus_utilization = (double)(s_n_cas_rd + s_n_cas_wr) * m_timing_vals("nBL_min")
                           / ((double)m_clk * n_ch);
       }
+      if (!m_drampower_enable) return;
+
+      const int n_ra = m_organization.count[m_levels["rank"]];
+      for (int i = 0; i < n_ch; i++)
+        for (int j = 0; j < n_ra; j++)
+          process_rank_energy(m_power_stats[i * n_ra + j], m_channels[i]->m_child_nodes[j]);
+
+      // 채널당 평균 전력과 pJ/bit
+      const double tCK_ns = m_timing_vals("tCK_ps") / 1000.0;
+      const double elapsed_ns = m_clk * tCK_ns;
+      if (elapsed_ns > 0 && n_ch > 0) {
+        // 단위: s_total_energy [nJ] / elapsed [ns] = W. mW 로 바꾸려면 x1000.
+        //   (앵커 검증이 이 1000배 오차를 즉시 잡았다 — pJ/bit 은 맞는데 mW 만 -99.9% 였다)
+        s_avg_power_mW_per_channel = s_total_energy / elapsed_ns * 1000.0 / n_ch;
+      }
+      const double bits = (double)(s_n_cas_rd + s_n_cas_wr)
+                        * m_internal_prefetch_size * m_channel_width;
+      if (bits > 0) {
+        s_pJ_per_bit = s_total_energy * 1000.0 / bits;                     // nJ -> pJ
+      }
+      if (s_neg_delta_clamped > 0) {
+        m_logger->warn(
+            "{}: clamped {} negative (IDD - IDD3N) differentials to zero. The IDD set "
+            "lacks background currents for this operating point (E-DVFSC tables omit "
+            "IDD0/IDD2N/IDD3N), so a rail would otherwise INCREASE as utilization drops. "
+            "Total power stays monotone because VDD2L dominates - only the per-rail "
+            "breakdown is affected, which is exactly what T4-3 measures.",
+            get_name(), s_neg_delta_clamped);
+      }
     };
 
-    // [P1-10] 배선만. 실제 커맨드 등록은 P4-07.
-    void check_future_action(int /*command*/, const AddrVec_t& /*addr_vec*/) {
-      // P4-07: REFab -> {REFab_end, clk + nRFCab - 1} 등을 m_future_actions 에 push
+    /**********************************************************************
+     * [P4-09] 레일별 독립 에너지 적분.
+     *
+     *   E_rank[rail] = V[rail] x (
+     *         IDD3N x active_cycles  +  IDD2N x idle_cycles
+     *       + IDD3P x active_pd      +  IDD2P x precharge_pd
+     *       + IDD6(T) x self_refresh
+     *       + IDD5  x refreshing_cycles                    <- **절대값**. REFab 중에는
+     *                                                         배경 적분이 멈추므로
+     *       + (IDD0  - IDD3N) x n_ACT   x nRAS
+     *       + (IDD0  - IDD2N) x n_PRE   x nRPpb
+     *       + (IDD4R - IDD3N) x n_RD    x **nBL_min**      <- nBL_max 면 +91.4%
+     *       + (IDD4W - IDD3N) x n_WR    x nBL_min
+     *       + (IDD5pb- IDD3N) x n_REFpb x nRFCpb           <- **차분**. REFpb 중에는
+     *                                                         배경이 계속 돌므로
+     *     ) x tCK_ns / 1E3        [nJ]
+     *
+     *   E_total = sum_rank E_rank x dies_per_rank
+     *
+     * 검산: u=1 / 100% read / refresh OFF 에서 위 식은
+     *   IDD3N + (IDD4R - IDD3N) = IDD4R 로 축약되어 앵커와 **대수적으로 정확히 동일**하다
+     *   (실측 오차 +0.0000%). nBL_max 를 쓰면 +91.4% 가 된다.
+     *
+     * IDD0 의 tRC 분해도 대수적으로 정확하다:
+     *   IDD3N*tRAS + IDD2N*tRP + (IDD0-IDD3N)*tRAS + (IDD0-IDD2N)*tRP = IDD0*tRC
+     *********************************************************************/
+    void process_rank_energy(PowerStats& ps, Node* rank) {
+      // 종료 시점의 열린 구간을 닫는다
+      enter_state(ps, ps.cur_power_state, m_clk);
+
+      // [P4-07 DoD] 구간 합이 m_clk 와 맞는가 — REFab_end 누락 같은 순서 위반을
+      //   기계적으로 잡는다. 이것이 없으면 첫 refresh 이후 배경이 조용히 0 이 된다.
+      const Clk_t sum = ps.active_cycles + ps.idle_cycles + ps.refreshing_cycles
+                      + ps.precharge_pd_cycles + ps.active_pd_cycles + ps.self_refresh_cycles;
+      if (sum != m_clk) {
+        throw ConfigurationError(
+            "{} [P4-07]: rank {} power-state cycles sum to {} but the simulation ran {} "
+            "cycles (active {} / idle {} / refreshing {} / pre-PD {} / act-PD {} / SR {}). "
+            "A state was entered without a matching exit - most likely a refresh end event "
+            "is missing, which would silently zero the background energy after the first "
+            "refresh.",
+            get_name(), ps.rank_id, (long long)sum, (long long)m_clk,
+            (long long)ps.active_cycles, (long long)ps.idle_cycles,
+            (long long)ps.refreshing_cycles, (long long)ps.precharge_pd_cycles,
+            (long long)ps.active_pd_cycles, (long long)ps.self_refresh_cycles);
+      }
+
+      auto TS = [&](std::string_view t) { return (double)m_timing_vals(t); };
+      auto CE = [&](const std::string& c) { return m_current_vals(c); };
+      const double tCK_ns = m_timing_vals("tCK_ps") / 1000.0;
+
+      const double n_ACT   = (double)ps.cmd_counters[m_cmds_counted("ACT")];
+      const double n_PRE   = (double)ps.cmd_counters[m_cmds_counted("PRE")];
+      const double n_RD    = (double)ps.cmd_counters[m_cmds_counted("RD")];
+      const double n_WR    = (double)ps.cmd_counters[m_cmds_counted("WR")];
+      const double n_REFpb = (double)(ps.cmd_counters[m_cmds_counted("REFpb")]
+                                    + ps.cmd_counters[m_cmds_counted("RFMpb")]);
+
+      // 음수 차분은 0 으로 클램프하되 **은폐하지 않는다** (stat + warn).
+      auto delta = [&](const std::string& hi, const std::string& lo) {
+        const double d = CE(hi) - CE(lo);
+        if (d < 0) { s_neg_delta_clamped++; return 0.0; }
+        return d;
+      };
+
+      double bg_total = 0, cmd_total = 0;
+      for (int i = 0; i < m_voltages.size(); i++) {
+        const std::string R(m_voltages(i));
+        const double V = m_voltage_vals(i);
+
+        const double bg =
+              CE("IDD3N_" + R) * (double)ps.active_cycles
+            + CE("IDD2N_" + R) * (double)ps.idle_cycles
+            + CE("IDD3P_" + R) * (double)ps.active_pd_cycles
+            + CE("IDD2P_" + R) * (double)ps.precharge_pd_cycles
+            + CE("IDD6_"  + R) * (double)ps.self_refresh_cycles
+            + CE("IDD5_"  + R) * (double)ps.refreshing_cycles;
+
+        // per-bank refresh 는 배경이 계속 도는 만큼 **차분**으로 얹는다.
+        //   IDD5PB 는 tREFIpb **평균**이므로 그대로 쓰면 안 된다. 8-way 페어링을
+        //   반영한 버스트 추정: IDD5pb_burst ~= IDD2N + (IDD5 - IDD2N)/8  [EST]
+        const double idd5pb_burst = CE("IDD2N_" + R) + (CE("IDD5_" + R) - CE("IDD2N_" + R)) / 8.0;
+        const double d_refpb = std::max(0.0, idd5pb_burst - CE("IDD3N_" + R));
+
+        const double cmd =
+              delta("IDD0_"  + R, "IDD3N_" + R) * n_ACT * TS("nRAS")
+            + delta("IDD0_"  + R, "IDD2N_" + R) * n_PRE * TS("nRPpb")
+            + delta("IDD4R_" + R, "IDD3N_" + R) * n_RD  * TS("nBL_min")
+            + delta("IDD4W_" + R, "IDD3N_" + R) * n_WR  * TS("nBL_min")
+            + d_refpb * n_REFpb * TS("nRFCpb");
+
+        const double e_bg  = V * bg  * tCK_ns / 1e3 * m_dies_per_rank;   // nJ
+        const double e_cmd = V * cmd * tCK_ns / 1e3 * m_dies_per_rank;
+        s_rail_energy[i] += e_bg + e_cmd;
+        bg_total  += e_bg;
+        cmd_total += e_cmd;
+      }
+
+      ps.total_background_energy = bg_total;
+      ps.total_cmd_energy = cmd_total;
+      ps.total_energy = bg_total + cmd_total;
+      s_total_background_energy += bg_total;
+      s_total_cmd_energy += cmd_total;
+      s_total_energy += ps.total_energy;
     };
 
-    void handle_future_action(int /*command*/, const AddrVec_t& /*addr_vec*/) {
-      // P4-07: update_powers/update_states 로 *_end 커맨드를 전달
+    /**********************************************************************
+     * [P4-07] refresh / RFM 구간의 **종료 시각**을 예약한다.
+     *
+     * 왜 P4-08(전력 람다)보다 먼저인가:
+     *   `Rank::REFab` 류의 람다는 REFRESHING 진입 시 idle 누적을 끊고 상태만 바꾼다.
+     *   복귀는 오직 `*_end` 로만 일어나는데 그 커맨드가 없으면 랭크가 영원히
+     *   REFRESHING 에 머물러 **첫 refresh 이후 배경 에너지가 0** 이 된다.
+     *   100% read 앵커에서 배경은 IDD3N/IDD4R = 9% 뿐이라 결과가 "거의 맞게" 나온다 —
+     *   가장 발견하기 어려운 형태의 오류다.
+     *   DoD 로 `active+idle+refreshing+pd+sr == m_clk` assert 를 걸어 순서 위반을
+     *   기계적으로 차단한다 (finalize 참조).
+     *********************************************************************/
+    void check_future_action(int command, const AddrVec_t& addr_vec) {
+      switch (command) {
+        case m_commands("REFab"):
+          m_future_actions.push_back({command, addr_vec, m_clk + m_timing_vals("nRFCab") - 1});
+          break;
+        case m_commands("REFpb"):
+          m_future_actions.push_back({command, addr_vec, m_clk + m_timing_vals("nRFCpb") - 1});
+          break;
+        case m_commands("RFMab"):
+          m_future_actions.push_back({command, addr_vec, m_clk + m_timing_vals("nRFMab") - 1});
+          break;
+        case m_commands("RFMpb"):
+          m_future_actions.push_back({command, addr_vec, m_clk + m_timing_vals("nRFMpb") - 1});
+          break;
+        default:
+          break;
+      }
+    };
+
+    void handle_future_action(int command, const AddrVec_t& addr_vec) {
+      const int channel_id = addr_vec[m_levels["channel"]];
+      int end_cmd = -1;
+      switch (command) {
+        case m_commands("REFab"): end_cmd = m_commands("REFab_end"); break;
+        case m_commands("REFpb"): end_cmd = m_commands("REFpb_end"); break;
+        case m_commands("RFMab"): end_cmd = m_commands("RFMab_end"); break;
+        case m_commands("RFMpb"): end_cmd = m_commands("RFMpb_end"); break;
+        default: return;
+      }
+      m_channels[channel_id]->update_powers(end_cmd, addr_vec, m_clk);
+      m_channels[channel_id]->update_states(end_cmd, addr_vec, m_clk);
     };
 
     int get_preq_command(int command, const AddrVec_t& addr_vec) override {
@@ -375,6 +602,7 @@ class LPDDR5X : public IDRAM, public Implementation {
 
       // Load organization preset if provided
       if (auto preset_name = param_group("org").param<std::string>("preset").optional()) {
+        m_org_preset_name = *preset_name;      // dies_per_rank 조회에 재사용 (재등록 방지)
         if (org_presets.count(*preset_name) > 0) {
           m_organization = org_presets.at(*preset_name);
         } else {
@@ -449,6 +677,16 @@ class LPDDR5X : public IDRAM, public Implementation {
        * 표현하는데, 이는 이진 매퍼로 표현할 수 없다. 잘라 쓰거나 늘려 쓰는 것 둘 다
        * 틀리므로 **거부하는 것이 정직하다.**
        *******************************************************************/
+      // [ORG-01] dies_per_rank — **회계 전용**. 매퍼/I5 에 반영 금지 (D5 재발).
+      m_dies_per_rank = 1;
+      if (!m_org_preset_name.empty()) {
+        auto it = dies_per_rank_presets.find(m_org_preset_name);
+        if (it != dies_per_rank_presets.end()) m_dies_per_rank = it->second;
+      }
+      if (auto d = param_group("org").param<int>("dies_per_rank").optional()) {
+        m_dies_per_rank = *d;
+      }
+
       const int n_row = m_organization.count[m_levels["row"]];
       m_addressable_rows = n_row;
       if (n_row <= 0 || (n_row & (n_row - 1)) != 0) {
@@ -1509,21 +1747,283 @@ class LPDDR5X : public IDRAM, public Implementation {
 
 
     /**********************************************************************
-     * [P1-10] 전력 모델 배선 (기능은 P4).
-     *   m_powers 를 올바른 크기로 만들어 두어 update_powers() 의 인덱싱이
-     *   안전하게 되도록만 한다. drampower_enable=true 로는 아직 못 들어간다 —
-     *   조용히 0 을 보고하는 것보다 명시적으로 거부하는 편이 안전하다.
+     * [P4-05/08] 4-rail 전력 모델 배선.
+     *
+     * ⚠ **공유 `lambdas/power.h` 를 고치지 않는다.** 그 헤더는 DDR3/DDR4x3/DDR5x3/
+     *   HBM2/HBM3 가 함께 인스턴스화하며, LPDDR5X 전용 상태(`Pre-Opened`)를 넣으면
+     *   consteval 첨자가 던져 전부 컴파일 실패한다. 이 코드베이스의 관례도 로컬 람다다
+     *   (ACT-1 action, REFpb preq, RD16/WR16 preq, rowhit/rowopen 이 모두 인라인).
      *********************************************************************/
+    static int flat_rank_id(Node* rank) {
+      return rank->m_parent_node->m_node_id * rank->m_spec->get_level_size("rank")
+           + rank->m_node_id;
+    }
+
+    // Pre-Opened 를 **열린 것으로 센다** — 2단 ACT 의 중간 상태도 배열이 활성이다.
+    static int open_bank_count(Node* rank) {
+      int n = 0;
+      for (auto bg : rank->m_child_nodes)
+        for (auto bank : bg->m_child_nodes)
+          if (bank->m_state == m_states["Opened"] || bank->m_state == m_states["Pre-Opened"]) n++;
+      return n;
+    }
+
+    // 랭크 상태 전이 — 구간별 사이클을 누적한다.
+    // 불변식: active + idle + refreshing + pd + sr == m_clk  (finalize 에서 assert)
+    static void enter_state(PowerStats& ps, PowerStats::PowerState to, Clk_t clk) {
+      using S = PowerStats::PowerState;
+      switch (ps.cur_power_state) {
+        case S::ACTIVE:       if (ps.active_start_cycle >= 0) ps.active_cycles += clk - ps.active_start_cycle; break;
+        case S::IDLE:         ps.idle_cycles       += clk - ps.idle_start_cycle;       break;
+        case S::REFRESHING:   if (ps.refreshing_start_cycle >= 0) ps.refreshing_cycles += clk - ps.refreshing_start_cycle; break;
+        case S::PRECHARGE_PD: ps.precharge_pd_cycles += clk - ps.idle_start_cycle;     break;
+        case S::ACTIVE_PD:    ps.active_pd_cycles    += clk - ps.idle_start_cycle;     break;
+        case S::SELF_REFRESH: ps.self_refresh_cycles += clk - ps.idle_start_cycle;     break;
+      }
+      ps.cur_power_state = to;
+      if (to == S::ACTIVE)          ps.active_start_cycle = clk;
+      else if (to == S::REFRESHING) ps.refreshing_start_cycle = clk;
+      else                          ps.idle_start_cycle = clk;
+    }
+
     void set_powers() {
       m_powers.resize(m_levels.size(), std::vector<PowerFunc_t<Node>>(m_commands.size()));
-
-      if (param<bool>("drampower_enable").default_val(false)) {
-        throw ConfigurationError(
-            "{}: drampower_enable is not implemented yet (task P4). "
-            "The 4-rail (VDD1/VDD2H/VDD2L/VDDQ) power model lands in Phase 4; "
-            "enabling it now would silently report zero energy.", get_name());
+      m_drampower_enable = param<bool>("drampower_enable").default_val(false);
+      if (!m_drampower_enable) {
+        return;
       }
-      m_drampower_enable = false;
+      m_power_debug = param<bool>("power_debug").default_val(false);
+
+      load_voltages();
+      load_currents();
+
+      const int n_ch = m_organization.count[m_levels["channel"]];
+      const int n_ra = m_organization.count[m_levels["rank"]];
+      m_power_stats.resize(n_ch * n_ra);
+      for (int i = 0; i < n_ch; i++)
+        for (int j = 0; j < n_ra; j++)
+          m_power_stats[i * n_ra + j].rank_id = i * n_ra + j,
+          m_power_stats[i * n_ra + j].cmd_counters.resize(m_cmds_counted.size(), 0);
+
+      // ---- bank 레벨 커맨드 카운터 --------------------------------------
+      // ⚠ **ACT-1 에만 건다.** m_command_meta 는 ACT-2 를 is_opening 으로 표시하지만
+      //   timing_cons 의 nRC/nRCD/nRAS/nRRD/nFAW 는 전부 ACT-1 을 preceding 으로 건다.
+      //   IDD0 은 tRC(= ACT-1 기준) 주기 전류이므로 n_ACT 는 ACT-1 개수여야 한다.
+      //   update_powers 재귀는 scope 까지 내려가므로 둘 다 걸면 반드시 2회 발동한다.
+      m_powers[m_levels["bank"]][m_commands["ACT-1"]] = [] (Node* n, int, const AddrVec_t&, Clk_t) {
+        n->m_spec->m_power_stats[flat_rank_id(n->m_parent_node->m_parent_node)]
+            .cmd_counters[m_cmds_counted("ACT")]++;
+      };
+      m_powers[m_levels["bank"]][m_commands["PRE"]] = [] (Node* n, int, const AddrVec_t&, Clk_t) {
+        n->m_spec->m_power_stats[flat_rank_id(n->m_parent_node->m_parent_node)]
+            .cmd_counters[m_cmds_counted("PRE")]++;
+      };
+      // ⚠ RD16A/WR16A 도 **반드시** 건다. upstream DDR5.cpp:687-691 이 RDA/WRA 를
+      //   빠뜨린 결함이 있다. auto-precharge 는 PRE 에너지도 쓰므로 PRE 카운터도 올린다.
+      auto cnt_rd = [] (Node* n, int cmd, const AddrVec_t&, Clk_t) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n->m_parent_node->m_parent_node)];
+        ps.cmd_counters[m_cmds_counted("RD")]++;
+        if (cmd == m_commands["RD16A"]) ps.cmd_counters[m_cmds_counted("PRE")]++;
+      };
+      auto cnt_wr = [] (Node* n, int cmd, const AddrVec_t&, Clk_t) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n->m_parent_node->m_parent_node)];
+        ps.cmd_counters[m_cmds_counted("WR")]++;
+        if (cmd == m_commands["WR16A"]) ps.cmd_counters[m_cmds_counted("PRE")]++;
+      };
+      m_powers[m_levels["bank"]][m_commands["RD16"]]  = cnt_rd;
+      m_powers[m_levels["bank"]][m_commands["RD16A"]] = cnt_rd;
+      m_powers[m_levels["bank"]][m_commands["WR16"]]  = cnt_wr;
+      m_powers[m_levels["bank"]][m_commands["WR16A"]] = cnt_wr;
+
+      // ---- rank 레벨 상태 전이 ------------------------------------------
+      m_powers[m_levels["rank"]][m_commands["ACT-1"]] = [] (Node* n, int, const AddrVec_t&, Clk_t clk) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        if (open_bank_count(n) == 0) enter_state(ps, PowerStats::PowerState::ACTIVE, clk);
+      };
+      m_powers[m_levels["rank"]][m_commands["PRE"]] = [] (Node* n, int, const AddrVec_t&, Clk_t clk) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        if (open_bank_count(n) == 1) enter_state(ps, PowerStats::PowerState::IDLE, clk);
+      };
+      // PREA 는 scope=rank 라 bank 람다가 안 불린다 -> 열린 bank 수만큼 PRE 를 보정.
+      m_powers[m_levels["rank"]][m_commands["PREA"]] = [] (Node* n, int, const AddrVec_t&, Clk_t clk) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        const int open = open_bank_count(n);
+        ps.cmd_counters[m_cmds_counted("PRE")] += open;
+        if (open > 0) enter_state(ps, PowerStats::PowerState::IDLE, clk);
+      };
+      // all-bank refresh: 랭크 전체가 REFRESHING 이 되고 배경 적분이 멈춘다.
+      auto ref_ab = [] (Node* n, int cmd, const AddrVec_t&, Clk_t clk) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        ps.cmd_counters[m_cmds_counted(cmd == m_commands["REFab"] ? "REFab" : "RFMab")]++;
+        enter_state(ps, PowerStats::PowerState::REFRESHING, clk);
+      };
+      auto ref_ab_end = [] (Node* n, int, const AddrVec_t&, Clk_t clk) {
+        enter_state(n->m_spec->m_power_stats[flat_rank_id(n)],
+                    PowerStats::PowerState::IDLE, clk);
+      };
+      m_powers[m_levels["rank"]][m_commands["REFab"]]     = ref_ab;
+      m_powers[m_levels["rank"]][m_commands["RFMab"]]     = ref_ab;
+      m_powers[m_levels["rank"]][m_commands["REFab_end"]] = ref_ab_end;
+      m_powers[m_levels["rank"]][m_commands["RFMab_end"]] = ref_ab_end;
+      // per-bank refresh: **랭크 상태를 건드리지 않는다.** 대상 bank 쌍만 닫히고
+      //   나머지 bank 의 배경 적분은 계속 돈다 -> 에너지는 **차분**으로 계산한다.
+      auto ref_pb = [] (Node* n, int cmd, const AddrVec_t&, Clk_t) {
+        n->m_spec->m_power_stats[flat_rank_id(n)]
+            .cmd_counters[m_cmds_counted(cmd == m_commands["REFpb"] ? "REFpb" : "RFMpb")]++;
+      };
+      m_powers[m_levels["rank"]][m_commands["REFpb"]] = ref_pb;
+      m_powers[m_levels["rank"]][m_commands["RFMpb"]] = ref_pb;
+
+      // ---- stat 등록 (resize 이후 단 한 번. register_stat 이 원소 참조를 잡는다) ----
+      register_stat(s_total_background_energy).name("total_background_energy");
+      register_stat(s_total_cmd_energy).name("total_cmd_energy");
+      register_stat(s_total_energy).name("total_energy");
+      register_stat(s_avg_power_mW_per_channel).name("avg_power_mW_per_channel");
+      register_stat(s_pJ_per_bit).name("pJ_per_bit");
+      register_stat(s_neg_delta_clamped).name("idd_negative_delta_clamped");
+      for (int i = 0; i < m_voltages.size(); i++)
+        register_stat(s_rail_energy[i]).name("rail_energy_nJ_{}", std::string(m_voltages(i)));
+      for (auto& ps : m_power_stats) {
+        register_stat(ps.total_energy).name("total_energy_rank{}", ps.rank_id);
+        register_stat(ps.active_cycles).name("active_cycles_rank{}", ps.rank_id);
+        register_stat(ps.idle_cycles).name("idle_cycles_rank{}", ps.rank_id);
+        register_stat(ps.refreshing_cycles).name("refreshing_cycles_rank{}", ps.rank_id);
+        register_stat(ps.precharge_pd_cycles).name("powerdown_cycles_rank{}", ps.rank_id);
+        register_stat(ps.self_refresh_cycles).name("self_refresh_cycles_rank{}", ps.rank_id);
+      }
+    };
+
+    /**********************************************************************
+     * [P4-05] 전압 로드. 레일별 오버라이드 허용 (voltage.VDD2H: 1.0 등).
+     *********************************************************************/
+    void load_voltages() {
+      m_voltage_vals.resize(m_voltages.size(), -1);
+      for (int i = 0; i < m_voltages.size(); i++) {
+        const std::string rail(m_voltages(i));
+        auto it = voltage_presets.find(rail);
+        if (it == voltage_presets.end()) {
+          throw ConfigurationError("{}: voltage preset for rail '{}' missing", get_name(), rail);
+        }
+        m_voltage_vals(i) = it->second.v_typ;
+        if (auto v = param_group("voltage").param<float>(rail).optional()) {
+          m_voltage_vals(i) = *v;
+        }
+      }
+    };
+
+    /**********************************************************************
+     * [P4-05/09] IDD 로드 + **window 검증**.
+     *
+     * `window` 는 데이터가 들고 있는 "이 전류를 어느 시간 창에 곱하는가" 다.
+     * 로더가 그것을 에너지 식의 기대와 대조하므로, `IDD5AB x nRFCab` 같은
+     * 차원 오류가 구조적으로 불가능해진다 (그 조합은 18.6배 과소계상한다).
+     *********************************************************************/
+    void load_currents() {
+      m_current_vals.resize(m_currents.size(), -1);
+
+      const std::string set_id = param_group("current").param<std::string>("preset").required();
+      auto pit = idd_presets.find(set_id);
+      if (pit == idd_presets.end()) {
+        std::string avail;
+        for (const auto& [k, _] : idd_presets) avail += (avail.empty() ? "" : ", ") + k;
+        throw ConfigurationError("{}: unknown current preset '{}'. Available: {}",
+                                 get_name(), set_id, avail);
+      }
+
+      // 에너지 식이 각 상태에 기대하는 창. 데이터와 다르면 즉시 실패한다.
+      static const std::map<std::string, IddWindow> expect = {
+        {"IDD0",   IddWindow::tRC_decomposed},
+        {"IDD2N",  IddWindow::per_cycle_background},
+        {"IDD2NS", IddWindow::per_cycle_background},
+        {"IDD2P",  IddWindow::per_cycle_background},
+        {"IDD2PS", IddWindow::per_cycle_background},
+        {"IDD3N",  IddWindow::per_cycle_background},
+        {"IDD3P",  IddWindow::per_cycle_background},
+        {"IDD4R",  IddWindow::per_burst_nBLmin},
+        {"IDD4W",  IddWindow::per_burst_nBLmin},
+        {"IDD5",   IddWindow::tRFCab_burst},
+        {"IDD5AB", IddWindow::tREFI_avg},
+        {"IDD5PB", IddWindow::tREFIpb_avg},
+      };
+      for (const auto& [state, rails] : pit->second) {
+        auto e = expect.find(state);
+        for (const auto& [rail, entry] : rails) {
+          if (e != expect.end() && entry.window != e->second) {
+            throw ConfigurationError(
+                "{}: IDD preset '{}' state {} rail {} declares a window that the energy "
+                "formula does not expect. The window column exists precisely so that a "
+                "current is never multiplied by the wrong time span "
+                "(IDD5AB x nRFCab under-counts refresh energy 18.6x).",
+                get_name(), set_id, state, rail);
+          }
+          const std::string key = state + "_" + rail;
+          // ImplDef 에는 contains 가 없다. 선언된 이름 집합을 한 번 만들어 확인한다.
+          static const std::set<std::string> known = [] {
+            std::set<std::string> k;
+            for (int i = 0; i < m_currents.size(); i++) k.insert(std::string(m_currents(i)));
+            return k;
+          }();
+          if (known.count(key)) m_current_vals(key) = entry.current_mA;
+        }
+      }
+
+      // IDD6(T) — **구간별 지수 보간**. 단일 지수는 +-5% 를 달성할 수 없다 (실측
+      //   VDD1 27.5% / VDD2H 20.6%, 잔차 부호가 S자). 측정점을 정확히 재현하고
+      //   [REF] §5.3 의 "선형 보간 금지" 요구도 만족한다.
+      const std::string t6_set = param_group("current").param<std::string>("idd6_preset")
+                              .default_val(std::string("DSA_8Gb_WT"));
+      m_temperature_C = param_group("current").param<float>("temperature_C").default_val(85.0f);
+      auto t6 = idd6_presets.find(t6_set);
+      if (t6 == idd6_presets.end()) {
+        throw ConfigurationError("{}: unknown idd6_preset '{}'", get_name(), t6_set);
+      }
+      for (int i = 0; i < m_voltages.size(); i++) {
+        const std::string rail(m_voltages(i));
+        const std::string key = "IDD6_" + rail;
+        auto rit = t6->second.find(rail);
+        if (rit == t6->second.end()) {
+          // [DS-C] automotive 표에는 VDD2L/VDDQ 가 없다 -> IDD2N 으로 대체 (플로어)
+          m_current_vals(key) = m_current_vals("IDD2N_" + rail);
+          continue;
+        }
+        m_current_vals(key) = interp_idd6(rit->second, m_temperature_C);
+      }
+
+      // 전 항목이 채워졌는지 — -1 방치는 D4 계열의 조용한 오류다
+      for (int i = 0; i < m_currents.size(); i++) {
+        if (m_current_vals(i) < 0) {
+          throw ConfigurationError(
+              "{}: current '{}' was not provided by preset '{}'. Every (state, rail) pair "
+              "must be present - a missing one silently zeroes that term of the energy sum.",
+              get_name(), std::string(m_currents(i)), set_id);
+        }
+      }
+    };
+
+    // 구간별 지수 보간: I(T) = I_k * exp(B_k * (T - T_k)), B_k = ln(I_{k+1}/I_k)/dT
+    static double interp_idd6(const std::vector<std::pair<int, double>>& pts, double T) {
+      if (pts.empty()) return 0.0;
+      if (T <= pts.front().first) return pts.front().second;
+      if (T >= pts.back().first) {
+        // 마지막 구간의 B 로 외삽한다. **전역 B 로 외삽하지 말 것** —
+        //   DS-A 의 B(0.047)로 125C 를 외삽하면 +46.3% 과대평가된다.
+        if (pts.size() < 2) return pts.back().second;
+        const auto& a = pts[pts.size() - 2];
+        const auto& b = pts.back();
+        if (a.second <= 0 || b.second <= 0 || b.first == a.first) return b.second;
+        const double B = std::log(b.second / a.second) / (b.first - a.first);
+        return b.second * std::exp(B * (T - b.first));
+      }
+      for (size_t k = 0; k + 1 < pts.size(); k++) {
+        if (T >= pts[k].first && T <= pts[k + 1].first) {
+          const auto& a = pts[k];
+          const auto& b = pts[k + 1];
+          if (a.second <= 0 || b.second <= 0 || b.first == a.first) return a.second;
+          const double B = std::log(b.second / a.second) / (b.first - a.first);
+          return a.second * std::exp(B * (T - a.first));
+        }
+      }
+      return pts.back().second;
     };
 
     void create_nodes() {
