@@ -78,6 +78,15 @@ class LPDDR5X : public IDRAM, public Implementation {
     bool m_est_speed_bin = false;
     int  m_est_speed_bin_i = 0;
 
+    // [ORG-02] 주소 매퍼가 실제로 접근 가능한 row 수 (2의 거듭제곱으로 내림).
+    //   선언 row 수와 다르면 주소 공간이 접힌다 — stat 으로 노출해 보이게 한다.
+    int m_addressable_rows = 0;
+    int m_declared_rows = 0;
+
+    // [CODE-05] RD -> PRE 커맨드 기준 하한 (ns). nRBTP 는 여기서 파생한다.
+    //   [DS] JESD209-5C T381/T221. nRBTP 표 5개 bin 을 전부 역산 재현했다.
+    float m_rd2pre_ns = 7.50f;
+
     static constexpr std::string_view bank_mode_name(BankMode m) {
       return (m == BankMode::BG) ? "BG" : "16B";
     }
@@ -295,6 +304,7 @@ class LPDDR5X : public IDRAM, public Implementation {
 
   private:
     void set_organization() {
+      if (!m_logger) m_logger = Logging::create_logger("LPDDR5X");
       // Channel width — [P1-08/D5] LPDDR5X 채널은 x16. 기본값 32 -> 16.
       // check_invariants() 의 I5 가 channel_width == dq 를 강제한다.
       m_channel_width = param_group("org").param<int>("channel_width").default_val(16);
@@ -379,20 +389,30 @@ class LPDDR5X : public IDRAM, public Implementation {
        * 틀리므로 **거부하는 것이 정직하다.**
        *******************************************************************/
       const int n_row = m_organization.count[m_levels["row"]];
+      m_addressable_rows = n_row;
       if (n_row <= 0 || (n_row & (n_row - 1)) != 0) {
         int addressable = 1;
         while ((addressable << 1) <= n_row) addressable <<= 1;
-        throw ConfigurationError(
+        m_addressable_rows = addressable;
+        // 기본은 **경고**다. hard error 로 거부하면 3/6/12/24 Gb 와 socamm2 preset 이
+        // 통째로 사용 불가가 되는데, 실제로 틀리는 것은 **주소 공간 크기 하나뿐**이다 —
+        // refresh 는 density 에서 오므로 count[row] 와 무관하고, 현재 트레이스(수 MB)는
+        // wrap 을 일으키지 않는다. 대용량 워킹셋(P5/P6)에서 발동하는 잠재 위험이므로
+        // 보이게 만들되 막지는 않는다. 엄격 모드는 org.strict_capacity: true.
+        const bool strict = param_group("org").param<bool>("strict_capacity").default_val(false);
+        auto msg = fmt::format(
             "{}: row count {} is not a power of two. The linear address mapper allocates "
-            "calc_log2(rows) = {} bits, so only {} rows ({:.1f} %) would be addressable and "
-            "the rest silently dropped - giving a hybrid that matches no real device "
-            "({} Mb refresh timings over a {} Mb address space).\n"
-            "  JEDEC expresses non-binary densities as an address hole (e.g. 12 Gb is "
-            "R[15:0] with R14 = 0 when R15 = 1), which a binary mapper cannot represent. "
-            "Use a power-of-two density, or model the hole explicitly.",
-            get_name(), n_row, __builtin_ctz(addressable), addressable,
-            100.0 * addressable / n_row, m_organization.density,
-            (long)m_organization.density * addressable / n_row);
+            "calc_log2(rows) = {} bits, so row indices fold modulo {} and only {} rows "
+            "({:.1f} %) are addressable ({} Mb of the declared {} Mb). "
+            "Refresh is unaffected (it derives from density, not row count). "
+            "JEDEC expresses non-binary densities as an address hole (12 Gb is R[15:0] "
+            "with R14 = 0 when R15 = 1), which a binary mapper cannot represent. "
+            "Set org.strict_capacity: true to make this an error.",
+            get_name(), n_row, __builtin_ctz(addressable), addressable, addressable,
+            100.0 * addressable / n_row,
+            (long)m_organization.density * addressable / n_row, m_organization.density);
+        if (strict) throw ConfigurationError("{}", msg);
+        m_logger->warn("{}", msg);
       }
 
       // [P2/D-10b] rank 상한은 4 다. JESD328 SOCAMM2 Raw Card A Annex 가
@@ -635,8 +655,25 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   사이클 수가 자동으로 따라간다 — preset 이 tCK 와 desync 될 수 없다.
        *********************************************************************/
       for (const auto& [name, ac] : core_ac_ns) {
+        if (name == "nRD2PRE") { m_rd2pre_ns = ac.ns; continue; }   // 파생 입력 — 직접 등록 안 함
         m_timing_vals(name) = std::max<int>(JEDEC_rounding(ac.ns, tCK_ps), ac.nck_floor);
       }
+
+      /**********************************************************************
+       * [CODE-05] nRBTP 를 **파생**한다. 이전에는 CSV 에 5.00 ns 상수로 박혀 있었는데
+       *   그 값은 `7.5 - 2 x 1.25` 로 **tCK=1250 ps 와 ratio=4 가 박제**된 것이었다.
+       *   실측 합성 RD->PRE: 9600@4:1 6.664 ns (-11.1%), 3200@2:1 10.000 ns (+33%),
+       *   3000@2:1 10.664 ns (+42%) — 전부 JEDEC 7.5 ns 에서 벗어난다.
+       *
+       *   JEDEC 표 역공학 (5/5 정확 일치):  nRBTP = RU(7.5ns / tCK) - BL/n_min
+       *     5500->4 · 6000->4 · 6400->4 · 7500->6 · 8533->6
+       *   그리고 T225 의 2:1 두 행 모두 nRBTP=2 = ceil(7.5/1.25) - 4 로 동일 공식 성립.
+       *   즉 빼는 "2" 는 상수가 아니라 **4:1 에서의 nBL_min** 이었다.
+       *********************************************************************/
+      m_timing_vals("nRBTP") = std::max<int>(
+          (int)JEDEC_rounding(m_rd2pre_ns, tCK_ps) - m_timing_vals("nBL_min"), 2);
+
+
 
       /**********************************************************************
        * [P1-15] RL / WL 은 ns 파생이 아니라 speed bin 표에서 직접 온다 [DS] T225/T229
@@ -811,6 +848,9 @@ class LPDDR5X : public IDRAM, public Implementation {
         register_stat(m_timing_vals(i)).name("timing_{}", std::string(m_timings(i)));
       }
       register_stat(m_est_speed_bin_i).name("est_speed_bin");
+      register_stat(m_addressable_rows).name("addressable_rows");
+      register_stat(m_declared_rows).name("declared_rows");
+      m_declared_rows = m_organization.count[m_levels["row"]];
       m_est_speed_bin_i = m_est_speed_bin ? 1 : 0;
 
       // Populate the timing constraints
@@ -838,8 +878,17 @@ class LPDDR5X : public IDRAM, public Implementation {
           ///   실제 LPDDR5 는 rank1 의 WCK2CK sync 를 rank0 버스트 완료 후에야 시작할 수
           ///   있어 (tWCKPST + tWCKPRE) 훨씬 큰 갭이 생긴다 [DS] §7.2.1.6.
           ///   WS_FAST + WCK Always On 가정이 아니면 낙관적 — P6 에서 다룰 것.
-          {.level = "rank", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A", "WR16", "WR16A"}, .latency = V("nBL_min") + V("nCS"), .is_sibling = true},
-          {.level = "rank", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCL")  + V("nBL_min") + V("nCS") - V("nCWL"), .is_sibling = true},
+          /// [CODE-03] **방향이 뒤바뀌어 있었다** (upstream DDR3/DDR4/DDR5/LPDDR5 공통 상속 결함).
+          ///   RD@t 는 DQ 를 [t+RL, t+RL+BL/n) 에, WR@t' 는 [t'+WL, t'+WL+BL/n) 에 점유한다.
+          ///   -> RD 뒤 WR 은 읽기 데이터가 비워질 때까지 기다려야 하므로 RL 항이 붙고,
+          ///      WR 뒤 RD 는 통상 음수(=버스 점유 하한으로 클램프)다. 이전 코드는 반대였다.
+          ///   실측: write 30% 워크로드 18,761 전송 중 **DQ 겹침 660건(3.5%)**, 수정 후 0건.
+          ///   ⚠ WR->WR sibling 은 **추가하지 않는다** — cross-rank write 는 드라이버가
+          ///     계속 컨트롤러이므로 tRTRS 의 물리적 근거가 없고, channel 레벨 nBL_min 이
+          ///     이미 버스 점유를 강제한다.
+          {.level = "rank", .preceding = {"RD16", "RD16A"}, .following = {"RD16", "RD16A"}, .latency = V("nBL_min") + V("nCS"), .is_sibling = true},
+          {.level = "rank", .preceding = {"RD16", "RD16A"}, .following = {"WR16", "WR16A"}, .latency = V("nCL") + V("nBL_min") + V("nCS") - V("nCWL"), .is_sibling = true},
+          {.level = "rank", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = std::max(V("nBL_min") + V("nCS"), V("nCWL") + V("nBL_min") + V("nCS") - V("nCL")), .is_sibling = true},
           /// CAS <-> PREA
           ///   RD -> PRE = BL/n_min + RU(tRBTP/tCK)  [DS] T221/T340/§7.4.4
           ///   (tRBTP 는 READ *burst end* 기준이므로 BL/n_min 을 더해야 한다)
@@ -899,9 +948,16 @@ class LPDDR5X : public IDRAM, public Implementation {
 
           /*** Bank ***/
           {.level = "bank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRC")},
-          {.level = "bank", .preceding = {"ACT-1"}, .following = {"RD16", "RD16A", "WR16", "WR16A"}, .latency = V("nRCD")},
-          // [P3] LPDDR5X 는 ACT-2 -> WR 을 별도로 규정한다 (max(8ns, 2nCK)) — [DS] T396.
-          //   tRCD(ACT-1 기준)와 **병행** 적용된다. 둘 중 늦은 쪽이 지배.
+          /// [CORE-03] 이전에는 ACT-1 -> {RD,WR} 에 nRCD(18ns)를 함께 걸어 nRCDW(8ns,
+          ///   ACT-2 기준)가 max 규칙상 **항상 사장**되었다. 실측: nRCDW 제약을 통째로
+          ///   삭제해도 5개 워크로드 사이클이 완전 동일.
+          ///   해석적으로도 nRCDW 가 지배하려면 ACT-1->ACT-2 간격 > nRCD - nRCDW (=8~12)
+          ///   여야 하는데 그 법적 상한이 nAAD=8 이라 **원리적으로 발동 불가**였다.
+          ///   -> RD 경로는 ACT-1 기준 nRCD, WR 경로는 ACT-2 기준 nRCDW 로 분리한다.
+          ///   ⚠ nRCDW 는 `[DS?]` 다 — T396 NOTE 1/2 원문을 외부 독립 검증하지 못했다.
+          ///     sweep 8~18 ns 로 두었고, 18 로 sweep 하면 이전(보수적) 해석이 복원된다.
+          ///   TODO: MWR(masked write) 구현 시 nRCD 쪽(18ns)에 붙일 것 — [DS] T396 NOTE 2
+          {.level = "bank", .preceding = {"ACT-1"}, .following = {"RD16", "RD16A"}, .latency = V("nRCD")},
           {.level = "bank", .preceding = {"ACT-2"}, .following = {"WR16", "WR16A"}, .latency = V("nRCDW")},
           {.level = "bank", .preceding = {"ACT-1"}, .following = {"PRE"}, .latency = V("nRAS")},
           {.level = "bank", .preceding = {"PRE"}, .following = {"ACT-1"}, .latency = V("nRPpb")},
@@ -1088,7 +1144,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
       if (m_timing_vals("nCL") + nBL_min + m_timing_vals("nCS") < m_timing_vals("nCWL")) {
         throw ConfigurationError(
-            "{} [I3]: sibling-rank WR->RD latency would be negative "
+            "{} [I3]: sibling-rank RD->WR latency would be negative "
             "(nCL {} + nBL_min {} + nCS {} < nCWL {})",
             get_name(), m_timing_vals("nCL"), nBL_min, m_timing_vals("nCS"),
             m_timing_vals("nCWL"));
@@ -1111,8 +1167,35 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   이는 JEDEC 의 반올림 규약(클럭 공차 흡수)이므로 위반이 아니다.
       //   그래도 2배 오차 같은 실제 결함은 그대로 잡힌다.
       const double jedec_slack_ns = 0.026 * tCK_ps / 1000.0;
+
+      /********************************************************************
+       * [CODE-05] I3c — **합성 제약**의 절대 시간 하한.
+       *   I3b 는 core_ac_ns 를 leaf 단위로만 순회하므로 `nBL_min + nRBTP` 같은
+       *   합성식은 원리적으로 보지 못한다. 실제로 nRBTP 를 상수로 박아 두었을 때
+       *   9600@4:1 의 RD->PRE 가 6.664 ns (JEDEC 7.5 대비 -11.1%) 였는데
+       *   어떤 불변식도 이를 잡지 못했다.
+       *******************************************************************/
+      {
+        struct Composite { const char* name; int cycles; float min_ns; };
+        const Composite comps[] = {
+          {"RD->PRE", m_timing_vals("nBL_min") + m_timing_vals("nRBTP"), m_rd2pre_ns},
+          {"WR->PRE", m_timing_vals("nCWL") + m_timing_vals("nBL_min") + 1
+                      + m_timing_vals("nWR"), 34.0f},
+        };
+        for (const auto& c : comps) {
+          const double ns = c.cycles * tCK_ps / 1000.0;
+          if (ns < c.min_ns - jedec_slack_ns) {
+            throw ConfigurationError(
+                "{} [I3c] composite constraint '{}' = {} cycles x {} ps = {:.3f} ns "
+                "< JEDEC {:.3f} ns. A leaf-only floor check (I3b) cannot see this — "
+                "the violation lives in the sum, not in any single parameter.",
+                get_name(), c.name, c.cycles, tCK_ps, ns, c.min_ns);
+          }
+        }
+      }
       for (const auto& [name, ac] : core_ac_ns) {
         if (ac.ns <= 0.0f) continue;                       // nCK 하한만 있는 항목
+        if (name == "nRD2PRE") continue;                   // 파생 입력 — I3c 가 합성식으로 검사
         const double actual_ns = m_timing_vals(name) * tCK_ps / 1000.0;
         if (actual_ns < ac.ns - jedec_slack_ns) {
           throw ConfigurationError(

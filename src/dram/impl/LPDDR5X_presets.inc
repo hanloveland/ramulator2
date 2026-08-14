@@ -107,8 +107,8 @@ inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
   {"nFAW",     { 15.00f, 0}},         // [DS] JESD209-5C T396 LPDDR5X BG/16B — LPDDR5 는 20.00ns. tFAW = 4 x tRRD 로 의도적 non-binding
   {"nWTRS",    {  6.25f, 4}},         // [DS] JESD209-5C T381
   {"nWTRL",    { 12.00f, 4}},         // [DS] JESD209-5C T381
-  {"nRBTP",    {  5.00f, 0}},         // [DS] JESD209-5C max(7.5ns 2nCK)-2nCK @4:1 — RD->PRE = nBL_min + nRBTP (burst end 기준이므로)
-  {"nRCDW",    {  8.00f, 2}},         // [DS] JESD209-5C T396 LPDDR5X ACT-2 -> WR — ACT-2 기준의 별도 제약. tRCD(ACT-1 기준)와 병행 적용
+  {"nRD2PRE",  {  7.50f, 0}},         // [DS] JESD209-5C T381/T221 — RD 커맨드 기준 PRE 하한. nRBTP 는 RU(7.5ns/tCK)-nBL_min 으로 **파생**한다 — 이전에는 5.00ns 상수로 박혀 있었고 그것은 7.5-2x1.25 로 tCK=1250ps 와 ratio=4 가 박제된 값이었다. JEDEC nRBTP 표 5개 bin(5500->4 6000->4 6400->4 7500->6 8533->6)과 2:1 두 행(=2)을 모두 역산 재현
+  {"nRCDW",    {  8.00f, 2}},         // [DS?] JESD209-5C T396 NOTE 1 (LPDDR5X ACT-2 -> WR) — **ACT-2 기준**. RD 경로는 ACT-1 기준 nRCD(18ns) 유지. T396 NOTE 1/2 원문을 외부 독립 검증하지 못해 [DS?] 로 강등 — sweep 8~18ns 이며 18 로 두면 이전(보수적) 해석이 복원된다
   {"nPPD",     {  0.00f, 2}},         // [DS] JESD209-5C T381 tPPD = 2 nCK — ns 하한 없음
   {"nXP",      {  7.00f, 3}},         // [DS] JESD209-5C max(7ns 3nCK) — power-down exit. P4 의 IDD2P/IDD3P 상태에 필요
   {"nSR",      { 15.00f, 2}},         // [DS] JESD209-5C max(15ns 2nCK) — self-refresh entry. P4 의 IDD6 에 필요
