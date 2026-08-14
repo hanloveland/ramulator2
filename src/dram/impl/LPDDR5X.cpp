@@ -175,6 +175,10 @@ class LPDDR5X : public IDRAM, public Implementation {
     bool   m_voltage_overridden = false;
     bool   m_operating_point_mismatch = false;
     bool   s_refpb_warned = false;
+    // [§5.1-4] per-bank refresh 에너지 항이 이 실행에서 활성화됐는가.
+    //   그 항의 진폭 IDD5pb_burst 는 **한 번도 검증된 적이 없는 [EST]** 다.
+    //   1 이면 그 실행의 refresh 에너지를 결과로 쓸 수 없다.
+    int    s_refpb_energy_unvalidated = 0;
     // [P4-15] IDD max -> typical 스케일. 데이터가 아니라 sweep 축이므로 런타임 파라미터다.
     //   ⚠ **double 이어야 한다.** float 로 두면 0.8f = 0.80000001 이라 P(k) == k*P(1)
     //     선형성 검사가 2.5e-8 만큼 어긋난다 (0.5 / 2.0 은 2의 거듭제곱이라 우연히 통과).
@@ -366,7 +370,12 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
 
     inline static constexpr ImplDef m_cmds_counted = {
-      "ACT", "PRE", "RD", "WR", "REFab", "REFpb", "RFMab", "RFMpb"
+      "ACT", "PRE", "RD", "WR", "REFab", "REFpb", "RFMab", "RFMpb",
+      // [§5.1-10] per-bank refresh 가 **랭크가 IDLE 일 때** 발행된 횟수.
+      //   REFpb 는 랭크 상태를 바꾸지 않으므로 그 창의 배경은 계속 도는데,
+      //   그 요율이 ACTIVE 면 IDD3N, IDLE 이면 IDD2N 이다. 초과분(차분)의 기준선이
+      //   달라지므로 나눠 센다. 자세한 것은 process_rank_energy 참조.
+      "REFpb_idle", "RFMpb_idle"
     };
 
   /************************************************
@@ -656,6 +665,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       const double n_WR    = (double)ps.cmd_counters[m_cmds_counted("WR")];
       const double n_REFpb = (double)ps.cmd_counters[m_cmds_counted("REFpb")];
       const double n_RFMpb = (double)ps.cmd_counters[m_cmds_counted("RFMpb")];
+      const double n_REFpb_idle = (double)ps.cmd_counters[m_cmds_counted("REFpb_idle")];
+      const double n_RFMpb_idle = (double)ps.cmd_counters[m_cmds_counted("RFMpb_idle")];
 
       // [LOW-G] n_ACT 와 n_PRE 는 **하나의 물리적 tRC 이벤트 양쪽**이다. 열린 채로
       //   끝난 bank 수만큼만 차이가 날 수 있다. 둘 중 하나만 잘못 세는 결함
@@ -718,8 +729,16 @@ class LPDDR5X : public IDRAM, public Implementation {
         const double pb_scale = TS("nRFCab") / (8.0 * TS("nRFCpb"));
         const double idd5pb_burst = CE("IDD2N_" + R)
                                   + (CE("IDD5_" + R) - CE("IDD2N_" + R)) * pb_scale;
-        const double d_refpb = delta_val(idd5pb_burst - CE("IDD3N_" + R),
-                                         "IDD5PBburst_" + R, "IDD3N_" + R);
+        //   ⚠ [§5.1-10] **차분의 기준선은 그 창에서 실제로 계상되는 배경**이다.
+        //   REFpb 는 랭크 상태를 바꾸지 않으므로 배경 적분이 계속 도는데, 그 요율이
+        //   ACTIVE 면 IDD3N, IDLE 이면 IDD2N 이다. 한때 무조건 IDD3N 을 뺐는데,
+        //   그러면 idle 중 REFpb 의 초과분을 (IDD3N - IDD2N) 만큼 과소계상한다
+        //   (VDD2H 49.000 -> 42.000 mA = -14%, VDD1 4.078 -> 2.678 = -34%).
+        //   위 진폭 유도가 IDD2N 기준인데 구현이 IDD3N 기준이라 서로 어긋나 있었다.
+        const double d_refpb_act  = delta_val(idd5pb_burst - CE("IDD3N_" + R),
+                                              "IDD5PBburst_" + R, "IDD3N_" + R);
+        const double d_refpb_idle = delta_val(idd5pb_burst - CE("IDD2N_" + R),
+                                              "IDD5PBburst_" + R, "IDD2N_" + R);
 
         // [P4-11] **항별 분해.** 각 항을 따로 유지한다 — 합쳐 놓으면 후처리
         //   (P4-17 열 계산)와 논문 breakdown 그림이 에너지를 재유도해야 하고,
@@ -738,7 +757,11 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   k_cmd=1 이므로 SOCAMM 프리셋(dies=2)에서 REFpb 에너지를 2배 과소계상했다
         //   (P4 마무리 교차검증 §3-1). 오늘은 n_REFpb ≡ 0 이라 증명 가능한 no-op 이고,
         //   그래서 **지금 고치는 것이 가장 싸다** — P5 착지 후에는 재골든이 따른다.
-        const double c_refpb = d_refpb * (n_REFpb * TS("nRFCpb") + n_RFMpb * TS("nRFMpb"));
+        const double c_refpb =
+              d_refpb_act  * ((n_REFpb - n_REFpb_idle) * TS("nRFCpb")
+                            + (n_RFMpb - n_RFMpb_idle) * TS("nRFMpb"))
+            + d_refpb_idle * (n_REFpb_idle * TS("nRFCpb")
+                            + n_RFMpb_idle * TS("nRFMpb"));
         const double cmd = c_act + c_pre + c_rd + c_wr;
 
         // [§2-H] 이 항은 **오늘 도달 불가**다 — `refresh/` 에 PerBankRefresh 구현이 없고
@@ -746,6 +769,11 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   어떤 골든도 잡지 못한다 (9종 중 유일한 미검출). P5 에서 per-bank refresh 가
         //   착지하면 검증된 적 없는 [EST] 진폭이 **조용히** 에너지에 기여하기 시작한다.
         //   그때 소리를 내게 한다.
+        // [§5.1-4] **stat 으로 승격한다.** 경고로만 두면 P5-01 의 스냅샷 갱신이
+        //   그 문구를 골든에 구워 넣어 침묵시킨다 — 경고가 골든의 일부가 되는 순간
+        //   경고이기를 그만둔다. stat 이면 값이 1 인 채로 고정되고, 그것을 0 으로
+        //   되돌리려면 진짜로 검증해야 한다.
+        s_refpb_energy_unvalidated = (n_REFpb > 0 || n_RFMpb > 0) ? 1 : s_refpb_energy_unvalidated;
         if ((n_REFpb > 0 || n_RFMpb > 0) && !s_refpb_warned) {
           s_refpb_warned = true;
           m_logger->warn(
@@ -2240,8 +2268,14 @@ class LPDDR5X : public IDRAM, public Implementation {
       // per-bank refresh: **랭크 상태를 건드리지 않는다.** 대상 bank 쌍만 닫히고
       //   나머지 bank 의 배경 적분은 계속 돈다 -> 에너지는 **차분**으로 계산한다.
       auto ref_pb = [] (Node* n, int cmd, const AddrVec_t&, Clk_t) {
-        n->m_spec->m_power_stats[flat_rank_id(n)]
-            .cmd_counters[m_cmds_counted(cmd == m_commands["REFpb"] ? "REFpb" : "RFMpb")]++;
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        const bool is_ref = (cmd == m_commands["REFpb"]);
+        ps.cmd_counters[m_cmds_counted(is_ref ? "REFpb" : "RFMpb")]++;
+        // [§5.1-10] 이 시점의 랭크 상태가 그 창의 배경 요율을 정한다.
+        //   update_powers 가 update_states 앞에 오지만 REFpb 는 랭크 상태를
+        //   바꾸지 않으므로 여기서 읽는 값이 곧 그 창의 상태다.
+        if (ps.cur_power_state == PowerStats::PowerState::IDLE)
+          ps.cmd_counters[m_cmds_counted(is_ref ? "REFpb_idle" : "RFMpb_idle")]++;
       };
       m_powers[m_levels["rank"]][m_commands["REFpb"]] = ref_pb;
       m_powers[m_levels["rank"]][m_commands["RFMpb"]] = ref_pb;
@@ -2257,6 +2291,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(m_power_anchor_valid).name("power_anchor_valid");
       // [P4-15] max->typical 스케일. 1.0 이 아니면 절대값이 [EST] 다 (V-06 (b)).
       register_stat(m_idd_scale).name("idd_scale_applied");
+      register_stat(s_refpb_energy_unvalidated).name("refpb_energy_unvalidated");
       // [P4-11] 항별 에너지 분해 (nJ). P4-17 열 계산과 논문 breakdown 의 입력.
       register_stat(s_e_background).name("energy_nJ_background");
       register_stat(s_e_refab).name("energy_nJ_refab");
