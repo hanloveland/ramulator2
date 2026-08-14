@@ -78,6 +78,17 @@ int main(int argc, char* argv[]) {
     config = Ramulator::Config::parse_config_file(config_file_path, params);
   }
 
+  // ---------------------------------------------------------------------------
+  // 구성/검증 예외를 잡아 **깔끔하게 종료**한다.
+  //
+  // 왜: 모델이 던지는 예외(window 검증, 사이클 합 불변식, IDD6 외삽 거부 등)는
+  //   전부 "이 구성은 잘못됐다" 는 진단인데, 잡아주는 곳이 없어 std::terminate ->
+  //   SIGABRT 로 죽었다. 그러면 (a) 진단 메시지가 abort 노이즈에 묻히고,
+  //   (b) finalize() 도중에 죽은 경우 frontend 블록만 찍힌 **문법적으로 그럴듯한
+  //   잘린 stats 파일**이 남아 CI 가 "거부" 와 "크래시" 를 구분할 수 없다.
+  //   (P4 교차검증 LOW-L / N)
+  // ---------------------------------------------------------------------------
+  try {
   // Instaniate the frontend of the simulated system, this is one of the top-level objects in Ramulator 2.0.
   // It also recursively instaniate all components in the frontend.
   auto frontend = Ramulator::Factory::create_frontend(config);
@@ -114,6 +125,17 @@ int main(int argc, char* argv[]) {
   // Finalize the simulation. Recursively print all statistics from all components
   frontend->finalize();
   memory_system->finalize();
+
+  }
+  catch (const std::exception& err) {
+    // ⚠ **stderr 로 보낸다.** spdlog 의 기본 싱크는 stdout 이라 spdlog::error 를 쓰면
+    //   진단이 stat 스트림에 섞이고, 거부 사유를 stderr 에서 찾는 도구가 빈 문자열을
+    //   보게 된다 (실제로 I3/I4/I5 불변식이 그렇게 깨졌다).
+    std::cerr << "[ramulator2] error: " << err.what() << "\n\n"
+              << "The configuration was rejected (or an invariant failed). "
+                 "No statistics were produced.\n";
+    return 1;
+  }
 
   return 0;
 }

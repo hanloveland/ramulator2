@@ -48,6 +48,16 @@ class NoRefresh : public IRefreshManager, public Implementation {
     };
 
     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
+      // `setup()` 은 **채널마다** 불린다. `Logging::create_logger` 는 같은 이름을 두 번
+      // 등록하면 spdlog_ex 를 던지므로, 그대로 두면 `org.channel >= 2` 인 모든 실행이
+      // abort 한다 — 전력 앵커 config 4종이 전부 NoRefresh 라 T4-2 를 실제 32채널로
+      // 돌리는 것이 원리적으로 불가능했다 (P4 교차검증 H5).
+      // 이미 있으면 재사용하고, 경고는 **처음 한 번만** 낸다 (32채널에서 32번 반복 금지).
+      auto existing = spdlog::get("Ramulator::NoRefresh");
+      if (existing) {
+        m_logger = existing;
+        return;
+      }
       m_logger = Logging::create_logger("NoRefresh");
       m_logger->warn(
           "Refresh is DISABLED for this run. Results exclude all refresh overhead. "
