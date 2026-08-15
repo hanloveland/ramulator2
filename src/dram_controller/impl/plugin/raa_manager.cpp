@@ -1,0 +1,289 @@
+#include <algorithm>
+#include <vector>
+
+#include "base/base.h"
+#include "dram_controller/controller.h"
+#include "dram_controller/plugin.h"
+
+// params/rfm.csv 에서 생성. `python3 scripts/gen_presets.py` 로 재생성한다.
+#include "RFM_presets.inc"
+
+namespace Ramulator {
+
+/**
+ * @brief   JEDEC RAA (Rolling Accumulated ACT) 기반 RFM 관리자.
+ *
+ * ## 기존 `RFMManager` 와 무엇이 다른가
+ *
+ * upstream `RFMManager` 는 임계 도달 시 **전 카운터를 0 으로 전역 리셋**한다
+ * (`rfm_manager.cpp:109-111`). JEDEC 은 그렇지 않다 — RFM 은 카운터를 **RAADEC
+ * 만큼 감산**하며, 그 차이가 RFM 빈도를 직접 가른다:
+ *
+ *     리셋식  : RFM 1회가 그 시점의 누적을 통째로 없앤다 -> 빈도 과소
+ *     감산식  : 누적이 RAADEC 를 넘는 만큼 남아 다음 RFM 을 앞당긴다
+ *
+ * ## 모델
+ *
+ *     ACT               -> RAA[counter]++
+ *     RAA >= RAAIMT     -> RFM 요구 (우선순위 발행)
+ *     RFM 발행          -> RAA[대상] -= RAADEC   (0 에서 클램프)
+ *     RAA >= RAAMMT     -> ACT hard block  (RAAMMT = RAAIMT x RAAMULT)
+ *
+ * `RAADEC = RAADEC_mult x RAAIMT`. [REF] 는 `RAADEC_mult = 2` 로 적고 JEDEC 통상은
+ * 1 이다 — 그 차이가 RFM 빈도를 2배 가르므로 P5-09 에서 양안 sweep 한다.
+ *
+ * ## 카운터 단위 — 2 bank 당 1개, 전 밀도 공통
+ *
+ * [REF] §2.1 은 8 Gb 만 "2 bank 당 1개" 로 적고 12/16 Gb 는 "미명시" 라 했으나,
+ * MR57 OP[5:4]=00b 가 기본값이고 OP[3:2]=00b 라 1-of-16 설정이 **금지**된다
+ * (ERRATA E-3 부수 정정). 따라서 랭크당 16 bank / 2 = **8 counter**, 전 밀도 공통.
+ * `counter = flat_bank_id / banks_per_counter`.
+ *
+ * ## ⚠ RFMTH 게이트 — 이것이 T3-4 의 실제 내용이다
+ *
+ * [REF] §2.1 은 "8 Gb RAAIMT 48 vs 16 Gb 112 -> 밀도를 올리면 RFM 부담이 **줄어드는**
+ * 비직관적 방향" 이라고 적는다. **그 비교는 2025년 die 와 2022년 die 를 비교한
+ * 인공물이다** (ERRATA E-3). 동일 세대에서는 8 Gb 48 -> 16 Gb 40 으로 평범하게
+ * 오른다.
+ *
+ * 실제 논거는 이것이다:
+ *
+ *     RFMTH = RAAIMT x tRC(abs min)
+ *     tREFIe <= RFMTH  ->  **RFM 자체가 불필요**
+ *
+ * refresh 주기 안에 RAAIMT 개의 ACT 를 물리적으로 넣을 수 없기 때문이다.
+ * 분기점 RAAIMT ~= 65 (tRC 60 ns, tREFI 3.906 us). 즉 세대 차이는 "2.3배 빈도" 가
+ * 아니라 **RFM off <-> on 의 질적 차이**다. 이 플러그인은 그 판정을 stat 으로 낸다.
+ *
+ * ## ⚠ hard block 의 한계 (정직하게)
+ *
+ * `IControllerPlugin::update()` 는 `bool request_found` 를 **값으로** 받고
+ * 컨트롤러는 플러그인 호출 **직후** 커맨드를 발행한다
+ * (`generic_dram_controller.cpp:194-199`). 즉 플러그인은 그 자리에서 ACT 를
+ * 막을 수 없다. 우선순위 RFM 을 넣어 **다음 사이클부터** 막는 것이 한계이고,
+ * 임계를 넘는 그 ACT 하나는 통과한다.
+ *
+ * 그 오차를 숨기지 않고 `raa_overshoot_acts` 로 센다. RAAMMT = 4 x RAAIMT 이므로
+ * 카운터 기준 상대오차는 1/(4 x RAAIMT) ~= 0.5% 다. 정확한 사이클 단위 차단은
+ * 컨트롤러 훅이 필요하며 플러그인 인터페이스 밖이다.
+ */
+class RAAManager : public IControllerPlugin, public Implementation {
+  RAMULATOR_REGISTER_IMPLEMENTATION(IControllerPlugin, RAAManager, "RAAManager",
+      "JEDEC RAA-based RFM manager (decrement-by-RAADEC, 2-bank-per-counter).")
+
+  private:
+    IDRAM* m_dram = nullptr;
+    Clk_t m_clk = 0;
+
+    int m_rank_level = -1, m_bank_level = -1, m_bg_level = -1, m_row_level = -1;
+    int m_num_ranks = -1, m_banks_per_rank = -1;
+
+    int m_RAAIMT = -1, m_RAAMMT = -1, m_RAADEC = -1;
+    int m_banks_per_counter = 2, m_counters_per_rank = 8;
+    std::string m_die;
+    bool m_per_bank_rfm = false;
+    int  m_rfm_req_id = -1;
+
+    std::vector<int> m_raa;          // [rank * counters_per_rank + counter]
+
+    Logger_t m_logger;
+
+    int s_rfm_issued = 0;
+    int s_raa_overshoot_acts = 0;    // RAAMMT 를 넘고도 통과한 ACT (인터페이스 한계)
+    int s_raa_max = 0;               // 관측된 RAA 최대값
+    int s_rfm_send_failed = 0;
+    int s_rfm_required_by_gate = 0;  // RFMTH 게이트 판정: 1 = RFM 필요
+    double s_rfmth_us = 0.0;
+
+  public:
+    void init() override {
+      m_die = param<std::string>("die").default_val(std::string("Y52Q"));
+      // RAADEC 정의 sweep (P5-09). 0 이면 CSV 의 RAADEC_mult 를 쓴다.
+      m_raadec_mult_override = param<int>("raadec_mult").default_val(0);
+      m_per_bank_rfm = param<bool>("per_bank_rfm").default_val(false);
+    };
+
+    void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
+      m_ctrl = cast_parent<IDRAMController>();
+      m_dram = m_ctrl->m_dram;
+
+      auto existing = spdlog::get("Ramulator::RAAManager");
+      m_logger = existing ? existing : Logging::create_logger("RAAManager");
+
+      const char* req = m_per_bank_rfm ? "per-bank-rfm" : "rfm";
+      if (!m_dram->m_requests.contains(req)) {
+        throw ConfigurationError(
+            "RAAManager: this DRAM device does not declare a '{}' request.", req);
+      }
+      m_rfm_req_id = m_dram->m_requests(req);
+
+      m_rank_level = m_dram->m_levels("rank");
+      m_bank_level = m_dram->m_levels("bank");
+      m_bg_level   = m_dram->m_levels("bankgroup");
+      m_row_level  = m_dram->m_levels("row");
+
+      m_num_ranks = m_dram->get_level_size("rank");
+      const int bg = m_dram->get_level_size("bankgroup");
+      const int bk = m_dram->get_level_size("bank");
+      m_banks_per_rank = (bg > 0 ? bg * bk : bk);
+
+      load_rfm_spec();
+
+      m_raa.assign(m_num_ranks * m_counters_per_rank, 0);
+
+      register_stat(s_rfm_issued).name("raa_rfm_issued");
+      register_stat(s_raa_overshoot_acts).name("raa_overshoot_acts");
+      register_stat(s_raa_max).name("raa_max_observed");
+      register_stat(s_rfm_send_failed).name("raa_rfm_send_failed");
+      register_stat(s_rfm_required_by_gate).name("raa_rfm_required_by_gate");
+      register_stat(s_rfmth_us).name("raa_rfmth_us");
+    };
+
+    void update(bool request_found, ReqBuffer::iterator& req_it) override {
+      m_clk++;
+      if (!request_found) return;
+
+      // ACT 만 센다 (row 를 여는 커맨드).
+      auto& meta = m_dram->m_command_meta(req_it->command);
+      auto& scope = m_dram->m_command_scopes(req_it->command);
+      if (!(meta.is_opening && scope == m_row_level)) return;
+
+      const int rank = req_it->addr_vec[m_rank_level];
+      const int idx = rank * m_counters_per_rank + counter_of(req_it->addr_vec);
+      int& raa = m_raa[idx];
+      raa++;
+      s_raa_max = std::max(s_raa_max, raa);
+
+      // ⚠ 이 ACT 는 **이미 통과했다** — 플러그인은 컨트롤러가 발행하기 직전에
+      //   불리고 request_found 를 값으로 받는다. 임계를 넘은 채 통과한 것을 센다.
+      if (raa > m_RAAMMT) s_raa_overshoot_acts++;
+
+      // ⚠ "RFM 이 이미 요청됐는가" 플래그는 **두지 않는다.** 아래에서 발행 성공 시
+      //   즉시 감산하므로 카운터가 RAAIMT 아래로 떨어지고, 그것이 곧 중복 방지다.
+      //   한때 그런 플래그를 뒀는데 설정 직후 decrement 가 지워 죽은 코드였다.
+      if (raa < m_RAAIMT) return;
+
+      // RFM 을 우선순위로 넣는다. 다음 사이클부터 이 bank 의 ACT 가 밀린다.
+      //
+      // ⚠ **row / column 을 반드시 지운다.** ACT 요청의 주소를 그대로 물려주면
+      //   preq 기계가 그 row 를 여는 커맨드를 요구할 수 있고, 그 ACT 가 다시
+      //   카운터를 올려 순환한다 — 실측으로 시뮬레이션이 진행하지 않았다(hang).
+      //   RFM 은 row 를 지정하지 않는 유지보수 커맨드다.
+      std::vector<int> addr = req_it->addr_vec;
+      if (m_row_level >= 0) addr[m_row_level] = -1;
+      const int col_level = m_dram->m_levels("column");
+      if (col_level >= 0 && col_level < (int)addr.size()) addr[col_level] = -1;
+      if (!m_per_bank_rfm) {
+        // RFMab — 랭크 전체. bank 좌표도 지운다.
+        if (m_bg_level >= 0) addr[m_bg_level] = -1;
+        addr[m_bank_level] = -1;
+      }
+      Request rfm(addr, m_rfm_req_id);
+      if (m_ctrl->priority_send(rfm)) {
+        s_rfm_issued++;
+        // ⚠ **발행 시점에 감산한다** — 실제 RFM 이 나가는 시점이 아니라.
+        //   플러그인은 우선순위 버퍼의 소진을 관측할 수 없다. 그 사이의 지연 동안
+        //   카운터가 낮게 유지되므로 중복 RFM 이 안 나가고, 이것이 의도한 동작이다.
+        //   비용: 카운터가 refresh 보다 조금 먼저 내려간다 (우선순위 버퍼 지연만큼).
+        decrement(rank, idx);
+      } else {
+        s_rfm_send_failed++;
+      }
+    };
+
+  private:
+    int m_raadec_mult_override = 0;
+
+    int counter_of(const AddrVec_t& addr) const {
+      const int bg = (m_bg_level >= 0 && addr[m_bg_level] >= 0) ? addr[m_bg_level] : 0;
+      const int bk = std::max(0, addr[m_bank_level]);
+      const int per_bg = m_dram->get_level_size("bank");
+      const int flat = (m_bg_level >= 0) ? bg * per_bg + bk : bk;
+      return flat / m_banks_per_counter;
+    }
+
+    /** RFM 이 실제로 발행되면 카운터를 **감산**한다 (리셋이 아니다). */
+    void decrement(int rank, int idx) {
+      if (m_per_bank_rfm) {
+        m_raa[idx] = std::max(0, m_raa[idx] - m_RAADEC);
+        return;
+      }
+      // RFMab 은 랭크 전체를 새로 고치므로 그 랭크의 **모든** 카운터를 감산한다.
+      for (int c = 0; c < m_counters_per_rank; c++) {
+        const int i = rank * m_counters_per_rank + c;
+        m_raa[i] = std::max(0, m_raa[i] - m_RAADEC);
+      }
+    }
+
+    void load_rfm_spec() {
+      auto found = rfm_presets.find(m_die);
+      if (found == rfm_presets.end()) {
+        std::string avail;
+        for (const auto& [k, v] : rfm_presets)
+          avail += (avail.empty() ? "" : ", ") + k + "(" + v.doc_rev + ")";
+        throw ConfigurationError(
+            "RAAManager: unknown die '{}'. Available: {}. ⚠ RAAIMT is indexed by "
+            "**die revision, not density** (ERRATA E-3) - the [REF] '8 Gb 48 vs 16 Gb 112' "
+            "comparison mixes a 2025 die with 2022 dies. Within one generation it goes "
+            "8 Gb 48 -> 12/16 Gb 40, which is monotone and unremarkable.",
+            m_die, avail);
+      }
+      const RfmSpec& sp = found->second;
+      m_RAAIMT = sp.RAAIMT;
+      m_RAAMMT = sp.RAAIMT * sp.RAAMULT;
+      const int mult = m_raadec_mult_override > 0 ? m_raadec_mult_override : sp.RAADEC_mult;
+      m_RAADEC = sp.RAAIMT * mult;
+      m_banks_per_counter = sp.banks_per_counter;
+      m_counters_per_rank = sp.counters_per_rank;
+
+      // ⚠ **die 와 config 의 밀도가 맞는지 대조한다.** M5 가 IDD 세트에서 배운 것과
+      //   같은 실수를 여기서 반복하지 않는다 — RAAIMT 은 die 속성이고 밀도가 아니지만,
+      //   그 die 를 다른 밀도 config 에 물리면 refresh 타이밍과 어긋난다.
+      const int cfg_density = m_dram->m_organization.density;
+      if (sp.density_Mb != cfg_density) {
+        m_logger->warn(
+            "RAAManager: die '{}' is a {} Mb part ({}) but this configuration is {} Mb. "
+            "RAAIMT follows die revision, not density (E-3), so the counter threshold is "
+            "still meaningful - but refresh timing comes from the configured density and "
+            "the two no longer describe the same part. Label results [EST].",
+            m_die, sp.density_Mb, sp.doc_rev, cfg_density);
+      }
+
+      if (m_counters_per_rank * m_banks_per_counter != m_banks_per_rank) {
+        throw ConfigurationError(
+            "RAAManager: die '{}' declares {} counters x {} banks = {}, but this "
+            "configuration has {} banks per rank.", m_die, m_counters_per_rank,
+            m_banks_per_counter, m_counters_per_rank * m_banks_per_counter,
+            m_banks_per_rank);
+      }
+
+      // --- RFMTH 게이트 (E-3). T3-4 의 실제 내용이다. ---
+      const double tCK_ns = m_dram->m_timing_vals("tCK_ps") / 1000.0;
+      const double tRC_ns = (m_dram->m_timing_vals("nRAS")
+                           + m_dram->m_timing_vals("nRPpb")) * tCK_ns;
+      s_rfmth_us = m_RAAIMT * tRC_ns / 1000.0;
+      const double tREFI_us = m_dram->m_timing_vals("nREFI") * tCK_ns / 1000.0;
+      s_rfm_required_by_gate = (tREFI_us > s_rfmth_us) ? 1 : 0;
+
+      m_logger->info(
+          "die {} : RAAIMT {} / RAAMMT {} / RAADEC {} (mult {}) / {} counters x {} banks. "
+          "RFMTH = RAAIMT x tRC = {} x {:.1f} ns = {:.3f} us  vs  tREFI {:.3f} us  ->  "
+          "RFM {}.",
+          m_die, m_RAAIMT, m_RAAMMT, m_RAADEC, mult, m_counters_per_rank,
+          m_banks_per_counter, m_RAAIMT, tRC_ns, s_rfmth_us, tREFI_us,
+          s_rfm_required_by_gate ? "REQUIRED" : "**NOT REQUIRED** (E-3 gate)");
+
+      if (!s_rfm_required_by_gate) {
+        m_logger->warn(
+            "die {}: tREFI ({:.3f} us) <= RFMTH ({:.3f} us), so RFM is **not required** - "
+            "the refresh window physically cannot hold {} activates. This plugin will "
+            "still count and issue, which is useful for measuring what RFM would cost, "
+            "but a real part with this die revision would not need it. That off/on "
+            "distinction - not a '2.3x frequency' difference - is what separates the "
+            "2022 and 2025 die generations (ERRATA E-3).",
+            m_die, tREFI_us, s_rfmth_us, m_RAAIMT);
+      }
+    }
+};
+
+}       // namespace Ramulator

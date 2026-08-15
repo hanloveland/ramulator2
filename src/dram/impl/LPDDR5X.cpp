@@ -2023,18 +2023,36 @@ class LPDDR5X : public IDRAM, public Implementation {
         const int tgt_flat = (tgt_bg >= 0 && tgt_bank >= 0)
                            ? tgt_bg * n_bank_per_bg + tgt_bank : -1;
 
+        // ⚠ **preq 는 커맨드만 반환하고 주소는 못 정한다.** 컨트롤러는 반환된 커맨드를
+        //   *요청의* addr_vec 으로 발행한다. 그래서 "짝 bank 가 열렸으니 PRE" 를
+        //   반환하면 컨트롤러는 **주소가 가리키는 bank** 를 닫고, 짝은 그대로 남아
+        //   preq 가 다시 PRE 를 반환한다 — **라이브락**이다.
+        //   실측: RAA 매니저가 구체 주소로 RFMpb 를 보내자 시뮬레이션이 진행하지 않았다.
+        //
+        //   그래서 두 경우를 나눈다:
+        //     (a) 주소가 가리키는 bank 가 열렸다      -> PRE   (그 bank 를 닫는다. 종료함)
+        //     (b) **짝** bank 만 열렸다               -> PREA  (rank 전체. 과하지만 종료함)
+        //   (b) 가 과한 것은 사실이나, per-bank refresh 의 지연 이점을 그만큼 잃는다는
+        //   뜻이므로 **모델의 보수적 한계로 기록**한다. 정확히 짝만 닫으려면 preq 가
+        //   주소를 반환할 수 있어야 하고, 그것은 프레임워크 변경이다.
+        bool pair_open_elsewhere = false;
         for (auto bg : node->m_child_nodes) {
           for (auto bank : bg->m_child_nodes) {
             const int flat = bg->m_node_id * n_bank_per_bg + bank->m_node_id;
-            // REFpb 는 bank 쌍 연산이므로 짝(flat/2 동일)까지 포함해 검사한다.
             if (tgt_flat >= 0 && (flat / 2) != (tgt_flat / 2)) {
               continue;
             }
-            if (bank->m_state == m_states["Opened"] ||
-                bank->m_state == m_states["Pre-Opened"]) {
-              return m_commands["PRE"];
+            const bool open = (bank->m_state == m_states["Opened"] ||
+                               bank->m_state == m_states["Pre-Opened"]);
+            if (!open) continue;
+            if (tgt_flat < 0 || flat == tgt_flat) {
+              return m_commands["PRE"];       // (a) 주소가 그 bank 를 가리킨다
             }
+            pair_open_elsewhere = true;       // (b) 짝만 열렸다
           }
+        }
+        if (pair_open_elsewhere) {
+          return m_commands["PREA"];
         }
         return cmd;
       };

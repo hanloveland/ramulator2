@@ -24,9 +24,11 @@ target_sources(
   impl/refresh/all_bank_refresh.cpp
   impl/refresh/no_refresh.cpp
   impl/refresh/per_bank_probe.cpp
+  impl/refresh/per_bank_refresh.cpp
   
   impl/rowpolicy/basic_rowpolicies.cpp
 
+  impl/plugin/raa_manager.cpp
   impl/plugin/trace_recorder.cpp
   impl/plugin/cmd_counter.cpp
   impl/plugin/para.cpp
