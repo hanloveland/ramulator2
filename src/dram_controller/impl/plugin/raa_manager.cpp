@@ -104,6 +104,11 @@ class RAAManager : public IControllerPlugin, public Implementation {
     int s_rfm_send_failed = 0;
     int s_ref_decrements = 0;      // REF/RFM 이 RAA 를 감산한 횟수
     int s_die_supports_arfm = 0;   // 이 die 가 ARFM 지원 부품인가 (ARFM 은 미모델링)
+    // [V-10] 이 플러그인이 **센 activate 수**. 전력 모델의 n_ACT 와 같아야 한다 —
+    //   같은 물리 사건을 두 subsystem 이 독립적으로 세는 것이므로.
+    //   한때 이 값이 정확히 2배였다 (ACT-1/ACT-2 를 둘 다 셈). 그때 이 stat 이
+    //   있었다면 즉시 드러났다.
+    long long s_raa_activates = 0;
     int s_rfm_required_by_gate = 0;  // RFMTH 게이트 판정: 1 = RFM 필요
     double s_rfmth_us = 0.0;
 
@@ -156,6 +161,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
       register_stat(s_rfm_send_failed).name("raa_rfm_send_failed");
       register_stat(s_ref_decrements).name("raa_ref_decrements");
       register_stat(s_die_supports_arfm).name("raa_die_supports_arfm");
+      register_stat(s_raa_activates).name("raa_activates_counted");
       register_stat(s_rfm_required_by_gate).name("raa_rfm_required_by_gate");
       register_stat(s_rfmth_us).name("raa_rfmth_us");
     };
@@ -213,6 +219,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
       const int idx = rank * m_counters_per_rank + c;
       int& raa = m_raa[idx];
       raa++;
+      s_raa_activates++;
       s_raa_max = std::max(s_raa_max, raa);
 
       // ⚠ 이 ACT 는 **이미 통과했다** — 플러그인은 컨트롤러가 발행하기 직전에
