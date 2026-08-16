@@ -137,6 +137,20 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
             m_nrefi_pb, m_dram->m_timing_vals("nREFI"), m_num_pairs, derived);
       }
 
+      // [PBR-4] tREFIpb 가 tPBR2PBR 보다 짧으면 REFpb 가 **자기 제약에 막힌다** —
+      //   주기마다 발행하려 해도 직전 REFpb 의 tPBR2PBR 이 안 지나 계속 밀린다.
+      //   현재 조합(8533/8Gb)은 521 vs 96 으로 여유가 있으나, 저밀도·다른 rate·
+      //   16B mode 에서 뒤집힐 수 있다. **조용히 밀리게 두지 않는다.**
+      const int npbr2pbr = m_dram->m_timing_vals("nPBR2PBR");
+      if (npbr2pbr > 0 && m_nrefi_pb <= npbr2pbr) {
+        throw ConfigurationError(
+            "PerBankRefresh: tREFIpb = {} CK is not longer than tPBR2PBR = {} CK. "
+            "Each REFpb would be blocked by its own predecessor, so refresh would fall "
+            "behind silently and the results would understate refresh overhead. "
+            "This configuration cannot sustain per-bank refresh at tREFI/{}.",
+            m_nrefi_pb, npbr2pbr, m_num_pairs);
+      }
+
       m_target.assign(m_num_ranks, 0);
       m_debt.assign(m_num_ranks, 0);
       m_next = m_nrefi_pb;

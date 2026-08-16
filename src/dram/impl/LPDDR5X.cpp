@@ -727,6 +727,11 @@ class LPDDR5X : public IDRAM, public Implementation {
             + CE("IDD6_"  + R) * (double)ps.self_refresh_cycles;
 
         // refresh 는 **모든 die** 를 새로 고쳐야 하므로 die 수에 비례한다.
+        //   ⚠ `refreshing_cycles` 는 **REFab 과 RFMab 을 함께** 누적한다
+        //   (`ref_ab` 람다가 둘 다에 등록돼 있다). 즉 stat 이름 `energy_nJ_refab` 은
+        //   실제로는 "all-bank 유지보수(REF+RFM) 에너지" 다 — 이름과 내용이 다르다
+        //   (P5 교차검증 P5-PWR-06). RFM 이 켜진 실행에서 그 stat 을 "refresh 에너지"
+        //   로 읽으면 안 된다. `n_REFab_rank*` / `n_RFMab_rank*` 로 분리해 볼 것.
         //   ⚠ 이 항은 REFab 과 **RFMab 을 같은 진폭(IDD5)으로** 적분한다.
         //   RFMab 은 RFMManager 플러그인으로 **오늘 도달 가능**한데,
         //   `params/idd.csv` 에 RFM 전용 전류 행이 없어 IDD5 를 빌려 쓴다 —
