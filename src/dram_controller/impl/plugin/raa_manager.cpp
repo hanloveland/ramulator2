@@ -83,6 +83,8 @@ class RAAManager : public IControllerPlugin, public Implementation {
     std::string m_die;
     bool m_per_bank_rfm = false;
     int  m_rfm_req_id = -1;
+    int  m_cmd_act1 = -1, m_cmd_refab = -1, m_cmd_refpb = -1;
+    int  m_cmd_rfmab = -1, m_cmd_rfmpb = -1;
 
     std::vector<int> m_raa;          // [rank * counters_per_rank + counter]
 
@@ -92,6 +94,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
     int s_raa_overshoot_acts = 0;    // RAAMMT 를 넘고도 통과한 ACT (인터페이스 한계)
     int s_raa_max = 0;               // 관측된 RAA 최대값
     int s_rfm_send_failed = 0;
+    int s_ref_decrements = 0;      // REF/RFM 이 RAA 를 감산한 횟수
     int s_rfm_required_by_gate = 0;  // RFMTH 게이트 판정: 1 = RFM 필요
     double s_rfmth_us = 0.0;
 
@@ -122,6 +125,13 @@ class RAAManager : public IControllerPlugin, public Implementation {
       m_bg_level   = m_dram->m_levels("bankgroup");
       m_row_level  = m_dram->m_levels("row");
 
+      // ⚠ 커맨드 id 를 이름으로 잡는다. meta 필터는 2단 ACT 를 구분하지 못한다.
+      m_cmd_act1  = m_dram->m_commands("ACT-1");
+      m_cmd_refab = m_dram->m_commands("REFab");
+      m_cmd_refpb = m_dram->m_commands("REFpb");
+      m_cmd_rfmab = m_dram->m_commands("RFMab");
+      m_cmd_rfmpb = m_dram->m_commands("RFMpb");
+
       m_num_ranks = m_dram->get_level_size("rank");
       const int bg = m_dram->get_level_size("bankgroup");
       const int bk = m_dram->get_level_size("bank");
@@ -135,6 +145,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
       register_stat(s_raa_overshoot_acts).name("raa_overshoot_acts");
       register_stat(s_raa_max).name("raa_max_observed");
       register_stat(s_rfm_send_failed).name("raa_rfm_send_failed");
+      register_stat(s_ref_decrements).name("raa_ref_decrements");
       register_stat(s_rfm_required_by_gate).name("raa_rfm_required_by_gate");
       register_stat(s_rfmth_us).name("raa_rfmth_us");
     };
@@ -143,10 +154,39 @@ class RAAManager : public IControllerPlugin, public Implementation {
       m_clk++;
       if (!request_found) return;
 
-      // ACT 만 센다 (row 를 여는 커맨드).
-      auto& meta = m_dram->m_command_meta(req_it->command);
-      auto& scope = m_dram->m_command_scopes(req_it->command);
-      if (!(meta.is_opening && scope == m_row_level)) return;
+      // --- REF 도 RAA 를 감산한다 (CRITICAL #2) ---
+      //   JEDEC RAA 는 ACT 로 누적되고 **REF 와 RFM 양쪽에서** 감산된다.
+      //   REF 가 그 row 집합을 새로 고치면 교란 누적이 그만큼 해소되기 때문이다.
+      //   REF 감산이 없으면 RAA 가 refresh 창을 넘어 무한 누적되고, RFM 이
+      //   실제보다 훨씬 자주 발행된다.
+      if (req_it->command == m_cmd_refab || req_it->command == m_cmd_rfmab) {
+        for (int c = 0; c < m_counters_per_rank; c++) {
+          const int i = req_it->addr_vec[m_rank_level] * m_counters_per_rank + c;
+          if (i >= 0 && i < (int)m_raa.size())
+            m_raa[i] = std::max(0, m_raa[i] - m_RAAIMT);
+        }
+        s_ref_decrements++;
+        return;
+      }
+      if (req_it->command == m_cmd_refpb || req_it->command == m_cmd_rfmpb) {
+        const int r0 = req_it->addr_vec[m_rank_level];
+        if (r0 >= 0) {
+          const int i = r0 * m_counters_per_rank + counter_of(req_it->addr_vec);
+          if (i >= 0 && i < (int)m_raa.size())
+            m_raa[i] = std::max(0, m_raa[i] - m_RAAIMT);
+          s_ref_decrements++;
+        }
+        return;
+      }
+
+      // --- ACT 누적 ---
+      // ⚠ **ACT-1 만 센다.** LPDDR5X 는 2단 ACT 이고 `m_command_meta` 는 ACT-1 과
+      //   ACT-2 를 **둘 다** is_opening=true / scope=row 로 선언한다 (LPDDR5X.cpp:250-251).
+      //   `is_opening && scope == row` 로 거르면 한 번의 activation 을 **두 번** 센다 —
+      //   실측으로 RAA 가 79,967 이 아니라 159,934 를 보고 RFM 이 정확히 2배 발행됐다.
+      //   같은 파일의 전력 모델(:2266)이 이 함정을 명시적으로 경고하는데도 여기서
+      //   반복했다 (P5 교차검증 CRITICAL, 5개 축이 독립 지목).
+      if (req_it->command != m_cmd_act1) return;
 
       const int rank = req_it->addr_vec[m_rank_level];
       const int idx = rank * m_counters_per_rank + counter_of(req_it->addr_vec);
@@ -261,16 +301,24 @@ class RAAManager : public IControllerPlugin, public Implementation {
       const double tCK_ns = m_dram->m_timing_vals("tCK_ps") / 1000.0;
       const double tRC_ns = (m_dram->m_timing_vals("nRAS")
                            + m_dram->m_timing_vals("nRPpb")) * tCK_ns;
-      s_rfmth_us = m_RAAIMT * tRC_ns / 1000.0;
+      // ⚠ **카운터 1개가 bank 를 여러 개 덮는다** (LPDDR5X 는 2개, MR57 lock — E-3).
+      //   그러면 그 카운터의 충전율은 1/tRC 가 아니라 banks_per_counter/tRC 다 —
+      //   두 bank 를 번갈아 activate 하면 tRC 하나에 2 증가할 수 있기 때문이다.
+      //   한때 이 계수를 빼먹고 RFMTH = RAAIMT x tRC 로 계산했고, 그 결과
+      //   2022 세대(RAAIMT 112)가 "RFM 불필요" 로 판정돼 T3-4 의 헤드라인이 됐다.
+      //   보정하면 3.416 us < tREFI 3.906 us 라 **그 세대도 RFM 이 필요**하다 —
+      //   결론이 뒤집힌다 (P5 교차검증 CRITICAL).
+      s_rfmth_us = m_RAAIMT * tRC_ns / m_banks_per_counter / 1000.0;
       const double tREFI_us = m_dram->m_timing_vals("nREFI") * tCK_ns / 1000.0;
       s_rfm_required_by_gate = (tREFI_us > s_rfmth_us) ? 1 : 0;
 
       m_logger->info(
           "die {} : RAAIMT {} / RAAMMT {} / RAADEC {} (mult {}) / {} counters x {} banks. "
-          "RFMTH = RAAIMT x tRC = {} x {:.1f} ns = {:.3f} us  vs  tREFI {:.3f} us  ->  "
+          "RFMTH = RAAIMT x tRC / banks_per_counter = {} x {:.1f} ns / {} = {:.3f} us  "
+          "vs  tREFI {:.3f} us  ->  "
           "RFM {}.",
           m_die, m_RAAIMT, m_RAAMMT, m_RAADEC, mult, m_counters_per_rank,
-          m_banks_per_counter, m_RAAIMT, tRC_ns, s_rfmth_us, tREFI_us,
+          m_banks_per_counter, m_RAAIMT, tRC_ns, m_banks_per_counter, s_rfmth_us, tREFI_us,
           s_rfm_required_by_gate ? "REQUIRED" : "**NOT REQUIRED** (E-3 gate)");
 
       if (!s_rfm_required_by_gate) {

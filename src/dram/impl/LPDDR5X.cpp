@@ -747,16 +747,21 @@ class LPDDR5X : public IDRAM, public Implementation {
         const double pb_scale = TS("nRFCab") / (8.0 * TS("nRFCpb"));
         const double idd5pb_burst = CE("IDD2N_" + R)
                                   + (CE("IDD5_" + R) - CE("IDD2N_" + R)) * pb_scale;
-        //   ⚠ [§5.1-10] **차분의 기준선은 그 창에서 실제로 계상되는 배경**이다.
-        //   REFpb 는 랭크 상태를 바꾸지 않으므로 배경 적분이 계속 도는데, 그 요율이
-        //   ACTIVE 면 IDD3N, IDLE 이면 IDD2N 이다. 한때 무조건 IDD3N 을 뺐는데,
-        //   그러면 idle 중 REFpb 의 초과분을 (IDD3N - IDD2N) 만큼 과소계상한다
-        //   (VDD2H 49.000 -> 42.000 mA = -14%, VDD1 4.078 -> 2.678 = -34%).
-        //   위 진폭 유도가 IDD2N 기준인데 구현이 IDD3N 기준이라 서로 어긋나 있었다.
-        const double d_refpb_act  = delta_val(idd5pb_burst - CE("IDD3N_" + R),
-                                              "IDD5PBburst_" + R, "IDD3N_" + R);
-        const double d_refpb_idle = delta_val(idd5pb_burst - CE("IDD2N_" + R),
-                                              "IDD5PBburst_" + R, "IDD2N_" + R);
+        //   ⚠ **기준선은 상태와 무관하게 IDD2N 이다.**
+        //   진폭 유도가 IDD2N 기준이고(`idd5pb_burst = IDD2N + ...`), refresh 회로의
+        //   증분 소비는 나머지 bank 가 active 인지 idle 인지에 의존하지 않는다.
+        //   ACTIVE 구간에서는 배경이 이미 IDD3N 으로 계상되고 그 위에 refresh 증분이
+        //   얹히는 것이므로, IDD3N 을 한 번 더 빼면 **이중 감산**이다.
+        //
+        //   이력 (P5 교차검증 R1): 원래 무조건 IDD3N 을 뺐다 -> 3차 검증에서
+        //   "상태별 기준선" 으로 갈랐다 -> **그 active 분기가 여전히 틀렸다.**
+        //   전하 보존으로 검산: AllBank 의 REFab 1회 초과분/8 = 3.2333 nJ.
+        //     idle 분기(IDD2N 기준)  3.2478 nJ  (+0.45%)  <- 보존됨
+        //     act  분기(IDD3N 기준)  2.0628 nJ  (-36.20%) <- 깨짐
+        //   두 번 고치고도 틀렸던 이유: 검산을 하지 않고 "상태를 반영하면 더 정확하다"
+        //   는 직관만 따랐다. 전하 보존 항등식이 판정 기준이었어야 한다.
+        const double d_refpb = delta_val(idd5pb_burst - CE("IDD2N_" + R),
+                                         "IDD5PBburst_" + R, "IDD2N_" + R);
 
         // [P4-11] **항별 분해.** 각 항을 따로 유지한다 — 합쳐 놓으면 후처리
         //   (P4-17 열 계산)와 논문 breakdown 그림이 에너지를 재유도해야 하고,
@@ -775,11 +780,8 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   k_cmd=1 이므로 SOCAMM 프리셋(dies=2)에서 REFpb 에너지를 2배 과소계상했다
         //   (P4 마무리 교차검증 §3-1). 오늘은 n_REFpb ≡ 0 이라 증명 가능한 no-op 이고,
         //   그래서 **지금 고치는 것이 가장 싸다** — P5 착지 후에는 재골든이 따른다.
-        const double c_refpb =
-              d_refpb_act  * ((n_REFpb - n_REFpb_idle) * TS("nRFCpb")
-                            + (n_RFMpb - n_RFMpb_idle) * TS("nRFMpb"))
-            + d_refpb_idle * (n_REFpb_idle * TS("nRFCpb")
-                            + n_RFMpb_idle * TS("nRFMpb"));
+        const double c_refpb = d_refpb * (n_REFpb * TS("nRFCpb")
+                                        + n_RFMpb * TS("nRFMpb"));
         const double cmd = c_act + c_pre + c_rd + c_wr;
 
         // [§2-H] 이 항은 **오늘 도달 불가**다 — `refresh/` 에 PerBankRefresh 구현이 없고

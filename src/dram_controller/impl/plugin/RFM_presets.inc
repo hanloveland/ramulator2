@@ -28,14 +28,22 @@ namespace Ramulator {
 // tREFIe = tREFI / refresh-rate multiplier   (1x 에서 3906.25 ns)
 //
 // `tREFIe <= RFMTH` 면 **RFM 자체가 불필요**하다 — refresh 주기 안에 RAAIMT 개의
-// ACT 를 물리적으로 넣을 수 없기 때문이다. tRC = tRAS + tRPpb = 42 + 18 = 60 ns:
+// ACT 를 물리적으로 넣을 수 없기 때문이다.
 //
-// RAAIMT  40 -> RFMTH 2.40 us  < 3.906 us  -> RFM 필요 (2025 12/16 Gb)
-// RAAIMT  48 -> RFMTH 2.88 us  < 3.906 us  -> RFM 필요 (2025  8 Gb)
-// RAAIMT 112 -> RFMTH 6.72 us  > 3.906 us  -> **RFM 불필요** (2022 12/16 Gb)
+// ⚠⚠ **RFMTH 식에 banks_per_counter 가 빠져 있었다** (P5 교차검증 CRITICAL).
+// 카운터 1개가 bank 2개를 덮으므로(E-3) 충전율은 1/tRC 가 아니라 2/tRC 다 —
+// 두 bank 를 번갈아 activate 하면 tRC 하나에 카운터가 2 오를 수 있다.
 //
-// 분기점 RAAIMT ~= 65. 즉 세대 차이는 "2.3배 빈도" 가 아니라
-// **RFM off <-> on 의 질적 차이**다. 그것이 T3-4 의 실제 내용이다.
+// RFMTH = RAAIMT x tRC / banks_per_counter
+//
+// tRC = 61.0 ns (8533)
+// RAAIMT  40 -> 1.219 us -> RFM 필요
+// RAAIMT  48 -> 1.463 us -> RFM 필요
+// RAAIMT 112 -> 3.414 us -> **RFM 필요**   <- 보정 전에는 6.83 us 로 "불필요" 였다
+//
+// **다섯 die 가 전부 RFM 이 필요하다.** 한때 이 표가 "2022 세대는 RFM 불필요" 라고
+// 적었고 그것이 T3-4 의 헤드라인이었는데
+// 분기점은 RAAIMT ~= 128 이고 어떤 die 도 거기 미치지 않는다.
 //
 // ⚠ **RAA counter 는 전 밀도 공통으로 2 bank 당 1개이고 lock 되어 있다** (E-3 부수 정정).
 // [REF] 는 8 Gb 만 "2 bank 당 1개" 로 적고 12/16 Gb 는 "미명시" 라 했으나
@@ -60,7 +68,7 @@ struct RfmSpec {
 // ⚠ **die 로 색인한다 — 밀도가 아니다** (ERRATA E-3).
 inline const std::map<std::string, RfmSpec> rfm_presets = {
   {"Y52Q", {  48, 4, 2, 8, 2,   8192, true, "Rev G 2025-05"}},
-  {"Y5BP", {  40, 4, 2, 8, 2,  12288, false, "Rev G 2025-05"}},
+  {"Y5BP", {  40, 4, 2, 8, 2,  12288, true, "Rev G 2025-05"}},
   {"Y52N", {  40, 4, 2, 8, 2,  16384, true, "Rev G 2025-05"}},
   {"Y4BM", { 112, 4, 2, 8, 2,  12288, false, "Rev D 2022-08"}},
   {"Y42M", { 112, 4, 2, 8, 2,  16384, true, "Rev B 2022-11"}},
