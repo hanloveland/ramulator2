@@ -182,6 +182,11 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   1 이면 그 실행의 refresh 에너지를 결과로 쓸 수 없다.
     int    s_refpb_energy_unvalidated = 0;
     bool   s_rfmab_warned = false;
+    // [PBR-1] REFpb/RFMpb preq 가 **짝 bank 만 열려** PREA 로 폴백한 횟수.
+    //   preq 는 커맨드만 반환하고 주소는 못 정하므로, 짝을 정확히 닫을 방법이 없다.
+    //   이 값이 크면 per-bank refresh 결과가 사실상 all-bank precharge 를 포함한 값이다.
+    int    s_refpb_prea_fallback = 0;    // PREA 가 선행한 REFpb/RFMpb 수
+    std::vector<char> m_refpb_needs_prea;
     // [F9] RFMab 에너지가 REFab 진폭(IDD5)을 빌려 썼는가. RFM 전용 전류 행이 없다.
     int    s_refab_amplitude_borrowed = 0;
     // [P4-15] IDD max -> typical 스케일. 데이터가 아니라 sweep 축이므로 런타임 파라미터다.
@@ -1688,6 +1693,23 @@ class LPDDR5X : public IDRAM, public Implementation {
           {.level = "bank", .preceding = {"WR16A"}, .following = {"ACT-1"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR") + V("nRPpb")},
           /// [P1-15/F6] REFpb 가 대상 bank 를 실제로 블로킹하도록 nRFCpb 를 건다.
           ///   이전에는 nRFCpb 가 어떤 제약에도 쓰이지 않아 REFpb 직후 ACT 가 가능했다.
+          ///
+          /// ⚠⚠ **쌍 의미가 타이밍에 없다** (P5 교차검증 PBR-2 / H-4).
+          ///   REFpb 는 bank **쌍** 연산이라고 선언(E-3)해 놓고, 이 제약은 bank 레벨이라
+          ///   **주소가 가리키는 bank 하나만** 막는다. 짝 bank 는 위 rank 레벨
+          ///   nPBR2ACT(8 cycle) 만 지나면 곧바로 ACT 할 수 있다.
+          ///   게다가 매니저가 항상 쌍의 **짝수** flat bank 를 주소에 넣으므로
+          ///   **홀수 flat bank 8개는 refresh 로 인해 한 번도 블록되지 않는다.**
+          ///
+          ///   근본 원인: Ramulator 의 타이밍은 커맨드 주소를 따라 노드 계층을 내려가며
+          ///   적용되는데, 그 계층에 "bank 쌍" 이라는 레벨이 없다. 정확히 모델링하려면
+          ///   org 에 bankpair 레벨을 넣거나(침습적) 형제 노드에 타이밍을 거는 기구가
+          ///   필요하다 — 둘 다 프레임워크 변경이다.
+          ///
+          ///   → **per-bank refresh 의 성능 수치를 인용하지 말 것.** 이 모델은
+          ///     블로킹 폭을 절반으로 과소평가하면서(1 bank vs 2), preq 의 PREA 폴백으로
+          ///     precharge 비용은 과대평가한다(rank 전체 vs 쌍). 두 오차의 방향이 반대라
+          ///     상쇄량을 알 수 없다. `refpb_prea_fallback` stat 이 후자의 규모를 낸다.
           {.level = "bank", .preceding = {"REFpb"}, .following = {"ACT-1", "RD16", "WR16"}, .latency = V("nRFCpb")},
           {.level = "bank", .preceding = {"RFMpb"}, .following = {"ACT-1", "RD16", "WR16"}, .latency = V("nRFMpb")},
         }
@@ -2054,6 +2076,13 @@ class LPDDR5X : public IDRAM, public Implementation {
           }
         }
         if (pair_open_elsewhere) {
+          // ⚠ 이 폴백이 얼마나 자주 도는지가 per-bank refresh 결과의 **해석을 좌우한다**.
+          //   실측 909 REFpb 중 657회(72%) — 즉 대부분의 REFpb 가 rank 전체를
+          //   precharge 하고 시작한다. per-bank 의 지연 이점이 그만큼 사라진다.
+          // ⚠ preq 는 **스케줄 시도마다** 불린다. 여기서 그냥 세면 REFpb 수가 아니라
+          //   평가 횟수가 나온다 (실측 909 REFpb 에 19,144 평가). 랭크별 플래그를
+          //   세우고 REFpb 가 **실제로 발행될 때** 집계한다.
+          m_refpb_needs_prea[flat_rank_id(node)] = 1;
           return m_commands["PREA"];
         }
         return cmd;
@@ -2259,6 +2288,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       const int n_ch = m_organization.count[m_levels["channel"]];
       const int n_ra = m_organization.count[m_levels["rank"]];
       m_power_stats.resize(n_ch * n_ra);
+      m_refpb_needs_prea.assign(n_ch * n_ra, 0);
       for (int i = 0; i < n_ch; i++)
         for (int j = 0; j < n_ra; j++)
           m_power_stats[i * n_ra + j].rank_id = i * n_ra + j,
@@ -2367,6 +2397,12 @@ class LPDDR5X : public IDRAM, public Implementation {
       // per-bank refresh: **랭크 상태를 건드리지 않는다.** 대상 bank 쌍만 닫히고
       //   나머지 bank 의 배경 적분은 계속 돈다 -> 에너지는 **차분**으로 계산한다.
       auto ref_pb = [] (Node* n, int cmd, const AddrVec_t&, Clk_t) {
+        auto* sp = n->m_spec;
+        const int fr = flat_rank_id(n);
+        if (fr < (int)sp->m_refpb_needs_prea.size() && sp->m_refpb_needs_prea[fr]) {
+          sp->s_refpb_prea_fallback++;
+          sp->m_refpb_needs_prea[fr] = 0;
+        }
         auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
         const bool is_ref = (cmd == m_commands["REFpb"]);
         ps.cmd_counters[m_cmds_counted(is_ref ? "REFpb" : "RFMpb")]++;
@@ -2393,6 +2429,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(s_refpb_energy_unvalidated).name("refpb_energy_unvalidated");
       register_stat(m_idd_set_edvfsc).name("idd_set_is_edvfsc");
       register_stat(s_refab_amplitude_borrowed).name("rfm_amplitude_borrowed_from_idd5");
+      register_stat(s_refpb_prea_fallback).name("refpb_prea_fallback");
       // [P4-11] 항별 에너지 분해 (nJ). P4-17 열 계산과 논문 breakdown 의 입력.
       register_stat(s_e_background).name("energy_nJ_background");
       register_stat(s_e_refab).name("energy_nJ_refab");
