@@ -72,9 +72,16 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
     std::vector<int> m_target;   // 랭크별 다음 bank 쌍 인덱스
     int m_bg_level = -1, m_bank_level = -1, m_banks_per_bg = -1;
 
-    // [P5-10] postpone / pull-in. LPDDR5 는 최대 8회까지 미루거나 당길 수 있다.
+    // [P5-10] postpone **만** 구현돼 있다.
+    //   ⚠ **pull-in 은 코드에 없다** — m_debt 가 음수가 되는 경로가 존재하지 않는다.
+    //     한때 주석이 "음수 = 당겨 쓴 수" 라고 적었는데 **거짓**이었다 (P5 교차검증 PBR-3).
+    //   ⚠ 그리고 postpone 분기와 forced 분기가 **기능적으로 동일**하다 — 둘 다 stat 하나
+    //     올리고 continue 할 뿐, 밀린 refresh 를 나중에 **더 자주 발행하지 않는다.**
+    //     즉 postpone 은 "빚을 세기만 하고 갚지 않는" 상태다. 진짜 postpone 은
+    //     빚이 있을 때 다음 주기를 앞당겨야 한다.
+    //   -> `max_postpone` 은 현재 **stat 분류기**일 뿐이므로 성능 결과에 쓰지 말 것.
     int  m_max_postpone = 0;
-    std::vector<int> m_debt;     // 랭크별 밀린 refresh 수 (음수 = 당겨 쓴 수)
+    std::vector<int> m_debt;     // 랭크별 밀린 refresh 수 (pull-in 미구현이라 항상 >= 0)
 
     int s_refpb_issued = 0;
     int s_refpb_postponed = 0;
@@ -84,7 +91,8 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
     void init() override {
       m_ctrl = cast_parent<IDRAMController>();
       // [DS] LPDDR5 는 REF 를 최대 8회 postpone / pull-in 할 수 있다.
-      //   0 이면 엄격한 주기 발행 (기본) — postpone 효과를 보려면 8 로 둔다.
+      //   ⚠ **이 구현은 postpone 의 회계만 한다** (PBR-3). pull-in 도, 밀린 것을
+      //     앞당겨 갚는 것도 없다. P5-10 은 미완이다.
       m_max_postpone = param<int>("max_postpone").default_val(0);
     };
 

@@ -1637,6 +1637,15 @@ class LPDDR5X : public IDRAM, public Implementation {
           ///   (upstream issue #28 과 동일 결함).
           {.level = "rank", .preceding = {"REFpb"}, .following = {"ACT-1"}, .latency = V("nPBR2ACT")},
           {.level = "rank", .preceding = {"REFpb"}, .following = {"REFpb"}, .latency = V("nPBR2PBR")},
+          /// ⚠ [P5-04] **precharge -> REFpb 제약이 하나도 없었다.** preq 가 PRE/PREA 를
+          ///   발행시킨 **바로 다음 사이클**에 REFpb 가 나갈 수 있었다 — tRP 가
+          ///   per-bank refresh 앞에서 전혀 강제되지 않았다.
+          ///   REFab 쪽에는 같은 제약이 처음부터 있었는데(위 nRCab/nRPpb/nRPab 행)
+          ///   per-bank 경로만 빠져 있었다. all-bank 를 먼저 만들고 per-bank 를 그
+          ///   대칭으로 추가하면서 이 세 줄을 빠뜨린 것이다 (P5 교차검증).
+          {.level = "rank", .preceding = {"ACT-1"}, .following = {"REFpb", "RFMpb"}, .latency = V("nRCab")},
+          {.level = "rank", .preceding = {"PRE"},   .following = {"REFpb", "RFMpb"}, .latency = V("nRPpb")},
+          {.level = "rank", .preceding = {"PREA"},  .following = {"REFpb", "RFMpb"}, .latency = V("nRPab")},
 
           /*** RFM — [CODE-04] 이전에는 nRFMab/nRFMpb 를 계산만 하고 **어떤 제약에도
            *   쓰지 않아 RFM 커맨드의 비용이 0 이었다.** 실측: RFMab -> ACT-1 간격이
