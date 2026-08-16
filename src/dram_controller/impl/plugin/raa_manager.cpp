@@ -103,6 +103,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
     int s_raa_max = 0;               // 관측된 RAA 최대값
     int s_rfm_send_failed = 0;
     int s_ref_decrements = 0;      // REF/RFM 이 RAA 를 감산한 횟수
+    int s_die_supports_arfm = 0;   // 이 die 가 ARFM 지원 부품인가 (ARFM 은 미모델링)
     int s_rfm_required_by_gate = 0;  // RFMTH 게이트 판정: 1 = RFM 필요
     double s_rfmth_us = 0.0;
 
@@ -154,6 +155,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
       register_stat(s_raa_max).name("raa_max_observed");
       register_stat(s_rfm_send_failed).name("raa_rfm_send_failed");
       register_stat(s_ref_decrements).name("raa_ref_decrements");
+      register_stat(s_die_supports_arfm).name("raa_die_supports_arfm");
       register_stat(s_rfm_required_by_gate).name("raa_rfm_required_by_gate");
       register_stat(s_rfmth_us).name("raa_rfmth_us");
     };
@@ -178,10 +180,19 @@ class RAAManager : public IControllerPlugin, public Implementation {
       }
       if (req_it->command == m_cmd_refpb || req_it->command == m_cmd_rfmpb) {
         const int r0 = req_it->addr_vec[m_rank_level];
-        if (r0 >= 0) {
-          const int i = r0 * m_counters_per_rank + counter_of(req_it->addr_vec);
+        const int c0 = counter_of(req_it->addr_vec);
+        if (r0 >= 0 && c0 >= 0) {
+          const int i = r0 * m_counters_per_rank + c0;
           if (i >= 0 && i < (int)m_raa.size())
             m_raa[i] = std::max(0, m_raa[i] - m_RAAIMT);
+          s_ref_decrements++;
+        } else if (r0 >= 0) {
+          // 주소 미지정 REFpb — 어느 쌍인지 모르므로 **랭크 전체**를 감산한다.
+          //   0번으로 접는 것보다 보수적이고, 미지정의 의미(전 bank precharge 요구)와도 맞다.
+          for (int c = 0; c < m_counters_per_rank; c++) {
+            const int i = r0 * m_counters_per_rank + c;
+            m_raa[i] = std::max(0, m_raa[i] - m_RAAIMT);
+          }
           s_ref_decrements++;
         }
         return;
@@ -197,7 +208,9 @@ class RAAManager : public IControllerPlugin, public Implementation {
       if (req_it->command != m_cmd_act1) return;
 
       const int rank = req_it->addr_vec[m_rank_level];
-      const int idx = rank * m_counters_per_rank + counter_of(req_it->addr_vec);
+      const int c = counter_of(req_it->addr_vec);
+      if (rank < 0 || c < 0) return;      // ACT 는 항상 주소가 있다. 없으면 세지 않는다.
+      const int idx = rank * m_counters_per_rank + c;
       int& raa = m_raa[idx];
       raa++;
       s_raa_max = std::max(s_raa_max, raa);
@@ -242,9 +255,18 @@ class RAAManager : public IControllerPlugin, public Implementation {
   private:
     int m_raadec_mult_override = 0;
 
+    /** flat bank -> counter. ⚠ **-1(미지정) 을 0 으로 접지 말 것.**
+     *
+     *  한때 `std::max(0, addr[bank])` 로 -1 을 0 으로 만들었다 (R-7). 그러면
+     *  주소가 미지정인 REFpb/RFMpb 가 **항상 counter 0 을 감산**해 조용한 오귀속이
+     *  된다. 미지정은 "어느 것인지 모른다" 이지 "0번" 이 아니다.
+     *  호출부가 -1 을 걸러야 하고, 여기서는 방어적으로 -1 을 돌려준다.
+     */
     int counter_of(const AddrVec_t& addr) const {
+      const int bk_raw = addr[m_bank_level];
+      if (bk_raw < 0) return -1;
       const int bg = (m_bg_level >= 0 && addr[m_bg_level] >= 0) ? addr[m_bg_level] : 0;
-      const int bk = std::max(0, addr[m_bank_level]);
+      const int bk = bk_raw;
       const int per_bg = m_dram->get_level_size("bank");
       const int flat = (m_bg_level >= 0) ? bg * per_bg + bk : bk;
       return flat / m_banks_per_counter;
@@ -283,6 +305,11 @@ class RAAManager : public IControllerPlugin, public Implementation {
       m_RAADEC = sp.RAAIMT * mult;
       m_banks_per_counter = sp.banks_per_counter;
       m_counters_per_rank = sp.counters_per_rank;
+      // [P5-CSV-9] `arfm` 은 로드되고도 아무도 안 읽는 죽은 데이터였다.
+      //   ARFM(adaptive RFM)은 모델링하지 않지만, **어느 die 를 썼는지와 그 die 가
+      //   ARFM 을 지원하는지는 결과에 남아야 한다** — ARFM 을 쓰는 부품은 RAAIMT 보다
+      //   낮은 임계로 동작할 수 있어 여기 수치가 상한이 된다.
+      s_die_supports_arfm = sp.arfm ? 1 : 0;
 
       // ⚠ **die 와 config 의 밀도가 맞는지 대조한다.** M5 가 IDD 세트에서 배운 것과
       //   같은 실수를 여기서 반복하지 않는다 — RAAIMT 은 die 속성이고 밀도가 아니지만,
