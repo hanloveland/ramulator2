@@ -90,11 +90,15 @@ class RAAManager : public IControllerPlugin, public Implementation {
     int m_banks_per_counter = 2, m_counters_per_rank = 8;
     std::string m_die;
     bool m_per_bank_rfm = false;
+    bool m_lazy = false;          // [B-2] RFM 발동 정책
+    int  m_lazy_margin = 8;       //   lazy 에서 RAAMMT 아래로 남기는 여유
+    int  m_trigger = -1;          //   실제 발동 임계 (stat 으로 노출)
     int  m_rfm_req_id = -1;
     int  m_cmd_act1 = -1, m_cmd_refab = -1, m_cmd_refpb = -1;
     int  m_cmd_rfmab = -1, m_cmd_rfmpb = -1;
 
     std::vector<int> m_raa;          // [rank * counters_per_rank + counter]
+    std::vector<char> m_pending;     // 그 카운터에 RFM 을 요청했고 아직 안 나갔는가
 
     Logger_t m_logger;
 
@@ -102,13 +106,19 @@ class RAAManager : public IControllerPlugin, public Implementation {
     int s_raa_overshoot_acts = 0;    // RAAMMT 를 넘고도 통과한 ACT (인터페이스 한계)
     int s_raa_max = 0;               // 관측된 RAA 최대값
     int s_rfm_send_failed = 0;
-    int s_ref_decrements = 0;      // REF/RFM 이 RAA 를 감산한 횟수
+    int s_ref_decrements = 0;      // REF 가 RAA 를 RAAIMT 만큼 감산한 횟수
+    int s_rfm_decrements = 0;      // RFM 이 RAA 를 RAADEC 만큼 감산한 횟수
     int s_die_supports_arfm = 0;   // 이 die 가 ARFM 지원 부품인가 (ARFM 은 미모델링)
     // [V-10] 이 플러그인이 **센 activate 수**. 전력 모델의 n_ACT 와 같아야 한다 —
     //   같은 물리 사건을 두 subsystem 이 독립적으로 세는 것이므로.
     //   한때 이 값이 정확히 2배였다 (ACT-1/ACT-2 를 둘 다 셈). 그때 이 stat 이
     //   있었다면 즉시 드러났다.
     long long s_raa_activates = 0;
+    // [V-10] **실제로 적용된 감산량의 합.** 회계상 상한
+    //   (ref_dec x RAAIMT + rfm_dec x RAADEC) x counters_per_rank 을 넘으면
+    //   **감산 경로가 하나 더 있다는 뜻**이다 — 한때 발행 시점과 커맨드 시점에서
+    //   두 번 뺐고(이중 감산), 카운트 검사로는 안 잡혔다 (횟수는 같았다).
+    long long s_dec_applied = 0;
     int s_rfm_required_by_gate = 0;  // RFMTH 게이트 판정: 1 = RFM 필요
     double s_rfmth_us = 0.0;
 
@@ -118,6 +128,27 @@ class RAAManager : public IControllerPlugin, public Implementation {
       // RAADEC 정의 sweep (P5-09). 0 이면 CSV 의 RAADEC_mult 를 쓴다.
       m_raadec_mult_override = param<int>("raadec_mult").default_val(0);
       m_per_bank_rfm = param<bool>("per_bank_rfm").default_val(false);
+
+      // [B-2] **RFM 발동 정책.** JEDEC 은 RAAIMT 를 "이제부터 RFM 을 넣어도 된다" 는
+      //   **하한**으로, RAAMMT 를 "여기서 ACT 가 막힌다" 는 **상한**으로 규정한다.
+      //   그 사이는 **컨트롤러 재량**이다.
+      //
+      //   ⚠ 이 플러그인은 처음에 RAAIMT 에 **닿는 즉시** 발행했다(eager). 그 선택이
+      //     P5-07(RAAMMT hard block)과 P5-09(RAADEC 1x vs 2x)를 **스스로 도달 불가로
+      //     만들었다** — 카운터가 항상 0 으로 되돌아가 RAAMMT 에 닿지도, RAADEC 를
+      //     넘어 누적되지도 않기 때문이다. 그것을 "원리적 한계" 로 기록했는데
+      //     **귀책이 틀렸다** (P5 교차검증 R-4 / R-5).
+      //
+      //     eager : RAA >= RAAIMT 에서 발행. 가장 보수적 — RAA 가 낮게 유지된다
+      //     lazy  : RAA >= RAAMMT - margin 에서 발행. JEDEC 이 허용하는 최대 지연이며,
+      //             RAA 가 RAADEC 를 넘어 누적되므로 **RAADEC 정의 차이가 드러난다**
+      const std::string pol = param<std::string>("rfm_policy")
+                            .default_val(std::string("eager"));
+      if      (pol == "eager") m_lazy = false;
+      else if (pol == "lazy")  m_lazy = true;
+      else throw ConfigurationError(
+          "RAAManager: unknown rfm_policy '{}'. Expected eager | lazy.", pol);
+      m_lazy_margin = param<int>("lazy_margin").default_val(8);
     };
 
     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
@@ -153,15 +184,24 @@ class RAAManager : public IControllerPlugin, public Implementation {
 
       load_rfm_spec();
 
+      // 발동 임계. lazy 는 RAAMMT 바로 아래에서 쏜다 — 그보다 늦으면 hard block 이
+      //   먼저 걸린다. margin 은 RFM 이 우선순위 버퍼에 있는 동안 들어올 수 있는
+      //   ACT 여유분이다.
+      m_trigger = m_lazy ? std::max(m_RAAIMT, m_RAAMMT - m_lazy_margin) : m_RAAIMT;
+
       m_raa.assign(m_num_ranks * m_counters_per_rank, 0);
+      m_pending.assign(m_raa.size(), 0);
 
       register_stat(s_rfm_issued).name("raa_rfm_issued");
       register_stat(s_raa_overshoot_acts).name("raa_overshoot_acts");
       register_stat(s_raa_max).name("raa_max_observed");
       register_stat(s_rfm_send_failed).name("raa_rfm_send_failed");
       register_stat(s_ref_decrements).name("raa_ref_decrements");
+      register_stat(s_rfm_decrements).name("raa_rfm_decrements");
       register_stat(s_die_supports_arfm).name("raa_die_supports_arfm");
       register_stat(s_raa_activates).name("raa_activates_counted");
+      register_stat(m_trigger).name("raa_trigger_threshold");
+      register_stat(s_dec_applied).name("raa_decrement_applied");
       register_stat(s_rfm_required_by_gate).name("raa_rfm_required_by_gate");
       register_stat(s_rfmth_us).name("raa_rfmth_us");
     };
@@ -175,31 +215,54 @@ class RAAManager : public IControllerPlugin, public Implementation {
       //   REF 가 그 row 집합을 새로 고치면 교란 누적이 그만큼 해소되기 때문이다.
       //   REF 감산이 없으면 RAA 가 refresh 창을 넘어 무한 누적되고, RFM 이
       //   실제보다 훨씬 자주 발행된다.
+      //   ⚠ **감산은 커맨드가 실제로 발행되는 이 지점 한 곳에서만** 한다.
+      //     한때 RFM 을 우선순위 버퍼에 **넣는 시점**에도 RAADEC 를 뺐는데, 그러면
+      //     그 RFM 이 스케줄될 때 여기서 또 빠져 **이중 감산**이 된다
+      //     (RAADEC + RAAIMT). eager 정책에서는 둘 다 0 으로 클램프돼 보이지 않았고,
+      //     lazy 정책을 넣자 드러났다 (B-2).
+      //   ⚠ 발행 시점이 아니라 **실제 커맨드 시점**이 물리적으로도 맞다 —
+      //     교란 누적이 해소되는 것은 refresh 가 일어날 때이지 큐에 넣을 때가 아니다.
+      //     그래서 RAA 가 그 사이 계속 올라갈 수 있고, 그것이 RAAMMT 도달의 전제다.
       if (req_it->command == m_cmd_refab || req_it->command == m_cmd_rfmab) {
+        const bool is_rfm = (req_it->command == m_cmd_rfmab);
+        const int dec = is_rfm ? m_RAADEC : m_RAAIMT;
         for (int c = 0; c < m_counters_per_rank; c++) {
           const int i = req_it->addr_vec[m_rank_level] * m_counters_per_rank + c;
-          if (i >= 0 && i < (int)m_raa.size())
-            m_raa[i] = std::max(0, m_raa[i] - m_RAAIMT);
+          if (i >= 0 && i < (int)m_raa.size()) {
+            const int before = m_raa[i];
+            m_raa[i] = std::max(0, before - dec);
+            s_dec_applied += before - m_raa[i];
+            m_pending[i] = 0;
+          }
         }
-        s_ref_decrements++;
+        (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
         return;
       }
       if (req_it->command == m_cmd_refpb || req_it->command == m_cmd_rfmpb) {
+        const bool is_rfm = (req_it->command == m_cmd_rfmpb);
+        const int dec = is_rfm ? m_RAADEC : m_RAAIMT;
         const int r0 = req_it->addr_vec[m_rank_level];
         const int c0 = counter_of(req_it->addr_vec);
         if (r0 >= 0 && c0 >= 0) {
           const int i = r0 * m_counters_per_rank + c0;
-          if (i >= 0 && i < (int)m_raa.size())
-            m_raa[i] = std::max(0, m_raa[i] - m_RAAIMT);
-          s_ref_decrements++;
+          if (i >= 0 && i < (int)m_raa.size()) {
+            const int before = m_raa[i];
+            m_raa[i] = std::max(0, before - dec);
+            s_dec_applied += before - m_raa[i];
+            m_pending[i] = 0;
+          }
+          (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
         } else if (r0 >= 0) {
           // 주소 미지정 REFpb — 어느 쌍인지 모르므로 **랭크 전체**를 감산한다.
           //   0번으로 접는 것보다 보수적이고, 미지정의 의미(전 bank precharge 요구)와도 맞다.
           for (int c = 0; c < m_counters_per_rank; c++) {
             const int i = r0 * m_counters_per_rank + c;
-            m_raa[i] = std::max(0, m_raa[i] - m_RAAIMT);
+            const int before = m_raa[i];
+            m_raa[i] = std::max(0, before - dec);
+            s_dec_applied += before - m_raa[i];
+            m_pending[i] = 0;
           }
-          s_ref_decrements++;
+          (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
         }
         return;
       }
@@ -226,10 +289,10 @@ class RAAManager : public IControllerPlugin, public Implementation {
       //   불리고 request_found 를 값으로 받는다. 임계를 넘은 채 통과한 것을 센다.
       if (raa > m_RAAMMT) s_raa_overshoot_acts++;
 
-      // ⚠ "RFM 이 이미 요청됐는가" 플래그는 **두지 않는다.** 아래에서 발행 성공 시
-      //   즉시 감산하므로 카운터가 RAAIMT 아래로 떨어지고, 그것이 곧 중복 방지다.
-      //   한때 그런 플래그를 뒀는데 설정 직후 decrement 가 지워 죽은 코드였다.
-      if (raa < m_RAAIMT) return;
+      // ⚠ **pending 플래그가 이제 진짜로 필요하다.** 감산을 커맨드 발행 시점으로
+      //   옮겼으므로 큐에 들어간 RFM 이 아직 안 나갔으면 카운터가 계속 높다 —
+      //   플래그가 없으면 매 ACT 마다 RFM 을 중복 발행한다.
+      if (raa < m_trigger || m_pending[idx]) return;
 
       // RFM 을 우선순위로 넣는다. 다음 사이클부터 이 bank 의 ACT 가 밀린다.
       //
@@ -249,11 +312,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
       Request rfm(addr, m_rfm_req_id);
       if (m_ctrl->priority_send(rfm)) {
         s_rfm_issued++;
-        // ⚠ **발행 시점에 감산한다** — 실제 RFM 이 나가는 시점이 아니라.
-        //   플러그인은 우선순위 버퍼의 소진을 관측할 수 없다. 그 사이의 지연 동안
-        //   카운터가 낮게 유지되므로 중복 RFM 이 안 나가고, 이것이 의도한 동작이다.
-        //   비용: 카운터가 refresh 보다 조금 먼저 내려간다 (우선순위 버퍼 지연만큼).
-        decrement(rank, idx);
+        m_pending[idx] = 1;      // 감산은 그 RFM 이 **실제로 발행될 때** 위에서 한다
       } else {
         s_rfm_send_failed++;
       }
@@ -277,19 +336,6 @@ class RAAManager : public IControllerPlugin, public Implementation {
       const int per_bg = m_dram->get_level_size("bank");
       const int flat = (m_bg_level >= 0) ? bg * per_bg + bk : bk;
       return flat / m_banks_per_counter;
-    }
-
-    /** RFM 이 실제로 발행되면 카운터를 **감산**한다 (리셋이 아니다). */
-    void decrement(int rank, int idx) {
-      if (m_per_bank_rfm) {
-        m_raa[idx] = std::max(0, m_raa[idx] - m_RAADEC);
-        return;
-      }
-      // RFMab 은 랭크 전체를 새로 고치므로 그 랭크의 **모든** 카운터를 감산한다.
-      for (int c = 0; c < m_counters_per_rank; c++) {
-        const int i = rank * m_counters_per_rank + c;
-        m_raa[i] = std::max(0, m_raa[i] - m_RAADEC);
-      }
     }
 
     void load_rfm_spec() {
@@ -356,11 +402,13 @@ class RAAManager : public IControllerPlugin, public Implementation {
 
       m_logger->info(
           "die {} : RAAIMT {} / RAAMMT {} / RAADEC {} (mult {}) / {} counters x {} banks. "
+          "policy {} (trigger at RAA >= {}). "
           "RFMTH = RAAIMT x tRC / banks_per_counter = {} x {:.1f} ns / {} = {:.3f} us  "
           "vs  tREFI {:.3f} us  ->  "
           "RFM {}.",
           m_die, m_RAAIMT, m_RAAMMT, m_RAADEC, mult, m_counters_per_rank,
-          m_banks_per_counter, m_RAAIMT, tRC_ns, m_banks_per_counter, s_rfmth_us, tREFI_us,
+          m_banks_per_counter, m_lazy ? "lazy" : "eager", m_trigger,
+          m_RAAIMT, tRC_ns, m_banks_per_counter, s_rfmth_us, tREFI_us,
           s_rfm_required_by_gate ? "REQUIRED" : "**NOT REQUIRED** (E-3 gate)");
 
       if (!s_rfm_required_by_gate) {
