@@ -13,6 +13,12 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     ReqBuffer m_read_buffer;              // Read request buffer
     ReqBuffer m_write_buffer;             // Write request buffer
 
+    // [P5-02] 우선순위 버퍼 head 가 미준비일 때 채널 전체를 막을 것인가.
+    //   true  = upstream 동작 (기본값 — 골든 호환)
+    //   false = 다른 bank 로 가는 요청은 계속 서비스한다 (per-bank 평가용)
+    bool m_priority_blocks_channel = true;
+    uint64_t s_prio_block_cycles = 0;     // [PAIR-02] head 미준비로 채널이 멈춘 사이클
+
     int m_bank_addr_idx = -1;
 
     float m_wr_low_watermark;
@@ -55,6 +61,11 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       m_wr_low_watermark =  param<float>("wr_low_watermark").desc("Threshold for switching back to read mode.").default_val(0.2f);
       m_wr_high_watermark = param<float>("wr_high_watermark").desc("Threshold for switching to write mode.").default_val(0.8f);
 
+      m_priority_blocks_channel = param<bool>("priority_blocks_channel")
+          .desc("Stall the whole channel when the priority buffer head is not ready "
+                "(upstream behaviour). Set false to evaluate per-bank maintenance.")
+          .default_val(true);
+
       m_scheduler = create_child_ifce<IScheduler>();
       m_refresh = create_child_ifce<IRefreshManager>();    
       m_rowpolicy = create_child_ifce<IRowPolicy>();    
@@ -77,6 +88,8 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       s_read_row_hits_per_core.resize(m_num_cores, 0);
       s_read_row_misses_per_core.resize(m_num_cores, 0);
       s_read_row_conflicts_per_core.resize(m_num_cores, 0);
+
+      register_stat(s_prio_block_cycles).name("prio_block_cycles_{}", m_channel_id);
 
       register_stat(s_row_hits).name("row_hits_{}", m_channel_id);
       register_stat(s_row_misses).name("row_misses_{}", m_channel_id);
@@ -357,7 +370,21 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           req_it->command = m_dram->get_preq_command(req_it->final_command, req_it->addr_vec);
           
           request_found = m_dram->check_ready(req_it->command, req_it->addr_vec);
-          if (!request_found & m_priority_buffer.size() != 0) {
+          // ⚠ [P5-02] 우선순위 버퍼 head 가 준비되지 않으면 **채널 전체를 멈춘다.**
+          //   all-bank refresh 에서는 맞다 — 랭크가 어차피 통째로 멈춘다.
+          //   그러나 **per-bank refresh/RFM 에서는 하드웨어에 없는 페널티**다.
+          //   REFpb 는 대상 bank 쌍만 막아야 하는데, 이 줄 때문에 tRP 를 기다리는
+          //   동안 나머지 14 bank 로 가는 요청까지 전부 멈춘다.
+          //   실측: 이 정지는 lp5x_perbank 에서 33,512 사이클(전체의 7.00%)이고 all-bank 는
+          //   6,792(1.47%)다. 차분 5.53 pp 가 per-bank 열세폭 3.31% 보다 **크다** — 즉 P5-02 의
+          //   결론이 통째로 이 아티팩트로 설명될 수 있었다.
+          //   기본값은 upstream 동작을 유지한다. per-bank 를 평가할 때 끄고
+          //   양쪽을 밴드로 보고할 것.
+          if (!request_found && m_priority_blocks_channel) {
+            // [B-1 교차검증 PAIR-02] 이 정지를 **실제로 센다.** 한때
+            //   `refpb_stalled_rank_cycles`(매니저가 REFpb 를 못 낸 랭크·사이클)를
+            //   이 수치로 옮겨 적었다 — 두 수치는 다른 물리량이고 1.6배 다르다.
+            s_prio_block_cycles++;
             return false;
           }
         }

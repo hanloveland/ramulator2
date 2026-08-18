@@ -2,6 +2,8 @@
 #include <cmath>
 
 #include "dram/dram.h"
+#include "dram/pair_semantics.h"
+
 #include "dram/lambdas.h"
 
 namespace Ramulator {
@@ -185,7 +187,42 @@ class LPDDR5X : public IDRAM, public Implementation {
     // [PBR-1] REFpb/RFMpb preq 가 **짝 bank 만 열려** PREA 로 폴백한 횟수.
     //   preq 는 커맨드만 반환하고 주소는 못 정하므로, 짝을 정확히 닫을 방법이 없다.
     //   이 값이 크면 per-bank refresh 결과가 사실상 all-bank precharge 를 포함한 값이다.
-    int    s_refpb_prea_fallback = 0;    // PREA 가 선행한 REFpb/RFMpb 수
+    // ⚠ **이것은 발행 수가 아니라 preq 평가 수다.** preq 는 우선순위 버퍼 head 에
+    //   대해 **매 사이클** 호출되고, PerBankRefresh 도 쌍 상태를 물으려고 직접
+    //   호출한다. 랭크별 플래그로 에피소드당 1회로 접었지만 그래도 "REFpb 하나가
+    //   PREA 를 **유발했다**" 는 뜻은 아니다. 실제 발행량은 `n_PREA` 를 볼 것.
+    //   (B-1 에서 이 혼동이 실제로 잘못된 결론을 만들었다: 862/917 = 94% 를
+    //    "per-bank 가 사실상 all-bank" 로 읽었는데, 발행된 PREA 는 0 이었다.)
+    int    s_refpb_prea_fallback = 0;    // PREA 를 반환한 REFpb/RFMpb preq **평가** 수
+    long   s_n_prea = 0;                 // 실제로 발행된 PREA 커맨드 수
+    long   s_n_pre_cmd = 0;              // 실제로 발행된 PRE 커맨드 수 (닫힌 bank 포함)
+    /** per-bank 유지보수 커맨드 하나가 함께 다루는 bank 수 (LPDDR5 = 쌍).
+     *  ⚠ 타이밍(`apply_pair_timing`)과 에너지(`pb_scale`)가 **이 하나만** 본다.
+     *    둘이 따로 알고 있으면 서로 어긋난 것을 stat 으로 잡을 수 없다 (CD-1). */
+    inline static constexpr int m_pair_size = PER_BANK_GROUP_SIZE;
+
+    // [PBR-2] refresh 예약. refresh 매니저가 곧 REFpb 를 낼 bank 쌍을 예약하면
+    //   그 bank 에는 ACT-1 이 나가지 않는다. 실제 컨트롤러가 하는 일이 이것이다.
+    //
+    // ⚠⚠ **플래그가 아니라 만료 시각을 저장한다.** 처음에는 uint8 플래그였고 해제는
+    //   `release_pair_reservation` 이 했다. 그 해제가 **다른 함수(`pair_partner_addrs`)의
+    //   정확성에 의존**했기 때문에, 변이 (P8)(`bk ^ 1` -> `bk`)에서 홀수 flat bank 의
+    //   예약이 **영구 미해제**가 됐다. 8 쌍을 돌면 홀수 bank 8 개가 전부 ACT 차단이고
+    //   그 bank 로 가는 요청은 영원히 서비스되지 않는다 -> **오류 없이 무한 정지**.
+    //   실측으로 시뮬레이터 2 개가 99.9% CPU 로 23 시간 돌았고 변이시험 전체가 멈췄다.
+    //   -> 예약에 **TTL** 을 준다. 누수가 생겨도 자동 해제되므로 **hang 이 구조적으로
+    //      불가능**하고, 누수는 finalize 에서 stat 으로 드러난다.
+    //   -> 그리고 해제는 발행된 커맨드의 주소에서 쌍을 **직접** 계산한다 (아래 참조).
+    std::vector<Clk_t> m_reserved_until;       // [ch][rank][flat bank], 0 = 예약 없음
+    Clk_t  m_any_reserved_until = 0;           // 빠른 탈출용 상한 (O(1))
+    Clk_t  m_reserve_ttl = 0;                  // 예약 수명 (nREFI 로 설정, 정상 체류의 ~200배)
+    long   s_reserve_leaked = 0;               // finalize 시점에 남아 있던 예약 수 (누수)
+    Clk_t  m_last_reserve_block = -1;
+    long   s_reserve_blocked_cycles = 0;       // ACT-1 이 예약 때문에 막힌 사이클 수
+    int    s_refpb_pair_applied = 0;    // [PBR-1] 쌍 상대 bank 에 nRFCpb 를 건 횟수
+    long   s_refpb_bank_timing  = 0;    // [PBR-1] REFpb/RFMpb 가 블로킹한 bank 총수
+    int    m_bank_per_rank      = 0;    // [CD-4] 랭크당 bank 수 (불변식 기대값 산출용)
+    int    m_pair_size_stat     = 0;    // [HC-07] m_pair_size 를 stat 으로 노출
     std::vector<char> m_refpb_needs_prea;
     // [F9] RFMab 에너지가 REFab 진폭(IDD5)을 빌려 썼는가. RFM 전용 전류 행이 없다.
     int    s_refab_amplitude_borrowed = 0;
@@ -235,12 +272,21 @@ class LPDDR5X : public IDRAM, public Implementation {
         {"PRE",   "bank"},   {"PREA",   "rank"},
         {"CASRD", "rank"},   {"CASWR",  "rank"},
         {"RD16",  "column"}, {"WR16",   "column"}, {"RD16A", "column"}, {"WR16A", "column"},
-        {"REFab", "rank"},   {"REFpb",  "rank"},
-        {"RFMab", "rank"},   {"RFMpb",  "rank"},
-        {"REFab_end", "rank"}, {"REFpb_end", "rank"},
-        {"RFMab_end", "rank"}, {"RFMpb_end", "rank"},
+        // ⚠ REFpb/RFMpb 의 scope 를 rank 로 되돌리면 populate_timingcons 의
+        //   bank 레벨 `{PRE -> REFpb/RFMpb, nRPpb}` 가 **조회되지 않는 死코드**가 되어
+        //   tRP 강제가 조용히 사라진다. init 에서 assert 로 묶어 둔다 (SCOPE-03).
+        {"REFab", "rank"},   {"REFpb",  "bank"},
+        {"RFMab", "rank"},   {"RFMpb",  "bank"},
+        // ⚠ [B-1 교차검증 SCOPE-06] **end 커맨드의 scope 는 대응 커맨드와 같아야 한다.**
+        //   지금은 둘 다 람다가 없어 무해하지만(:466 이 예고한 P4-07 에서 붙인다),
+        //   REFpb 는 bank 까지 내려가고 REFpb_end 는 rank 에서 멈추면 bank 레벨에 등록한
+        //   종료 람다가 **절대 실행되지 않는다.** 진입/종료 비대칭은 이 파일이 이미
+        //   겪은 실패다 (REFab_end 누락으로 랭크가 영구 REFRESHING 에 갇혔다).
+        {"REFab_end", "rank"}, {"REFpb_end", "bank"},
+        {"RFMab_end", "rank"}, {"RFMpb_end", "bank"},
       }
     );
+
 
     // [P4-00/CODE-02] ACT-1 의 is_opening 을 true 로 둔다.
     //   컨트롤러는 is_opening 커맨드를 발행한 요청을 m_active_buffer 로 옮긴다
@@ -464,11 +510,19 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   가 성립한다. 순서를 바꾸면 세 조건이 각각 항상 거짓 / 항상 거짓 / 항상 0 이
       //   되어, 랭크가 영원히 IDLE 에 머물고 PREA 의 PRE 보정이 사라진다.
       //   조건식만 읽어서는 드러나지 않으므로 여기에 적어 둔다.
+      apply_pair_timing(command, addr_vec);                              // [PBR-1] 쌍 의미
+      release_pair_reservation(command, addr_vec);                       // [PBR-A1] 예약 해제
       m_channels[channel_id]->update_powers(command, addr_vec, m_clk);   // [P1-10] 배선
       m_channels[channel_id]->update_states(command, addr_vec, m_clk);
 
       // [P4 전제] DQ 버스 점유 커맨드를 센다. 채널 합산이므로 다채널 구성에서는
       //   채널당 이용률로 나누어 해석해야 한다 (아래 finalize 참조).
+      if (command == m_commands("PREA")) s_n_prea++;
+      // ⚠ [CD-3] 전력 모델의 PRE 카운터(:2517 `if (!bank_is_open(n)) return;`)는
+      //   **닫힌 bank 에 대한 PRE 를 일부러 세지 않는다.** 그래서 `n_PRE <= n_ACT` 로는
+      //   헛 PRE 를 원리적으로 검출할 수 없다 — 헛 PRE 는 n_PRE 를 올리지 않는다.
+      //   발행된 PRE 커맨드를 **무조건** 세는 카운터가 따로 있어야 한다.
+      if (command == m_commands("PRE"))  s_n_pre_cmd++;
       if (command == m_commands("RD16") || command == m_commands("RD16A")) {
         s_n_cas_rd++;
       } else if (command == m_commands("WR16") || command == m_commands("WR16A")) {
@@ -484,6 +538,23 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   보고하지 않는다는 규칙을 이 stat 으로 강제할 수 있다.
      *********************************************************************/
     void finalize() override {
+      /*** [PBR-2 livelock] 남아 있는 예약 = 누수 ****************************
+       * TTL 이 hang 을 막아 주지만, 누수 자체는 **보여야 한다** — 예약이 걸린 채
+       * 만료로만 풀리면 그 구간에 ACT 가 부당하게 막힌 것이고 결과가 조용히 틀린다.
+       * 변이 (P8) 이 실증했다: 해제가 `pair_partner_addrs` 에 의존해 짝 bank 가
+       * 영구 예약으로 남았고, TTL 이 없던 시절에는 23 시간 무한 정지였다.
+       *********************************************************************/
+      for (Clk_t t : m_reserved_until) if (t != 0) s_reserve_leaked++;
+      if (s_reserve_leaked > 0 && m_logger) {
+        m_logger->error(
+            "LPDDR5X: {} refresh reservations were never released. Reservations are "
+            "released when the REFpb/RFMpb they protect is issued; a leak means ACT was "
+            "blocked on those banks until the TTL ({} cycles) expired, so the results "
+            "understate activate throughput. This is a modelling bug, not a workload "
+            "property - do not report numbers from this run.",
+            s_reserve_leaked, m_reserve_ttl);
+      }
+
       const int n_ch = m_organization.count[m_levels["channel"]];
       if (m_clk > 0 && n_ch > 0) {
         s_bus_utilization = (double)(s_n_cas_rd + s_n_cas_wr) * m_timing_vals("nBL_min")
@@ -754,7 +825,14 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   유도값 33.16 vs 표기 35 = +5.5% 가 이 추정의 불확실도 하한이다.
         //   IDD5PB 역산은 채택하지 않는다 — 관계식이 모순이어서가 아니라,
         //   역산이 tREFIpb/tRFCpb = 4.07 배로 증폭해 그 5.5% 를 +15.3% 로 키우기 때문이다.
-        const double pb_scale = TS("nRFCab") / (8.0 * TS("nRFCpb"));
+        // ⚠ [B-1 교차검증 CD-1] 분모의 8 은 **랭크당 bank 수 / 쌍 크기**다
+        //   (banks_per_rank / m_pair_size 회면 한 바퀴 — 16/2 = 8). 한때 8 을 상수로 박아 두어
+        //   에너지 모델과 타이밍 모델이 쌍 크기를 **따로** 알고 있었다 —
+        //   그래서 "둘이 일치하는가" 를 stat 으로 검사하려 했지만 그것은 자기 검사였다.
+        //   지금은 같은 상수 `m_pair_size` 에서 유도하므로 **갈릴 수가 없다.**
+        //   (16 bank / 2 = 8 이므로 수치는 종전과 동일하다.)
+        const double pb_rounds = (double)banks_per_rank() / (double)m_pair_size;
+        const double pb_scale = TS("nRFCab") / (pb_rounds * TS("nRFCpb"));
         const double idd5pb_burst = CE("IDD2N_" + R)
                                   + (CE("IDD5_" + R) - CE("IDD2N_" + R)) * pb_scale;
         //   ⚠ **기준선은 상태와 무관하게 IDD2N 이다.**
@@ -872,6 +950,162 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   DoD 로 `active+idle+refreshing+pd+sr == m_clk` assert 를 걸어 순서 위반을
      *   기계적으로 차단한다 (finalize 참조).
      *********************************************************************/
+    /**********************************************************************
+     * [PBR-1] REFpb / RFMpb 의 **bank 쌍 의미**를 타이밍에 반영한다.
+     *
+     * ## 무엇이 틀렸었나
+     *
+     * LPDDR5 의 per-bank refresh 는 bank 주소를 하나 받지만 **bank 두 개를 함께**
+     * refresh 한다 (16-bank 모드에서 8회면 한 바퀴). 이 모델은 그 사실을
+     * **에너지에는 반영하고 타이밍에는 반영하지 않았다**:
+     *
+     *     에너지  pb_scale = nRFCab / (8 x nRFCpb)     <- 분모의 8 = 16 bank / 2
+     *     타이밍  nRFCpb 를 **주소 지정된 bank 하나에만** 건다
+     *
+     * `update_timing` 은 addr_vec 를 따라 내려가며 일치하는 자식만 target 으로
+     * 삼으므로, 쌍 상대는 refresh 중에도 **ACT 를 받을 수 있었다.**
+     *
+     * ⚠ 크기를 정확히 적는다. **bank 가용성은 정확히 2배 과대평가**였다
+     *   (블로킹되는 bank 가 2 개가 아니라 1 개). 런타임 비용은 **격리 A/B** 로 쟀다 —
+     *   상대만 자기 자신으로 되돌린 빌드((P8) 변이)와 대조한다. refresh 발행 **비율**이
+     *   보존되므로(895/466,391 vs 918/478,715 = 둘 다 1/521) 깨끗한 A/B 다:
+     *       lp5x_perbank : 466,391 -> 478,715  = **+2.64 %**
+     *       lp5x_raa_pb  : 444,953 -> 455,774  = **+2.43 %**
+     *   차원 예측(16 bank 중 1 개가 nRFCpb 동안 더 막힘)은
+     *       918 x 128 / (16 x 478,715) = 1.53 %   <- **하한**
+     *   이고 실측이 그보다 크다. 차이는 2차 효과다 — 상대 bank 가 `check_ready`
+     *   오버라이드에서 **REFpb 자신의 준비 상태까지 게이팅**한다.
+     *
+     *   ⚠⚠ 한때 "실측 +1.43 % (961 x 128 / (16 x 493,981) = 1.56 % 와 일치)" 라고
+     *     적었는데 961/493,981 은 **중간 빌드**의 값이고 인도된 트리로 재현되지 않는다
+     *     (교차검증 PAIR-04/DOC-05/NUM-18). 그 "일치" 는 두 실행을 섞은 것이었다.
+     *   ⚠ **골든의 순변화(493,981 -> 478,715 = -3.09 %)는 쌍 타이밍의 비용이 아니다** —
+     *     B-1 전체의 합이고 부호가 반대다. "2배" 도 성능 결론에 옮겨 적지 말 것.
+     *
+     * ## 왜 계층에 `bankpair` 를 넣지 않았나
+     *
+     * 넣으면 `t.sibling` 기구로 정확히 상대만 잡을 수 있다 (지금 bank 레벨의
+     * sibling 은 같은 bankgroup 의 **셋 다**를 잡으므로 쓸 수 없다).
+     * 그러나 **JEDEC LPDDR5 에는 bankpair 주소 필드가 없다** — 쌍은 bank 주소에서
+     * 암묵적으로 결정된다. 레벨로 올리면 존재하지 않는 주소 비트를 발명하는 것이고,
+     * 주소 매퍼 / org preset / 전력 모델의 bank 인덱싱이 전부 따라 움직인다.
+     * 그래서 **상대 bank 노드에 같은 커맨드의 타이밍을 직접 적용**한다. 이것이
+     * 스펙이 말하는 바 그대로다 — "이 커맨드는 저 bank 에도 일어났다".
+     *
+     * ⚠ 채널/랭크/bankgroup 레벨은 **다시 걸지 않는다.** 그 레벨은 이미 본
+     *   `update_timing` 이 처리했고, 다시 부르면 `m_cmd_history` 가 두 번
+     *   밀려 window > 1 인 제약(nFAW 류)이 조용히 망가진다.
+     *
+     * ⚠ bank 가 -1(미지정)이면 재귀가 이미 **모든** bank 를 target 으로 삼으므로
+     *   여기서 할 일이 없다.
+     *********************************************************************/
+    void apply_pair_timing(int command, const AddrVec_t& addr_vec) {
+      if (command != m_commands("REFpb") && command != m_commands("RFMpb")) return;
+
+      const int bk_lv = m_levels["bank"], bg_lv = m_levels["bankgroup"];
+      const int n_bg  = m_organization.count[bg_lv];
+      const int n_bk  = m_organization.count[bk_lv];
+      const int ch    = addr_vec[m_levels["channel"]];
+      const int ra    = addr_vec[m_levels["rank"]];
+      const int bg    = addr_vec[bg_lv];
+      const int bk    = addr_vec[bk_lv];
+
+      if (bk < 0) { s_refpb_bank_timing += (long)n_bg * n_bk; return; }  // 미지정 = 전체
+      if (n_bk < m_pair_size) { s_refpb_bank_timing += 1; return; }
+      if (ch < 0 || ra < 0 || n_bk < 2 || (n_bk % 2) != 0) {
+        s_refpb_bank_timing += (bg < 0 ? n_bg : 1);
+        return;
+      }
+
+      auto* rank_node = m_channels[ch]->m_child_nodes[ra];
+      s_refpb_bank_timing++;                  // 주소가 가리키는 bank (본 경로)
+      for (const auto& pa : pair_partner_addrs(command, addr_vec)) {
+        rank_node->m_child_nodes[pa[bg_lv]]->m_child_nodes[pa[bk_lv]]
+                 ->update_timing(command, pa, m_clk);
+        s_refpb_pair_applied++;
+        s_refpb_bank_timing++;                // 상대 1 개 적용
+      }
+      (void)n_bg; (void)bg;
+    };
+
+    /**********************************************************************
+     * [B-1 교차검증 PBR-A1] refresh 예약을 **커맨드가 실제로 발행될 때** 푼다.
+     *
+     * ⚠ 매니저가 `priority_send` 직후에 풀고 있었다. 그런데 예약이 보호해야 하는
+     *   구간은 정확히 **큐에 들어간 뒤 발행되기까지**다 (그 사이 tRP 를 기다리는
+     *   동안 스케줄러가 쌍 bank 를 다시 연다). 즉 예약이 자기가 존재하는 이유가
+     *   되는 구간을 하나도 덮지 못했다.
+     *   실측(`priority_blocks_channel: false`): 861 요청 중 685 만 발행,
+     *   우선순위 버퍼 평균 245.8 -> 발행 시점 해제로 바꾸면 **867/867, 평균 0.09**.
+     *
+     * ⚠ 해제를 여기(장치)에 두는 이유: 매니저가 잊을 수 없다. 예약을 영원히 들고
+     *   있으면 그 쌍의 ACT 가 영구 차단되므로 해제 누락은 곧 데드락이다.
+     *********************************************************************/
+    void release_pair_reservation(int command, const AddrVec_t& addr_vec) {
+      if (m_reserved_until.empty()) return;
+      if (command != m_commands("REFpb") && command != m_commands("RFMpb")) return;
+      const int ch = addr_vec[m_levels["channel"]], ra = addr_vec[m_levels["rank"]];
+      if (ch < 0 || ra < 0) return;
+      const int n_bk = m_organization.count[m_levels["bank"]];
+      const int bg = addr_vec[m_levels["bankgroup"]], bk = addr_vec[m_levels["bank"]];
+
+      // ⚠ **쌍을 주소에서 직접 계산한다.** 한때 `pair_partner_addrs` 를 불러 그
+      //   반환값을 해제했는데, 그러면 해제가 **그 함수의 정확성에 의존**한다.
+      //   변이 (P8) 로 그 함수가 자기 자신을 반환하게 되자 짝 bank 가 영구 예약으로
+      //   남아 시뮬레이터가 무한 정지했다. 해제 경로는 다른 함수에 의존해서는 안 된다.
+      const int lo = (bk < 0) ? 0 : (bk - bk % m_pair_size);
+      const int hi = (bk < 0) ? n_bk : (lo + m_pair_size);
+      const int bg_lo = (bg < 0) ? 0 : bg;
+      const int bg_hi = (bg < 0) ? m_organization.count[m_levels["bankgroup"]] : bg + 1;
+      for (int g = bg_lo; g < bg_hi; g++)
+        for (int b = lo; b < hi && b < n_bk; b++)
+          m_reserved_until[reserve_index(ch, ra, g, b)] = 0;
+    };
+
+    /** 예약 테이블 평탄화 — [ch][rank][flat bank]. ⚠ 매니저의 res_key() 와 **같은 식**이어야
+     *  한다. 어긋나면 notify 가 범위 밖 인덱스로 throw 한다 (조용히 무시하지 않는다). */
+    size_t reserve_index(int ch, int ra, int bg, int bk) const {
+      return ((size_t)ch * m_organization.count[m_levels["rank"]] + ra) * banks_per_rank()
+           + (size_t)bg * m_organization.count[m_levels["bank"]] + bk;
+    }
+
+    /**
+     * @brief  per-bank 유지보수 커맨드가 **함께 다루는 나머지 bank** 들의 주소.
+     *         쌍 연산이 아니거나 그룹 크기가 1 이면 빈 목록.
+     *
+     * ⚠ `bk ^ 1` 을 쓰지 않는다. 그것은 쌍 크기 2 전용이라 `static_assert` 로 묶어야
+     *   했고, 그 assert 가 **변이 (P11)(m_pair_size = 1)을 컴파일 불가로 만들었다** —
+     *   변이 하네스는 빌드 실패를 "패턴 부패" 로 분류해 즉시 실패시키므로, 검출력
+     *   시험 자체가 못 돌았다 (B-1 교차검증 HC-02).
+     *   일반식으로 쓰면 assert 가 불필요하고, `m_pair_size = 1` 은 **정상 컴파일되면서
+     *   쌍 타이밍을 실제로 무력화**한다 — 그것이 그 변이가 재려던 것이다.
+     *
+     * ⚠ 그룹의 시작은 `bk - bk % m_pair_size` 다. flat = bg*n_bk + bk 이고 n_bk 가
+     *   m_pair_size 의 배수이므로 그룹은 항상 같은 bankgroup 안에 있다 (그 전제는
+     *   위 org 검사가 지킨다).
+     */
+    std::vector<AddrVec_t> pair_partner_addrs(int command, const AddrVec_t& a) const {
+      std::vector<AddrVec_t> out;
+      if (m_pair_size < 2) return out;
+      if (command != m_commands("REFpb") && command != m_commands("RFMpb")) return out;
+      const int bk_lv = m_levels["bank"], bg_lv = m_levels["bankgroup"];
+      const int n_bg = m_organization.count[bg_lv], n_bk = m_organization.count[bk_lv];
+      const int bk = a[bk_lv];
+      if (bk < 0 || n_bk < m_pair_size || (n_bk % m_pair_size) != 0) return out;
+      const int base = bk - bk % m_pair_size;
+      const int bg = a[bg_lv];
+      AddrVec_t pa = a;
+      for (int g = (bg < 0 ? 0 : bg); g < (bg < 0 ? n_bg : bg + 1); g++) {
+        for (int b = base; b < base + m_pair_size && b < n_bk; b++) {
+          if (b == bk) continue;            // 자기 자신은 본 경로가 이미 처리했다
+          pa[bg_lv] = g;
+          pa[bk_lv] = b;
+          out.push_back(pa);
+        }
+      }
+      return out;
+    }
+
     void check_future_action(int command, const AddrVec_t& addr_vec) {
       switch (command) {
         case m_commands("REFab"):
@@ -910,16 +1144,122 @@ class LPDDR5X : public IDRAM, public Implementation {
       return m_channels[channel_id]->get_preq_command(command, addr_vec, m_clk);
     };
 
-    bool check_ready(int command, const AddrVec_t& addr_vec) override {
-      int channel_id = addr_vec[m_levels["channel"]];
-      return m_channels[channel_id]->check_ready(command, addr_vec, m_clk);
-    };
-
     bool check_rowbuffer_hit(int command, const AddrVec_t& addr_vec) override {
       int channel_id = addr_vec[m_levels["channel"]];
       return m_channels[channel_id]->check_rowbuffer_hit(command, addr_vec, m_clk);
     };
     
+    /**********************************************************************
+     * [PBR-1] REFpb/RFMpb 는 **쌍 상대의 준비 상태도** 봐야 한다.
+     *   `check_ready` 는 addr_vec 를 따라 대상 bank 로만 내려가므로, bank 레벨의
+     *   `PRE -> REFpb (nRPpb)` 가 상대 bank 의 precharge 에는 걸리지 않는다.
+     *   `apply_pair_timing` 이 쓰기 쪽을 대칭으로 만들었으니 읽기 쪽도 맞춘다.
+     *********************************************************************/
+    /**********************************************************************
+     * [PBR-2] **refresh 예약** — 컨트롤러 정책을 readiness 로 표현한다.
+     *
+     * ## 왜 필요했나
+     *
+     * refresh 매니저가 쌍을 닫고 REFpb 를 우선순위 큐에 넣어도, 그것이 실제로
+     * 발행되기까지 tRP(=20 CK) 가 남는다. 그 사이 스케줄러는 **그 bank 를 다시
+     * 연다** — 16 bank 중 2 개가 대상이고 ACT 가 6.3 사이클마다 나오므로
+     * 거의 확실히 열린다. 그러면 preq 가 다시 precharge 를 요구하고, 짝을 지목할
+     * 수단이 없어 **PREA** 로 간다.
+     *
+     * ⚠⚠ 이 자리에 "PREA 폴백 862 / REFpb 917 = 94 % 이므로 per-bank 가 사실상
+     *   all-bank 다" 라고 적었는데 **오독이었다** (교차검증 DOC-04). 862 는
+     *   `refpb_prea_preq_evals` — **preq 평가 수**이고 (BankPairCloser 의 상태 탐침까지
+     *   섞여 있었다), 그 실행에서 **실제로 발행된 PREA 는 0 이다**. 같은 파일 :188-193 이
+     *   이미 그 혼동을 경고하는데 여기서 반복했다.
+     *
+     * 예약 기구의 실제 사유는 다음이다:
+     *   `priority_blocks_channel: true`(upstream 기본)에서는 우선순위 버퍼 head 가
+     *   미준비면 채널 전체가 멈추므로 아무도 bank 를 다시 열 수 없다 — 예약은 0 사이클
+     *   발동한다. 그러나 그 정지가 per-bank 에 하드웨어에 없는 페널티를 물리므로
+     *   (실측 33,512 cyc = 7.0 %) P5-12 는 그것을 끄는 방향이고, **끄는 순간 예약이
+     *   유일한 보호 장치가 된다** (실측 26,803 cyc 발동, refresh 굶김 861/685 -> 867/867).
+     *
+     * ## 왜 여기에 넣나
+     *
+     * 막아야 할 주체는 **스케줄러**인데 Ramulator 의 플러그인/행정책 훅은
+     * 이미 선택된 요청을 거부할 수 없다 (`update(request_found, it)` 뒤에
+     * 컨트롤러가 곧바로 발행한다). 스케줄러가 요청을 고르는 유일한 필터가
+     * `check_ready` 다. 그래서 예약을 readiness 로 표현한다.
+     *
+     * ⚠ 이것은 **디바이스 제약이 아니라 컨트롤러 정책**이다. 장치 모델에 있는
+     *   이유는 프레임워크에 다른 지렛대가 없기 때문이고, 예약을 거는 것은
+     *   전적으로 refresh 매니저다 (아무도 notify 하지 않으면 완전히 비활성).
+     *
+     * ⚠ ACT-1 만 막는다. ACT-2 를 막으면 이미 Pre-Opened 인 bank 가 영원히
+     *   중간 상태에 갇힌다. PRE 는 당연히 막지 않는다 — 그것이 목적이다.
+     *********************************************************************/
+    void notify(std::string_view key, uint64_t value) override {
+      const bool set = (key == "refresh_reserve");
+      if (!set && key != "refresh_release") return;
+      if (m_reserved_until.empty()) {
+        const int n_ch = m_organization.count[m_levels["channel"]];
+        const int n_ra = m_organization.count[m_levels["rank"]];
+        m_reserved_until.assign((size_t)n_ch * n_ra * banks_per_rank(), 0);
+        // TTL = nREFI. 정상 체류는 20 CK 남짓이므로 200 배 이상의 여유다.
+        m_reserve_ttl = std::max<Clk_t>(1, m_timing_vals("nREFI"));
+      }
+      // ⚠ 인덱스가 범위를 벗어나면 **조용히 무시하지 않는다.** 매니저와 장치가 서로
+      //   다른 평탄화 식을 쓰면 예약이 걸리지 않는데 아무도 모른다.
+      if (value >= m_reserved_until.size()) {
+        throw ConfigurationError(
+            "LPDDR5X::notify(\"{}\"): reservation index {} is out of range (size {}). "
+            "The refresh manager and the device disagree on the [ch][rank][flat bank] "
+            "flattening. A silently ignored reservation removes the only protection the "
+            "per-bank maintenance path has when priority_blocks_channel is false.",
+            std::string(key), value, m_reserved_until.size());
+      }
+      if (set) {
+        m_reserved_until[value] = m_clk + m_reserve_ttl;
+        m_any_reserved_until = std::max(m_any_reserved_until, m_reserved_until[value]);
+      } else {
+        m_reserved_until[value] = 0;
+      }
+    };
+
+    int banks_per_rank() const {
+      return m_organization.count[m_levels["bankgroup"]]
+           * m_organization.count[m_levels["bank"]];
+    }
+
+    bool check_ready(int command, const AddrVec_t& addr_vec) override {
+      const int channel_id = addr_vec[m_levels["channel"]];
+      if (m_clk < m_any_reserved_until && command == m_commands("ACT-1")) {
+        const int ra = addr_vec[m_levels["rank"]];
+        const int bg = addr_vec[m_levels["bankgroup"]];
+        const int bk = addr_vec[m_levels["bank"]];
+        if (ra >= 0 && bg >= 0 && bk >= 0) {
+          const size_t i = reserve_index(channel_id, ra, bg, bk);
+          if (i < m_reserved_until.size() && m_clk < m_reserved_until[i]) {
+            if (m_last_reserve_block != m_clk) {
+              m_last_reserve_block = m_clk;
+              s_reserve_blocked_cycles++;
+            }
+            return false;
+          }
+        }
+      }
+      if (!m_channels[channel_id]->check_ready(command, addr_vec, m_clk)) return false;
+      for (const auto& pa : pair_partner_addrs(command, addr_vec)) {
+        if (!m_channels[channel_id]->check_ready(command, pa, m_clk)) return false;
+      }
+      return true;
+    };
+
+    int query_bank_state(const AddrVec_t& addr_vec) override {
+      const int ch = addr_vec[m_levels["channel"]], ra = addr_vec[m_levels["rank"]];
+      const int bg = addr_vec[m_levels["bankgroup"]], bk = addr_vec[m_levels["bank"]];
+      if (ch < 0 || ra < 0 || bg < 0 || bk < 0) return -1;
+      auto* n = m_channels[ch]->m_child_nodes[ra]->m_child_nodes[bg]->m_child_nodes[bk];
+      if (n->m_state == m_states["Pre-Opened"]) return 1;
+      if (n->m_state == m_states["Opened"])     return 2;
+      return 0;
+    };
+
     bool check_node_open(int command, const AddrVec_t& addr_vec) override {
       int channel_id = addr_vec[m_levels["channel"]];
       return m_channels[channel_id]->check_node_open(command, addr_vec, m_clk);
@@ -1641,15 +1981,43 @@ class LPDDR5X : public IDRAM, public Implementation {
           ///   이전 코드는 {preceding: ACT-1, following: REFpb} 로 반대였다
           ///   (upstream issue #28 과 동일 결함).
           {.level = "rank", .preceding = {"REFpb"}, .following = {"ACT-1"}, .latency = V("nPBR2ACT")},
-          {.level = "rank", .preceding = {"REFpb"}, .following = {"REFpb"}, .latency = V("nPBR2PBR")},
+          /// ⚠ [B-1 교차검증 T-3] following 에 **RFMpb 도** 넣는다. 아래 1870행의
+          ///   `{RFMpb -> REFpb, RFMpb}` 와 대칭이어야 하는데 이쪽만 REFpb 만 걸어서
+          ///   **REFpb 다음 사이클에 RFMpb 가 나갔다** (892 회 중 24 회 위반, 최소 간격 1 CK).
+          {.level = "rank", .preceding = {"REFpb"}, .following = {"REFpb", "RFMpb"}, .latency = V("nPBR2PBR")},
+          /// ⚠ [B-1 교차검증 T-2] **per-bank -> all-bank 방향 제약이 통째로 없었다.**
+          ///   역방향(`REFab -> REFpb/RFMpb`)은 위 nRFCab 행에 처음부터 있는데 이쪽만
+          ///   빠져서, **per-bank refresh 창 안에서 all-bank RFM 이 시작**됐다.
+          ///   실측: RFMab 222 회 중 50 회가 tRFCpb(128 CK) 안에, 최소 간격 80 CK.
+          ///   (P1_crosscheck.md:393 이 이미 "REFpb -> REFab = tRFCpb" 를 누락으로
+          ///    적어 두었는데 P5-04 도 B-1 도 그 줄을 읽지 않았다.)
+          {.level = "rank", .preceding = {"REFpb"}, .following = {"REFab", "RFMab"}, .latency = V("nRFCpb")},
+          {.level = "rank", .preceding = {"RFMpb"}, .following = {"REFab", "RFMab"}, .latency = V("nRFMpb")},
           /// ⚠ [P5-04] **precharge -> REFpb 제약이 하나도 없었다.** preq 가 PRE/PREA 를
           ///   발행시킨 **바로 다음 사이클**에 REFpb 가 나갈 수 있었다 — tRP 가
           ///   per-bank refresh 앞에서 전혀 강제되지 않았다.
-          ///   REFab 쪽에는 같은 제약이 처음부터 있었는데(위 nRCab/nRPpb/nRPab 행)
-          ///   per-bank 경로만 빠져 있었다. all-bank 를 먼저 만들고 per-bank 를 그
-          ///   대칭으로 추가하면서 이 세 줄을 빠뜨린 것이다 (P5 교차검증).
-          {.level = "rank", .preceding = {"ACT-1"}, .following = {"REFpb", "RFMpb"}, .latency = V("nRCab")},
-          {.level = "rank", .preceding = {"PRE"},   .following = {"REFpb", "RFMpb"}, .latency = V("nRPpb")},
+          ///
+          /// ⚠⚠ [B-1 정정] P5-04 는 그 세 줄을 **REFab 행에서 그대로 옮겨** 왔고,
+          ///   그것이 두 번째 오류였다. all-bank 와 per-bank 는 전제가 다르다:
+          ///
+          ///     REFab : 랭크의 **모든** bank 가 precharge 돼 있어야 한다
+          ///             -> "랭크의 마지막 ACT 로부터 tRC" 가 **맞다**
+          ///     REFpb : **대상 bank(쌍)만** precharge 돼 있으면 된다
+          ///             -> 랭크의 다른 bank 의 ACT/PRE 는 **아무 상관이 없다**
+          ///
+          ///   `{ACT-1 -> REFpb @ rank, nRCab}` 는 JEDEC 에 없는 제약이다. 게다가
+          ///   랭크에 ACT 가 6.3 사이클마다 나오는 워크로드에서 nRCab = 68 이면
+          ///   REFpb 는 사실상 **영원히 준비되지 않는다** — 쌍을 닫아 놓고 기다리는
+          ///   동안 bank 가 다시 열려 PREA 폴백이 늘었다 (722 -> 906 으로 **악화**).
+          ///   삭제한다. 대상 bank 의 tRAS+tRP 는 preq 가 PRE 를 요구하는 것으로
+          ///   이미 함의된다.
+          ///
+          ///   tRP 는 **대상 bank 의 PRE** 로부터 걸어야 하므로 bank 레벨로 내린다.
+          ///   그러려면 REFpb/RFMpb 의 scope 가 bank 여야 한다 (check_ready 는 scope
+          ///   에서 재귀를 멈춘다) — 위 m_command_scopes 를 rank -> bank 로 바꿨다.
+          ///   PREA 는 랭크 전체를 닫으므로 rank 레벨이 맞다.
+          ///   ⚠ 쌍 상대의 tRP 는 `check_ready` 오버라이드가 함께 검사한다.
+          {.level = "bank", .preceding = {"PRE"},   .following = {"REFpb", "RFMpb"}, .latency = V("nRPpb")},
           {.level = "rank", .preceding = {"PREA"},  .following = {"REFpb", "RFMpb"}, .latency = V("nRPab")},
 
           /*** RFM — [CODE-04] 이전에는 nRFMab/nRFMpb 를 계산만 하고 **어떤 제약에도
@@ -1659,8 +2027,14 @@ class LPDDR5X : public IDRAM, public Implementation {
            *   [DS] T240: tRFMpb > tRFCpb (170 vs 120) — RFM 을 REFpb 비용으로 모델링하면
            *   약 40 % 과소계상한다.
            *
-           *   ⚠ bank 레벨의 following 목록에 rank-scope 커맨드(REFpb/RFMpb)를 넣지 말 것.
-           *     node.h::check_ready 가 scope 레벨에서 재귀를 멈추므로 조회되지 않는 死코드다.
+           *   ⚠ bank 레벨 following 은 **그 커맨드의 scope 가 bank 이상일 때만** 조회된다
+           *     (node.h::check_ready 가 scope 에서 재귀를 멈춘다).
+           *       REFab / RFMab : scope = rank  -> bank 레벨에 넣으면 **死코드**
+           *       REFpb / RFMpb : scope = bank  -> bank 레벨이 **유효하다** (B-1 에서 내렸다)
+           *     ⚠⚠ 이 주석은 한때 "REFpb/RFMpb 를 넣지 말 것" 이라고 단언했다. B-1 이
+           *       scope 를 내린 뒤에도 그 문장이 남아 있었고, 그대로 따르면 PRE -> REFpb 의
+           *       tRP 강제가 통째로 사라진다 (실측: lp5x_perbank -3.4%, 쌍 상대 거부
+           *       6,826/7,743 = 88% 가 그 제약에서 나온다). 교차검증 T-4/SCOPE-02.
            ***/
           {.level = "rank", .preceding = {"ACT-1"}, .following = {"RFMab"}, .latency = V("nRCab")},
           {.level = "rank", .preceding = {"PRE"},   .following = {"RFMab"}, .latency = V("nRPpb")},
@@ -1708,24 +2082,32 @@ class LPDDR5X : public IDRAM, public Implementation {
           /// [P1-15/F6] REFpb 가 대상 bank 를 실제로 블로킹하도록 nRFCpb 를 건다.
           ///   이전에는 nRFCpb 가 어떤 제약에도 쓰이지 않아 REFpb 직후 ACT 가 가능했다.
           ///
-          /// ⚠⚠ **쌍 의미가 타이밍에 없다** (P5 교차검증 PBR-2 / H-4).
-          ///   REFpb 는 bank **쌍** 연산이라고 선언(E-3)해 놓고, 이 제약은 bank 레벨이라
-          ///   **주소가 가리키는 bank 하나만** 막는다. 짝 bank 는 위 rank 레벨
-          ///   nPBR2ACT(8 cycle) 만 지나면 곧바로 ACT 할 수 있다.
-          ///   게다가 매니저가 항상 쌍의 **짝수** flat bank 를 주소에 넣으므로
-          ///   **홀수 flat bank 8개는 refresh 로 인해 한 번도 블록되지 않는다.**
+          /// ⚠ **이 두 줄은 주소가 가리키는 bank 몫만 담당한다.** 쌍 상대에는
+          ///   `apply_pair_timing` 이 같은 커맨드의 타이밍을 그 노드에 직접 적용하고,
+          ///   `check_ready` 오버라이드가 상대의 준비 상태도 함께 본다. **둘을 같이 읽을 것.**
           ///
-          ///   근본 원인: Ramulator 의 타이밍은 커맨드 주소를 따라 노드 계층을 내려가며
-          ///   적용되는데, 그 계층에 "bank 쌍" 이라는 레벨이 없다. 정확히 모델링하려면
-          ///   org 에 bankpair 레벨을 넣거나(침습적) 형제 노드에 타이밍을 거는 기구가
-          ///   필요하다 — 둘 다 프레임워크 변경이다.
-          ///
-          ///   → **per-bank refresh 의 성능 수치를 인용하지 말 것.** 이 모델은
-          ///     블로킹 폭을 절반으로 과소평가하면서(1 bank vs 2), preq 의 PREA 폴백으로
-          ///     precharge 비용은 과대평가한다(rank 전체 vs 쌍). 두 오차의 방향이 반대라
-          ///     상쇄량을 알 수 없다. `refpb_prea_fallback` stat 이 후자의 규모를 낸다.
+          /// ⚠⚠ 이 자리에 있던 "쌍 의미가 타이밍에 없다 / 홀수 flat bank 8개는 refresh 로
+          ///   한 번도 블록되지 않는다 / per-bank 성능 수치를 인용하지 말 것" 블록은
+          ///   **B-1 에서 해소되어 삭제했다.** 그 주석을 남겨 둔 탓에 코드는 고쳐졌는데
+          ///   바로 위에서 "아직 안 고쳐졌다" 를 읽게 되는 상태가 됐고, 교차검증이
+          ///   그것을 지적했다 (T-5 / CD-8 / DOC-03). 남은 인용 제약은 쌍 의미가 아니라
+          ///     (a) `priority_blocks_channel` 이 P5-02 의 **부호를 바꾼다** (P5-12)
+          ///     (b) REFpb 에너지 진폭 `IDD5pb_burst` 가 [EST] 다
+          ///   두 가지이며 `results/P5-02_perbank_vs_allbank.md` 가 그것을 명시한다.
           {.level = "bank", .preceding = {"REFpb"}, .following = {"ACT-1", "RD16", "WR16"}, .latency = V("nRFCpb")},
           {.level = "bank", .preceding = {"RFMpb"}, .following = {"ACT-1", "RD16", "WR16"}, .latency = V("nRFMpb")},
+          /// ⚠ [B-1 교차검증 SCOPE-07 / T-8] **auto-precharge -> per-bank 유지보수** 제약.
+          ///   REFab 쪽에는 rank 레벨로 처음부터 있는데(`RD16A/WR16A -> REFab`) per-bank 만
+          ///   빠져 있었다. REFpb/RFMpb 는 scope 가 bank 이므로 bank 레벨에 건다.
+          ///   ⚠ **오늘은 no-op 이다** — `m_request_translations` 에 auto-precharge 요청이
+          ///     없고 어떤 preq 도 RD16A/WR16A 를 반환하지 않아 두 커맨드가 발행되지 않는다
+          ///     (ClosedRowPolicy 도 close-row = 명시적 PRE 를 쓴다). 그래서 골든이 바뀌지
+          ///     않는 지금 넣어 둔다. 배선하는 순간 이 줄이 없으면 REFpb 가
+          ///     nBL_min+nRBTP+nRPpb = 28 CK **이르게** 나간다 (tRFCpb 128 창의 22%).
+          {.level = "bank", .preceding = {"RD16A"}, .following = {"REFpb", "RFMpb"},
+           .latency = V("nBL_min") + V("nRBTP") + V("nRPpb")},
+          {.level = "bank", .preceding = {"WR16A"}, .following = {"REFpb", "RFMpb"},
+           .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR") + V("nRPpb")},
         }
       );
       #undef V
@@ -1789,8 +2171,56 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   I3  타이밍 정합: nRC >= nRAS + nRPpb,  nRPab >= nRPpb,  nRFCab > nRFCpb
      *   I4  무공백 조건: nCCD <= nBL16
      *   I5  구조 제약  : channel_width == dq,  prefetch == native_BL
+     *   I6  scope 결합 : REFpb/RFMpb 는 bank scope 여야 한다 (B-1 SCOPE-03)
      *********************************************************************/
     void check_invariants() {
+      /*** I6  scope 결합 — [B-1 교차검증 SCOPE-03] ***********************
+       * REFpb/RFMpb 의 scope 가 **bank** 여야 populate_timingcons 의
+       * `{bank, PRE -> REFpb/RFMpb, nRPpb}` 가 조회된다 (node.h::check_ready 는
+       * scope 에서 재귀를 멈춘다). rank 로 되돌리면 그 제약이 **조회되지 않는
+       * 死코드**가 되어 tRP 강제가 조용히 사라진다.
+       * ⚠ 크기: scope 를 rank 로 되돌린 격리 빌드에서 lp5x_perbank 가 **-3.4%** 였다
+       *   (B-1 교차검증 T-4 의 격리 측정). "쌍 상대 거부 6,826/7,743 = 88%" 는
+       *   그 검증자가 `check_ready` 에 계수기를 넣은 **계측 빌드**의 값이고 인도된
+       *   트리에는 그 카운터가 없다 — 재현하려면 계측을 다시 넣어야 한다 (NUM-19).
+       * 그 결합을 지키는 방어가 하나도 없었으므로 여기서 묶는다.
+       * (컴파일 시점 assert 는 불가능하다 — ImplLUT::operator[] 가 constexpr 이 아니다.)
+       ******************************************************************/
+      // ⚠ 두 가지 함정을 피한다:
+      //   (1) `m_levels(int)` 는 consteval 이라 **런타임 인덱스를 받지 못한다** —
+      //       레벨 인덱스를 이름으로 되돌리려 하면 컴파일이 깨진다.
+      //   (2) `m_command_scopes["문자열"]` 은 **인스턴스화 자체가 불가능하다.**
+      //       spec.h:274-277 의 `ImplLUT::operator[](std::string)` 본체가
+      //       `std::vector<int>::operator[]` 를 부르는데 이 특수화의 기반은
+      //       `std::array<int,N>` 이다 (upstream 잠복 버그, 쓰는 곳이 없어 안 드러났다).
+      //       그래서 node.h 처럼 **int 로 인덱싱**한다.
+      const int bank_lv = m_levels["bank"];
+      struct PbCmd { const char* name; int cmd; int end_cmd; };
+      const PbCmd pb_cmds[] = {
+        {"REFpb", m_commands("REFpb"), m_commands("REFpb_end")},
+        {"RFMpb", m_commands("RFMpb"), m_commands("RFMpb_end")},
+      };
+      for (const auto& e : pb_cmds) {
+        const std::string name(e.name);
+        const int sc = m_command_scopes[e.cmd], sc_end = m_command_scopes[e.end_cmd];
+        if (sc != bank_lv) {
+          throw ConfigurationError(
+              "LPDDR5X: {} must be bank-scoped, but m_command_scopes puts it at level "
+              "index {} (bank is {}). The bank-level {{PRE -> {}, nRPpb}} timing "
+              "constraint is only consulted down to the command's scope, so a coarser "
+              "scope silently removes tRP enforcement before per-bank maintenance "
+              "(measured -3.4% runtime on lp5x_perbank). If you intend to change the "
+              "scope, delete that constraint explicitly and state where tRP is enforced.",
+              name, sc, bank_lv, name);
+        }
+        if (sc_end != sc) {
+          throw ConfigurationError(
+              "LPDDR5X: {}_end is at level index {} but {} is at {} - they must match, "
+              "otherwise a bank-level end-of-maintenance lambda would never run "
+              "(see SCOPE-06).", name, sc_end, name, sc);
+        }
+      }
+
       const int    dq       = m_organization.dq;
       const int    rate     = m_timing_vals("rate");
       const int    nBL_min  = m_timing_vals("nBL_min");
@@ -2091,8 +2521,13 @@ class LPDDR5X : public IDRAM, public Implementation {
         }
         if (pair_open_elsewhere) {
           // ⚠ 이 폴백이 얼마나 자주 도는지가 per-bank refresh 결과의 **해석을 좌우한다**.
-          //   실측 909 REFpb 중 657회(72%) — 즉 대부분의 REFpb 가 rank 전체를
-          //   precharge 하고 시작한다. per-bank 의 지연 이점이 그만큼 사라진다.
+          //   ⚠⚠ B-1 이후로는 **거의 돌지 않는다.** `BankPairCloser` 가 쌍의 두 bank 를
+          //     각자의 주소로 명시적으로 닫으므로 preq 가 이 분기에 도달하지 않는다 —
+          //     인도된 트리의 22 개 골든 전부에서 `n_PREA = 0`, `refpb_prea_preq_evals = 0`.
+          //   ⚠ 한때 "실측 909 REFpb 중 657회(72%) — 대부분의 REFpb 가 rank 전체를
+          //     precharge 하고 시작한다" 고 적었다. **B-1 이전 값**이고, 게다가 657 은
+          //     평가 수여서 발행 수와 혼동된 값이다 (교차검증 NUM-04).
+          //     이 분기의 규모는 반드시 **n_PREA** 로 볼 것.
           // ⚠ preq 는 **스케줄 시도마다** 불린다. 여기서 그냥 세면 REFpb 수가 아니라
           //   평가 횟수가 나온다 (실측 909 REFpb 에 19,144 평가). 랭크별 플래그를
           //   세우고 REFpb 가 **실제로 발행될 때** 집계한다.
@@ -2291,6 +2726,35 @@ class LPDDR5X : public IDRAM, public Implementation {
     void set_powers() {
       m_powers.resize(m_levels.size(), std::vector<PowerFunc_t<Node>>(m_commands.size()));
       m_drampower_enable = param<bool>("drampower_enable").default_val(false);
+      /*******************************************************************
+       * [B-1 교차검증 SR-03] **구조/프로토콜 stat 은 전력 게이트 앞에서 등록한다.**
+       *   아래 stat 들은 전력 모델과 무관하다 (커맨드 수, 예약, org 크기).
+       *   그런데 `set_powers()` 의 `if (!m_drampower_enable) return;` **뒤에**
+       *   있어서, 기본 구성(drampower_enable: false)에서 **전부 사라졌다.**
+       *   그러면 V-10 의 `n_PREA <= n_REFab + n_RFMab` 안전 검사가 기본
+       *   구성에서 조용히 없어진다 — 방어선이 있다고 착각하게 된다.
+       *   실증: `-p MemorySystem.DRAM.drampower_enable=false` 로 실행하면
+       *   9 종이 출력에서 사라졌다.
+       ******************************************************************/
+      register_stat(s_refpb_prea_fallback).name("refpb_prea_preq_evals");
+      register_stat(s_n_prea).name("n_PREA");
+      register_stat(s_n_pre_cmd).name("n_PRE_cmd");
+      register_stat(s_refpb_pair_applied).name("refpb_pair_applied");
+      register_stat(s_reserve_blocked_cycles).name("refpb_reserve_blocked_cycles");
+      register_stat(s_reserve_leaked).name("refpb_reserve_leaked");
+      register_stat(s_refpb_bank_timing).name("refpb_bank_timing_applied");
+      // ⚠ [B-1 교차검증 CD-4] 미지정(-1) REFpb 검사의 기대값이 상수 16 으로 하드코딩됐던
+      //   것은 참조하던 stat 이 **존재하지 않았기** 때문이다. 그 stat 을 낸다.
+      //   ⚠⚠ 이 등록을 한 번 유실한 적이 있다 — 변이시험이 도는 중에 이 파일을 편집했고
+      //     하네스가 .mutbak 으로 복원하며 덮어썼다. 그런데 불변식 파일은 SRCS 가 아니라
+      //     살아남아, **불변식이 없는 stat 을 assert 하는** 상태로 V-10 이 RED 가 됐다.
+      //     (그 상태에서 prove_cross_derivation.py 는 기준선을 확인하지 않으므로 모든
+      //      변이를 "검출" 로 세어 7/7 을 찍었다 — 검출력 0 인데 100% 보고.)
+      m_bank_per_rank = banks_per_rank();
+      register_stat(m_bank_per_rank).name("org_bank_per_rank");
+      // [B-1 교차검증 HC-07] 쌍 크기도 낸다 — 불변식이 2 를 리터럴로 박지 않게 한다.
+      m_pair_size_stat = m_pair_size;
+      register_stat(m_pair_size_stat).name("org_pair_size");
       if (!m_drampower_enable) {
         return;
       }
@@ -2443,7 +2907,6 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(s_refpb_energy_unvalidated).name("refpb_energy_unvalidated");
       register_stat(m_idd_set_edvfsc).name("idd_set_is_edvfsc");
       register_stat(s_refab_amplitude_borrowed).name("rfm_amplitude_borrowed_from_idd5");
-      register_stat(s_refpb_prea_fallback).name("refpb_prea_fallback");
       // [P4-11] 항별 에너지 분해 (nJ). P4-17 열 계산과 논문 breakdown 의 입력.
       register_stat(s_e_background).name("energy_nJ_background");
       register_stat(s_e_refab).name("energy_nJ_refab");

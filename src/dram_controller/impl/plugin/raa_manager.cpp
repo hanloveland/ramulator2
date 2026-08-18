@@ -4,6 +4,7 @@
 #include "base/base.h"
 #include "dram_controller/controller.h"
 #include "dram_controller/plugin.h"
+#include "dram_controller/impl/bank_pair_closer.h"
 
 // params/rfm.csv 에서 생성. `python3 scripts/gen_presets.py` 로 재생성한다.
 #include "RFM_presets.inc"
@@ -22,13 +23,17 @@ namespace Ramulator {
  *     리셋식  : RFM 1회가 그 시점의 누적을 통째로 없앤다
  *     감산식  : 누적이 RAADEC 를 넘는 만큼 남아 다음 RFM 을 앞당긴다
  *
- * ⚠⚠ **그러나 shipped 정책에서는 둘이 수학적으로 동일하다** (P5 교차검증 확정).
- *   RAA 가 RAAIMT 에 닿는 즉시 RFM 을 쏘고, RAADEC = 2 x RAAIMT 로 감산하며,
- *   REF 도 RAAIMT 만큼 감산하므로 카운터가 항상 0 으로 클램프된다.
- *   변이시험에서 감산을 리셋으로 바꿔도 **19 골든 전부 통과**한다.
- *   차이를 보려면 RAADEC < RAAIMT 이거나 RFM 발행이 지연되어 RAA 가 RAADEC 를
- *   넘어 누적되어야 한다. 즉 이 플러그인의 차별점은 **현재 구성에서 관측되지 않는다** —
- *   구조는 JEDEC 을 따르되, 그 사실을 결과의 근거로 쓰지 말 것.
+ * ⚠⚠ **이 자리에 있던 "관측 불가" 판정을 철회한다** (B-2, 그리고 B-1 교차검증 NUM-01).
+ *   원문은 "shipped 정책에서 감산식과 리셋식이 수학적으로 동일하고, 변이시험에서
+ *   감산을 리셋으로 바꿔도 19 골든 전부 통과하므로 이 플러그인의 차별점은 현재
+ *   구성에서 관측되지 않는다" 였다. **셋 다 지금은 틀렸다:**
+ *     - 동일한 것은 `rfm_policy: eager`(RAAIMT 에 닿는 즉시 발행) 에서만이다.
+ *       그 발동 정책은 **JEDEC 이 요구하지 않는다** — RAAIMT 는 하한, RAAMMT 가 상한,
+ *       그 사이는 컨트롤러 재량이다. 즉 모델이 스스로 관측 불가로 만든 것이었다.
+ *     - `rfm_policy: lazy` 에서 RAADEC 48 vs 96 이 **RFM 110 회 vs 57 회(1.93배)** 로 갈린다.
+ *     - 그 차이를 고정하는 골든(`lp5x_raa_lazy`)이 생긴 뒤로 변이 (P5)(감산->리셋)는
+ *       **검출된다**. `EXPECTED_UNDETECTED` 에서 그 항목을 지웠다 (교차검증 CD-5).
+ *   -> 논문에는 **두 정책 x 두 RAADEC 정의를 밴드로** 제시할 것.
  *
  * ## 모델
  *
@@ -56,12 +61,19 @@ namespace Ramulator {
  *
  * 실제 논거는 이것이다:
  *
- *     RFMTH = RAAIMT x tRC(abs min)
+ *     RFMTH = RAAIMT x tRC(abs min) / banks_per_counter
  *     tREFIe <= RFMTH  ->  **RFM 자체가 불필요**
  *
  * refresh 주기 안에 RAAIMT 개의 ACT 를 물리적으로 넣을 수 없기 때문이다.
- * 분기점 RAAIMT ~= 65 (tRC 60 ns, tREFI 3.906 us). 즉 세대 차이는 "2.3배 빈도" 가
- * 아니라 **RFM off <-> on 의 질적 차이**다. 이 플러그인은 그 판정을 stat 으로 낸다.
+ * ⚠⚠ **`/ banks_per_counter` 를 빼뜨리면 임계가 2배가 되어 판정이 뒤집힌다**
+ *   (P5 교차검증 CRITICAL). RAA 카운터 하나가 bank 2 개를 덮으므로 그 bank 들의 tRC 는
+ *   **병렬로** 흐른다. 2022 세대(RAAIMT 112): 잘못된 식 6.829 us > tREFI 3.907 us 로
+ *   "불필요", 올바른 식 **3.414 us < 3.907 us** 로 **필요**.
+ *   이 헤더는 정정 전 식을 계속 적고 있었다 (교차검증 NUM-07/NUM-12).
+ * ⚠ 그래서 분기점도 다시 계산해야 한다: 위 식으로 RAAIMT ~= 130 (tRC 60 ns,
+ *   tREFI 3.906 us, banks_per_counter 2). **실측 5 die 는 전부 그 아래이므로
+ *   전부 "RFM 필요" 다** — 원문이 말한 "off <-> on 의 질적 차이" 는 관측되지 않는다
+ *   (results/T3-4_rfm_gate.md §2). 이 플러그인은 그 판정을 `raa_rfmth_us` 로 낸다.
  *
  * ## ⚠ hard block 의 한계 (정직하게)
  *
@@ -90,6 +102,14 @@ class RAAManager : public IControllerPlugin, public Implementation {
     int m_banks_per_counter = 2, m_counters_per_rank = 8;
     std::string m_die;
     bool m_per_bank_rfm = false;
+    // [PBR-2] per-bank RFM 도 **쌍이 닫혀 있어야** 한다. REFpb 와 같은 문제이고
+    //   같은 해법을 쓴다 (bank_pair_closer.h).
+    //   ⚠ 이쪽을 빼놓으면 RFMpb 만 PREA 로 떨어진다 — B-1 중간 단계에서 실제로
+    //     그랬다 (lp5x_raa_pb: n_PREA 275 -> 378 로 **악화**).
+    BankPairCloser m_closer;
+    std::vector<int> m_closing_mask;   // 카운터별 close 요청 비트
+    std::vector<int> m_rfm_flat;       // 카운터별 대상 쌍의 첫 flat bank
+    int m_banks_per_bg = -1;
     bool m_lazy = false;          // [B-2] RFM 발동 정책
     int  m_lazy_margin = 8;       //   lazy 에서 RAAMMT 아래로 남기는 여유
     int  m_trigger = -1;          //   실제 발동 임계 (stat 으로 노출)
@@ -174,6 +194,23 @@ class RAAManager : public IControllerPlugin, public Implementation {
       m_cmd_act1  = m_dram->m_commands("ACT-1");
       m_cmd_refab = m_dram->m_commands("REFab");
       m_cmd_refpb = m_dram->m_commands("REFpb");
+      // ⚠ [B-1 교차검증 PAIR-09] RAA 카운터의 bank 그룹 크기와 **per-bank 유지보수
+      //   그룹 크기**가 서로 맞는지 검사한다. 지금은 preset 이 전부 2 라 일치하지만,
+      //   `banks_per_counter = 4` 인 die 를 추가하면 retry_closing 이 4 bank 중 2 개만
+      //   닫고 RFMpb 를 큐에 넣는다 -> preq 가 나머지 때문에 PREA 를 요구하고,
+      //   B-1 이 없앴다고 보고한 PREA 폴백이 **그 구성에서만 조용히 되살아난다.**
+      //   골든이 없는 구성이므로 아무도 못 잡는다. 그래서 여기서 막는다.
+      if (m_banks_per_counter % BankPairCloser::PAIR != 0) {
+        throw ConfigurationError(
+            "RAAManager: banks_per_counter ({}) is not a multiple of the per-bank "
+            "maintenance group size ({}). RFMpb closes one group at a time, so a counter "
+            "that spans a non-integral number of groups would leave banks open and fall "
+            "back to PREA - silently undoing the per-bank behaviour. Extend "
+            "BankPairCloser to close banks_per_counter banks before allowing this die.",
+            m_banks_per_counter, BankPairCloser::PAIR);
+      }
+      m_closer.init(m_dram, m_ctrl);
+      m_banks_per_bg = m_dram->get_level_size("bank");
       m_cmd_rfmab = m_dram->m_commands("RFMab");
       m_cmd_rfmpb = m_dram->m_commands("RFMpb");
 
@@ -192,10 +229,13 @@ class RAAManager : public IControllerPlugin, public Implementation {
       m_raa.assign(m_num_ranks * m_counters_per_rank, 0);
       m_pending.assign(m_raa.size(), 0);
 
+      m_closing_mask.assign(m_raa.size(), 0);
+      m_rfm_flat.assign(m_raa.size(), 0);
       register_stat(s_rfm_issued).name("raa_rfm_issued");
       register_stat(s_raa_overshoot_acts).name("raa_overshoot_acts");
       register_stat(s_raa_max).name("raa_max_observed");
       register_stat(s_rfm_send_failed).name("raa_rfm_send_failed");
+      register_stat(m_closer.s_pre_issued).name("raa_pair_pre_issued");
       register_stat(s_ref_decrements).name("raa_ref_decrements");
       register_stat(s_rfm_decrements).name("raa_rfm_decrements");
       register_stat(s_die_supports_arfm).name("raa_die_supports_arfm");
@@ -208,6 +248,12 @@ class RAAManager : public IControllerPlugin, public Implementation {
 
     void update(bool request_found, ReqBuffer::iterator& req_it) override {
       m_clk++;
+      // [PBR-2] 쌍을 닫는 중인 카운터를 매 사이클 재시도한다.
+      //   ⚠ **`request_found` 앞에 둔다.** 우선순위 버퍼 head 가 준비 안 되면
+      //     컨트롤러는 아무 요청도 못 고르고(`schedule_request` 가 false 반환),
+      //     그러면 여기서 return 해 버려 close 요청을 영영 못 넣는다.
+      //   ⚠ req_it 를 만지지 않는다 — request_found 가 false 면 유효하지 않다.
+      retry_closing();
       if (!request_found) return;
 
       // --- REF 도 RAA 를 감산한다 (CRITICAL #2) ---
@@ -232,7 +278,12 @@ class RAAManager : public IControllerPlugin, public Implementation {
             const int before = m_raa[i];
             m_raa[i] = std::max(0, before - dec);
             s_dec_applied += before - m_raa[i];
-            m_pending[i] = 0;
+            // ⚠ [B-1 교차검증 PAIR-05] **state 2(쌍 닫는 중)는 건드리지 않는다.**
+            //   랭크 전체를 0 으로 덮으면 이미 close-row 를 큐에 넣은 카운터가
+            //   상태를 잃고, m_closing_mask 도 정리되지 않아 그 쌍이 영영 닫히지
+            //   않는다(비트가 서 있어 재발행도 안 한다). REFab 이 감산했더라도
+            //   진행 중인 RFM 을 끝내는 편이 보수적이다.
+            if (m_pending[i] != 2) m_pending[i] = 0;
           }
         }
         (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
@@ -249,7 +300,12 @@ class RAAManager : public IControllerPlugin, public Implementation {
             const int before = m_raa[i];
             m_raa[i] = std::max(0, before - dec);
             s_dec_applied += before - m_raa[i];
-            m_pending[i] = 0;
+            // ⚠ [B-1 교차검증 PAIR-05] **state 2(쌍 닫는 중)는 건드리지 않는다.**
+            //   랭크 전체를 0 으로 덮으면 이미 close-row 를 큐에 넣은 카운터가
+            //   상태를 잃고, m_closing_mask 도 정리되지 않아 그 쌍이 영영 닫히지
+            //   않는다(비트가 서 있어 재발행도 안 한다). REFab 이 감산했더라도
+            //   진행 중인 RFM 을 끝내는 편이 보수적이다.
+            if (m_pending[i] != 2) m_pending[i] = 0;
           }
           (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
         } else if (r0 >= 0) {
@@ -260,7 +316,12 @@ class RAAManager : public IControllerPlugin, public Implementation {
             const int before = m_raa[i];
             m_raa[i] = std::max(0, before - dec);
             s_dec_applied += before - m_raa[i];
-            m_pending[i] = 0;
+            // ⚠ [B-1 교차검증 PAIR-05] **state 2(쌍 닫는 중)는 건드리지 않는다.**
+            //   랭크 전체를 0 으로 덮으면 이미 close-row 를 큐에 넣은 카운터가
+            //   상태를 잃고, m_closing_mask 도 정리되지 않아 그 쌍이 영영 닫히지
+            //   않는다(비트가 서 있어 재발행도 안 한다). REFab 이 감산했더라도
+            //   진행 중인 RFM 을 끝내는 편이 보수적이다.
+            if (m_pending[i] != 2) m_pending[i] = 0;
           }
           (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
         }
@@ -269,7 +330,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
 
       // --- ACT 누적 ---
       // ⚠ **ACT-1 만 센다.** LPDDR5X 는 2단 ACT 이고 `m_command_meta` 는 ACT-1 과
-      //   ACT-2 를 **둘 다** is_opening=true / scope=row 로 선언한다 (LPDDR5X.cpp:250-251).
+      //   ACT-2 를 **둘 다** is_opening=true / scope=row 로 선언한다 (LPDDR5X.cpp 의 m_command_meta 표).
       //   `is_opening && scope == row` 로 거르면 한 번의 activation 을 **두 번** 센다 —
       //   실측으로 RAA 가 79,967 이 아니라 159,934 를 보고 RFM 이 정확히 2배 발행됐다.
       //   같은 파일의 전력 모델(:2266)이 이 함정을 명시적으로 경고하는데도 여기서
@@ -309,12 +370,57 @@ class RAAManager : public IControllerPlugin, public Implementation {
         if (m_bg_level >= 0) addr[m_bg_level] = -1;
         addr[m_bank_level] = -1;
       }
+      if (m_per_bank_rfm) {
+        // 대상 쌍을 닫아야 한다. **여기서 상태를 보면 안 된다.**
+        //
+        // ⚠⚠ 플러그인의 update() 는 컨트롤러가 `issue_command` 를 부르기
+        //   **직전**에 실행된다 (generic_dram_controller 의 plugin->update / issue_command 순서). 즉 지금
+        //   DRAM 상태에는 **이 ACT 가 아직 반영돼 있지 않다** — 대상 bank 가
+        //   닫힌 것처럼 보인다. 여기서 ensure_closed 를 부르면 "이미 닫혔다" 는
+        //   답을 받아 RFMpb 를 곧바로 큐에 넣고, 그 직후 이 ACT 가 bank 를 연다.
+        //   그러면 RFMpb 의 preq 가 다시 precharge 를 요구하고 PREA 로 간다.
+        //   실측: 그렇게 했을 때 lp5x_raa_pb 의 n_PREA 가 **256 건**이나 남았다.
+        //   (LPDDR5X::issue_command 의 순서 주석이 경고하는 것과 같은 함정이다.)
+        //
+        // -> 항상 "닫는 중" 상태로 들어가고, **다음 사이클**의 retry_closing 이
+        //    ACT 가 반영된 상태를 보고 판단하게 한다.
+        const int bg = (m_bg_level >= 0 && addr[m_bg_level] >= 0) ? addr[m_bg_level] : 0;
+        // [PAIR-09] 쌍 크기를 박지 않는다 — closer 와 같은 상수를 쓴다.
+        const int P = BankPairCloser::PAIR;
+        m_rfm_flat[idx] = ((bg * m_banks_per_bg + addr[m_bank_level]) / P) * P;
+        m_pending[idx] = 2;
+        // [PBR-A1] 쌍을 예약한다 — 해제는 RFMpb 가 실제로 발행될 때 장치가 한다.
+        for (int k = 0; k < P; k++)
+          m_dram->notify("refresh_reserve", res_key(rank, m_rfm_flat[idx] + k));
+        return;
+      }
       Request rfm(addr, m_rfm_req_id);
       if (m_ctrl->priority_send(rfm)) {
         s_rfm_issued++;
         m_pending[idx] = 1;      // 감산은 그 RFM 이 **실제로 발행될 때** 위에서 한다
       } else {
         s_rfm_send_failed++;
+      }
+    };
+
+    /** LPDDR5X 의 refresh 예약 테이블 인덱스 — [ch][rank][flat bank] 평탄화. */
+    uint64_t res_key(int r, int flat) const {
+      return (uint64_t)((m_ctrl->m_channel_id * m_num_ranks + r)
+                        * m_dram->get_level_size("bankgroup")
+                        * m_dram->get_level_size("bank") + flat);
+    }
+
+    /** 쌍이 닫히기를 기다리는 카운터를 재시도한다 (m_pending == 2). */
+    void retry_closing() {
+      if (!m_per_bank_rfm) return;
+      for (size_t i = 0; i < m_pending.size(); i++) {
+        if (m_pending[i] != 2) continue;
+        const int rank = (int)i / m_counters_per_rank;
+        if (!m_closer.ensure_closed(rank, m_rfm_flat[i], m_cmd_rfmpb, m_closing_mask[i]))
+          continue;
+        Request rfm(m_closer.make_addr(rank, m_rfm_flat[i]), m_rfm_req_id);
+        if (m_ctrl->priority_send(rfm)) { s_rfm_issued++; m_pending[i] = 1; }
+        else s_rfm_send_failed++;
       }
     };
 

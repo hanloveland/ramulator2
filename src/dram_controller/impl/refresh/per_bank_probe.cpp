@@ -102,8 +102,9 @@ class PerBankProbe : public IRefreshManager, public Implementation {
       for (int r = 0; r < m_num_ranks; r++) {
         // ⚠ **이 주소 형태가 요점이다.** bankgroup / bank 가 -1 로 남는다.
         std::vector<int> addr_vec(m_dram_org_levels, -1);
-        addr_vec[0] = m_ctrl->m_channel_id;
-        addr_vec[1] = r;
+        // [B-1 교차검증 HC-06] 레벨을 **이름으로** 조회한다 (0/1 리터럴 제거).
+        addr_vec[m_dram->m_levels("channel")] = m_ctrl->m_channel_id;
+        addr_vec[m_dram->m_levels("rank")] = r;
         const bool rfm = m_emit_rfm && (m_tick_parity & 1);
         Request req(addr_vec, rfm ? m_rfm_req_id : m_ref_req_id);
         // 프로브이므로 거부되면 조용히 넘어간다 — 컨트롤러가 바쁠 수 있고,

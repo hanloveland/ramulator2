@@ -124,6 +124,25 @@ class IDRAM : public Clocked<IDRAM> {
     virtual bool check_node_open(int command, const AddrVec_t& addr_vec) = 0;
 
     /**
+     * @brief    부작용 없는 bank 상태 질의. 미지원 구현은 -1 을 반환한다.
+     * @return   0 = closed / 1 = 활성화 진행 중(2단 ACT 의 중간 상태) / 2 = open / -1 = 미지원
+     *
+     * ⚠ 왜 필요한가: 상태를 알고 싶을 때 `get_preq_command` 를 대신 쓰면 두 가지가 깨진다.
+     *   (1) preq 는 **부작용을 갖는다** — LPDDR5X 의 REFpb preq 는 stat 을 올리므로
+     *       질의만 해도 카운터가 오염된다 (B-1 교차검증 PAIR-06).
+     *   (2) preq 는 "PRE 가 필요한가" 만 답하므로 **활성화 중간 상태를 구분하지 못한다.**
+     *       LPDDR5 의 2단 ACT 에서 Pre-Opened bank 에 PRE 를 걸면
+     *       `Lambdas::Preq::Bank::RequireBankClosed` 가 `std::exit(-1)` 한다 (PAIR-11).
+     *   `check_node_open` 도 대안이 아니다 — `m_rowopens` 에 등록된 커맨드에만 답한다.
+     *
+     * ⚠⚠ 이 virtual 을 추가하면 **vtable 레이아웃이 바뀐다.** 증분 빌드가 일부
+     *   오브젝트만 갱신하면 가상 호출이 엉뚱한 슬롯으로 가고, 크래시가 아니라 조용히
+     *   틀린 값이 나온다 (실측: raa_activates_counted 가 정확히 2배). `scripts/build.sh`
+     *   가 이 헤더의 해시를 스탬프로 남겨 변경 시 전체 재빌드한다.
+     */
+    virtual int query_bank_state(const AddrVec_t& addr_vec) { return -1; };
+
+    /**
      * @brief     An universal interface for the host to change DRAM configurations on the fly
      * @details
      * Provide a universal interface to let the host change the DRAM configurations on the fly (e.g., set refresh mode),

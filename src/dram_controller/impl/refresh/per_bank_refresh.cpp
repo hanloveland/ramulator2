@@ -3,6 +3,7 @@
 #include "base/base.h"
 #include "dram_controller/controller.h"
 #include "dram_controller/refresh.h"
+#include "dram_controller/impl/bank_pair_closer.h"
 
 namespace Ramulator {
 
@@ -13,7 +14,7 @@ namespace Ramulator {
  *
  * REFpb 는 **bank 쌍** 연산이다 (ERRATA E-3 부수 정정). 16 bank 를 8회로 덮으므로
  *
- *     tREFIpb = tREFI / 8
+ *     tREFIpb = tREFI / (banks_per_rank / PER_BANK_GROUP_SIZE)   // 16/2 = 8
  *
  * 이고, 한 주기마다 다음 bank 쌍으로 라운드로빈한다. 8 주기가 돌면 랭크 전체가
  * 한 번 refresh 되어 REFab 1회와 같은 row 집합을 덮는다 — 그것이 `IDD5pb_burst`
@@ -35,7 +36,8 @@ namespace Ramulator {
  * refresh 이벤트를 내면서 all-bank 의 비용까지 다 치른다.
  *
  * ⚠ 실측으로 그렇게 됐다: -1 주소 판에서 PerBank 가 AllBank 보다 **훨씬 비쌌다**
- *   (+41.5% vs +7.0%). `m_target` 을 계산만 하고 주소에 넣지 않은 죽은 코드였다.
+ *   (+41.5% vs +7.0% — **B-1 이전, -1 주소 시절의 값이다**. 현재 비교는
+ *    results/P5-02_perbank_vs_allbank.md 를 볼 것: +3.31% / -1.03%). `m_target` 을 계산만 하고 주소에 넣지 않은 죽은 코드였다.
  *
  * ⚠ 구체 주소를 쓰려면 preq 가 종료해야 한다. LPDDR5X 의 REFpb preq 는 한때
  *   "짝 bank 가 열렸으니 PRE" 를 반환했는데, 컨트롤러는 반환된 커맨드를 *요청의*
@@ -65,27 +67,43 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
 
     int m_levels = -1;
     int m_num_ranks = -1;
-    int m_num_pairs = -1;        // 랭크당 bank 쌍 수 (16 bank -> 8)
+    int m_num_pairs = -1;        // 랭크당 bank 그룹 수 (banks / PER_BANK_GROUP_SIZE)
     int m_nrefi_pb = -1;
     int m_ref_req_id = -1;
     Clk_t m_next = -1;
     std::vector<int> m_target;   // 랭크별 다음 bank 쌍 인덱스
     int m_bg_level = -1, m_bank_level = -1, m_banks_per_bg = -1;
 
-    // [P5-10] postpone **만** 구현돼 있다.
+    // [P5-10] postpone 의 **재시도까지** 구현돼 있다. pull-in 은 없다.
+    //   ✅ 빚이 있으면 **매 사이클** 재시도한다 (B-1/PBR-3). 이전에는 `m_clk == m_next`
+    //      인 사이클에만 시도하고 실패하면 다음 tREFIpb 까지 아무 것도 하지 않았다.
     //   ⚠ **pull-in 은 코드에 없다** — m_debt 가 음수가 되는 경로가 존재하지 않는다.
     //     한때 주석이 "음수 = 당겨 쓴 수" 라고 적었는데 **거짓**이었다 (P5 교차검증 PBR-3).
-    //   ⚠ 그리고 postpone 분기와 forced 분기가 **기능적으로 동일**하다 — 둘 다 stat 하나
-    //     올리고 continue 할 뿐, 밀린 refresh 를 나중에 **더 자주 발행하지 않는다.**
-    //     즉 postpone 은 "빚을 세기만 하고 갚지 않는" 상태다. 진짜 postpone 은
-    //     빚이 있을 때 다음 주기를 앞당겨야 한다.
-    //   -> `max_postpone` 은 현재 **stat 분류기**일 뿐이므로 성능 결과에 쓰지 말 것.
+    //   ⚠⚠ **`max_postpone` 은 여전히 발행을 게이트하지 않는다** (B-1 교차검증 PBR-A3).
+    //     쓰이는 곳은 `s_refpb_forced` 와 경고 문구뿐이고, 발행 여부는 오직
+    //     "빚이 있으면 매 사이클 시도" 로 결정된다. 그래서 max_postpone 을 스윕하면
+    //     **전부 같은 값이 나온다** — 그것을 "한도가 성능에 영향 없음" 으로 읽으면
+    //     틀린다. **측정 불가**를 0 으로 오독하는 것이다.
+    //     -> 성능 결과에 max_postpone 을 쓰지 말 것. 진짜 게이트를 넣으려면
+    //        빚이 한도를 넘는 동안 다른 요청보다 우선하도록 강제해야 한다.
+    //   ⚠ 한때 이 자리에 "postpone 분기와 forced 분기가 기능적으로 동일하다" 고 적었다.
+    //     재시도가 들어간 뒤로 그 문장은 **낡았지만**, max_postpone 이 게이트가 아니라는
+    //     결론 자체는 여전히 유효하다.
     int  m_max_postpone = 0;
     std::vector<int> m_debt;     // 랭크별 밀린 refresh 수 (pull-in 미구현이라 항상 >= 0)
 
+    // [PBR-2] 쌍 선행 precharge — 구현과 근거는 bank_pair_closer.h 참조.
+    BankPairCloser m_closer;
+    int m_ref_cmd = -1;          // per-bank-refresh 가 번역되는 커맨드 (REFpb)
+    std::vector<int> m_closing;  // 랭크별, 쌍 멤버 k 의 close 요청을 이미 넣었는지 (비트)
+
     int s_refpb_issued = 0;
+    // ⚠ [PBR-A5] 이름과 달리 **아무것도 강제하지 않는다.** 실제 의미는
+    //   "빚이 max_postpone 예산을 넘은 tREFIpb 창의 수" 다. stat 이름도 그렇게 낸다.
+    int s_refpb_forced = 0;
+    // ⚠ [PBR-A5] "지난 창 몫을 아직 못 낸 채 다음 창이 온 횟수" 다 (발행 지연 횟수 아님).
     int s_refpb_postponed = 0;
-    int s_refpb_forced = 0;      // 한도까지 밀려 강제 발행
+    int s_refpb_stalled = 0;     // [PBR-2] 쌍이 안 닫혀 REFpb 를 못 낸 사이클 수
 
   public:
     void init() override {
@@ -116,7 +134,8 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
       const int bk = m_dram->get_level_size("bank");
       m_banks_per_bg = bk;
       const int banks = (bg > 0 ? bg * bk : bk);
-      m_num_pairs = banks / 2;
+      // [HC-03] 쌍 크기를 리터럴로 박지 않는다 — 공유 정의를 쓴다.
+      m_num_pairs = banks / BankPairCloser::PAIR;
       if (m_num_pairs <= 0) {
         throw ConfigurationError("PerBankRefresh: computed {} bank pairs from {} banks",
                                  m_num_pairs, banks);
@@ -151,8 +170,14 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
             m_nrefi_pb, npbr2pbr, m_num_pairs);
       }
 
+      // [PBR-2] 쌍의 두 bank 를 **명시적으로** 닫기 위한 요청 타입.
+      //   close-row -> PRE 로 번역된다 (LPDDR5X m_request_translations).
+      m_closer.init(m_dram, m_ctrl);
+      m_ref_cmd = m_dram->m_request_translations(m_ref_req_id);
+
       m_target.assign(m_num_ranks, 0);
       m_debt.assign(m_num_ranks, 0);
+      m_closing.assign(m_num_ranks, 0);
       m_next = m_nrefi_pb;
 
       auto existing = spdlog::get("Ramulator::PerBankRefresh");
@@ -160,56 +185,115 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
 
       register_stat(s_refpb_issued).name("refpb_issued");
       register_stat(s_refpb_postponed).name("refpb_postponed");
-      register_stat(s_refpb_forced).name("refpb_forced");
+      register_stat(s_refpb_forced).name("refpb_over_budget_windows");   // [PBR-A5] 강제 발행이 아니다
+      register_stat(m_closer.s_pre_issued).name("refpb_pair_pre_issued");
+      register_stat(m_closer.s_wait_preopened).name("refpb_wait_preopened");
+      register_stat(s_refpb_stalled).name("refpb_stalled_rank_cycles");   // [PAIR-08] 랭크 루프 안에서 증가한다
     };
 
+    /** LPDDR5X 의 refresh 예약 테이블 인덱스 — [ch][rank][flat bank] 평탄화. */
+    uint64_t res_key(int r, int flat) const {
+      return (uint64_t)((m_ctrl->m_channel_id * m_num_ranks + r)
+                        * (m_num_pairs * BankPairCloser::PAIR) + flat);
+    }
+
+    std::vector<int> make_addr(int r, int flat) const { return m_closer.make_addr(r, flat); }
+
+    /**********************************************************************
+     * [PBR-2] 쌍을 **명시적으로 닫고** REFpb 를 낸다.
+     *
+     * ## 무엇을 고쳤나
+     *
+     * 이전에는 REFpb 요청만 넣고 나머지를 preq 에 맡겼다. 그런데 preq 는
+     * **커맨드는 고를 수 있어도 주소는 못 고른다** — 컨트롤러가 반환된 커맨드를
+     * *요청의* 주소로 발행한다. 그래서 "대상은 닫혔는데 짝만 열린" 경우에
+     * 짝을 지목할 수단이 없어 **PREA** 로 갈 수밖에 없었고, 그것은 랭크 16 bank 를
+     * 통째로 닫는다. **per-bank refresh 의 요점을 정면으로 부순다.**
+     *
+     *     실측 (B-1 이전 골든, lp5x_perbank): REFpb **948** 회 중 **PREA 730** 회 (77 %).
+     *     ⚠ 한때 961/722(75 %) 를 적었는데 **중간 빌드**의 값이고 인도된 트리로
+     *       재현되지 않는다 (교차검증 NUM-03/PBR-A11/CD-9). 골든이 지지하는 것은 948/730.
+     *
+     * 이제 매니저가 쌍의 두 bank 상태를 직접 보고, 열린 쪽마다 `close-row` 요청을
+     * **그 bank 주소로** 넣는다. 실제 컨트롤러가 하는 일이 정확히 이것이다.
+     * preq 의 PREA 분기는 안전망으로 남는다 — **`n_PREA` 가 0 이 아니면** 이 경로가
+     * 동작하지 않는 것이다.
+     * ⚠ 한때 여기에 "`refpb_prea_fallback` 이 0 에 가깝지 않으면" 이라고 적었는데
+     *   그 stat 이름은 출력에 존재하지 않고(`refpb_prea_preq_evals` 로 개명), 무엇보다
+     *   그것은 **preq 평가 수**다. ⚠ "정상일 때도 862/918 처럼 크다" 고 적었던 것은
+     *   중간 빌드 값이며 인도된 트리에서는 **22 개 골든 전부 0** 이다 (NUM-06/SR-06).
+     *   그래도 판정은 발행 수(`n_PREA`)로 할 것 (PBR-A7 / PAIR-01).
+     *   판정은 반드시 발행 수(`n_PREA`)로 할 것.
+     *
+     * ⚠ **이미 닫힌 bank 에는 넣지 않는다.** 넣으면 헛 PRE 가 발행돼 n_PRE 와
+     *   PRE 에너지가 부풀고, 그것은 어떤 골든도 잡지 못한다 (전부 조금씩 커질 뿐).
+     *   교차 도출 불변식 `n_PRE <= n_ACT` 로 감시한다 — PRE 는 ACT 가 연 bank 만
+     *   닫을 수 있으므로 이 부등식은 헛 PRE 가 하나만 생겨도 깨진다.
+     *
+     * @return 이번 사이클에 REFpb 를 발행했으면 true.
+     *********************************************************************/
+    bool service(int r) {
+      const int flat0 = m_target[r] * BankPairCloser::PAIR;
+
+      // ⚠ 예약을 **먼저** 건다. 쌍을 닫아 놔도 REFpb 가 발행되기 전에 다시 열리면
+      //   preq 가 PREA 로 간다. (실측에서는 우선순위 버퍼가 head 미준비 시 채널
+      //   전체를 멈추므로 예약이 실제로 발동하지 않는다 — `reserve_blocked_cycles`
+      //   가 0 이다. `priority_blocks_channel: false` 에서는 26,803 사이클 발동한다.)
+      for (int k = 0; k < BankPairCloser::PAIR; k++)
+        m_dram->notify("refresh_reserve", res_key(r, flat0 + k));
+
+      if (!m_closer.ensure_closed(r, flat0, m_ref_cmd, m_closing[r])) {
+        s_refpb_stalled++;
+        return false;
+      }
+
+      auto a = make_addr(r, flat0);
+      Request req(a, m_ref_req_id);
+      if (!m_ctrl->priority_send(req)) { s_refpb_stalled++; return false; }
+
+      s_refpb_issued++;
+      // ⚠ [B-1 교차검증 PBR-A1] 예약을 **여기서 풀지 않는다.** 여기는 큐에 넣는
+      //   시점이고, 예약이 보호해야 하는 구간은 정확히 그 다음부터 발행까지다.
+      //   해제는 `LPDDR5X::release_pair_reservation` 이 커맨드 발행 시점에 한다.
+      m_closing[r] = 0;
+      m_target[r] = (m_target[r] + 1) % m_num_pairs;
+      return true;
+    }
+
+    /**********************************************************************
+     * ⚠ [PBR-3] **postpone 이 이제 실제로 빚을 갚는다.**
+     *
+     * 이전 tick 은 `m_clk == m_next` 인 사이클에만 발행을 시도했다. 실패하면
+     * `m_debt` 만 올리고 **다음 tREFIpb 까지 아무 것도 하지 않았다** — 즉
+     * postpone 분기와 forced 분기가 기능적으로 같았고 `max_postpone` 은
+     * stat 분류기에 불과했다. 실제 컨트롤러는 매 사이클 재시도한다.
+     *
+     * 이제 빚이 있으면 **매 사이클** 시도한다. 그래서 `max_postpone` 이 성능
+     * 결과에 의미를 갖는다. pull-in 은 여전히 **없다** (m_debt 는 음수가 안 된다).
+     *********************************************************************/
     void tick() override {
       m_clk++;
-      if (m_clk != m_next) return;
-      m_next += m_nrefi_pb;
+      const bool due = (m_clk >= m_next);
+      if (due) m_next += m_nrefi_pb;
 
       for (int r = 0; r < m_num_ranks; r++) {
-        // 대상 bank 쌍을 주소에 **명시한다** — 그것이 per-bank 의 요점이다.
-        //   쌍 p 는 flat bank 2p / 2p+1 이고, 주소에는 그 쌍의 첫 bank 를 넣는다.
-        //   preq 가 `flat/2` 로 쌍을 판별하므로 어느 쪽을 넣어도 같은 쌍을 본다.
-        std::vector<int> addr(m_levels, -1);
-        addr[0] = m_ctrl->m_channel_id;
-        addr[1] = r;
-        const int flat = m_target[r] * 2;
-        if (m_bg_level >= 0) {
-          addr[m_bg_level] = flat / m_banks_per_bg;
-          addr[m_bank_level] = flat % m_banks_per_bg;
-        } else {
-          addr[m_bank_level] = flat;
-        }
-        Request req(addr, m_ref_req_id);
-
-        if (m_ctrl->priority_send(req)) {
-          s_refpb_issued++;
-          m_target[r] = (m_target[r] + 1) % m_num_pairs;
-          if (m_debt[r] > 0) m_debt[r]--;      // 밀린 것을 하나 갚았다
-          continue;
-        }
-
-        // 발행 실패 — postpone 한도 안이면 빚으로 넘긴다.
-        if (m_debt[r] < m_max_postpone) {
+        if (due) {
+          if (m_debt[r] > 0) s_refpb_postponed++;   // 지난 창 몫을 아직 못 냈다
           m_debt[r]++;
-          s_refpb_postponed++;
-          continue;
+          if (m_debt[r] > m_max_postpone + 1) {
+            s_refpb_forced++;
+            if (s_refpb_forced == 1) {
+              m_logger->warn(
+                  "PerBankRefresh: rank {} is {} refreshes behind, which exceeds the "
+                  "postpone budget ({}). Refresh is falling behind - the results "
+                  "understate refresh overhead. Raise max_postpone only if the device "
+                  "actually allows it (LPDDR5 permits up to 8).",
+                  r, m_debt[r] - 1, m_max_postpone);
+            }
+          }
         }
-        // 한도까지 밀렸다. LPDDR5 는 여기서 더 미룰 수 없다.
-        //   AllBank 는 이 지점에서 throw 하지만, per-bank 는 대상 bank 쌍만
-        //   막히는 것이라 컨트롤러가 다음 tick 에 받아줄 여지가 크다.
-        //   **조용히 넘기지 않는다** — 빚이 한도에 붙어 있는 것 자체가 관측 대상이다.
-        s_refpb_forced++;
-        if (s_refpb_forced == 1) {
-          m_logger->warn(
-              "PerBankRefresh: refresh could not be issued and the postpone budget "
-              "({}) is exhausted on rank {}. Refresh is falling behind - the results "
-              "understate refresh overhead. Raise max_postpone only if the device "
-              "actually allows it (LPDDR5 permits up to 8).",
-              m_max_postpone, r);
-        }
+        if (m_debt[r] == 0) continue;
+        if (service(r)) m_debt[r]--;
       }
     };
 };
