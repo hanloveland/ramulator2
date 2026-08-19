@@ -53,6 +53,20 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     float s_priority_queue_len_avg = 0;
 
     size_t s_read_latency = 0;
+
+    // ==== [V] 꼬리 지연 (p50 / p95 / p99 / max) ====================================
+    // ⚠ **per-bank refresh 의 이점은 평균이 아니라 꼬리에 있다.**
+    //   all-bank refresh 는 tRFCab 동안 랭크 전체가 멈추니 그 창에 걸린 요청이
+    //   큰 지연을 받는다. per-bank 는 대상 쌍만 멈추므로 그 꼬리가 얇다.
+    //   평균만 보면 세 방식(NoRefresh/AllBank/PerBank)이 ±1 % 안에 모여 구분이 안 된다 —
+    //   P5-02 의 DoD 가 지연인데 **그것을 재는 stat 이 없어서** 판정 불가로 남겨 둔
+    //   항목이다. 히스토그램으로 쌓아 분위수를 낸다.
+    // ⚠ 고정 폭(1 cycle) 버킷이다 — 샘플링이 아니라 **전수 집계**이므로
+    //   분위수가 근사값이 아니다 (범위 밖은 마지막 버킷에 쌓을 뿐).
+    static constexpr size_t LAT_BUCKETS = 4096;
+    std::vector<uint32_t> m_lat_hist;
+    size_t s_lat_overflow = 0;      // 범위를 넘어 마지막 버킷에 쌓인 수
+    size_t s_lat_p50 = 0, s_lat_p95 = 0, s_lat_p99 = 0, s_lat_max = 0;
     float s_avg_read_latency = 0;
 
 
@@ -121,6 +135,12 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
 
       register_stat(s_read_latency).name("read_latency_{}", m_channel_id);
       register_stat(s_avg_read_latency).name("avg_read_latency_{}", m_channel_id);
+      m_lat_hist.assign(LAT_BUCKETS, 0);
+      register_stat(s_lat_p50).name("read_latency_p50_{}", m_channel_id);
+      register_stat(s_lat_p95).name("read_latency_p95_{}", m_channel_id);
+      register_stat(s_lat_p99).name("read_latency_p99_{}", m_channel_id);
+      register_stat(s_lat_max).name("read_latency_max_{}", m_channel_id);
+      register_stat(s_lat_overflow).name("read_latency_overflow_{}", m_channel_id);
     };
 
     bool send(Request& req) override {
@@ -317,6 +337,10 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
             // Check if this requests accesses the DRAM or is being forwarded.
             // TODO add the stats back
             s_read_latency += req.depart - req.arrive;
+            const size_t lat = (size_t)(req.depart - req.arrive);
+            if (lat >= LAT_BUCKETS) { m_lat_hist[LAT_BUCKETS - 1]++; s_lat_overflow++; }
+            else                     { m_lat_hist[lat]++; }
+            if (lat > s_lat_max) s_lat_max = lat;
           }
 
           if (req.callback) {
@@ -427,6 +451,23 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
 
     void finalize() override {
       s_avg_read_latency = (float) s_read_latency / (float) s_num_read_reqs;
+      // 분위수 — 히스토그램 누적으로 구한다 (전수 집계이므로 정확하다).
+      {
+        size_t total = 0;
+        for (uint32_t c : m_lat_hist) total += c;
+        if (total) {
+          const size_t q50 = (total * 50 + 99) / 100;
+          const size_t q95 = (total * 95 + 99) / 100;
+          const size_t q99 = (total * 99 + 99) / 100;
+          size_t acc = 0;
+          for (size_t i = 0; i < m_lat_hist.size(); i++) {
+            acc += m_lat_hist[i];
+            if (!s_lat_p50 && acc >= q50) s_lat_p50 = i;
+            if (!s_lat_p95 && acc >= q95) s_lat_p95 = i;
+            if (!s_lat_p99 && acc >= q99) { s_lat_p99 = i; break; }
+          }
+        }
+      }
 
       s_queue_len_avg = (float) s_queue_len / (float) m_clk;
       s_read_queue_len_avg = (float) s_read_queue_len / (float) m_clk;

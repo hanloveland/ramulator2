@@ -1043,11 +1043,16 @@ class LPDDR5X : public IDRAM, public Implementation {
      *********************************************************************/
     void release_pair_reservation(int command, const AddrVec_t& addr_vec) {
       if (m_reserved_until.empty()) return;
-      if (command != m_commands("REFpb") && command != m_commands("RFMpb")) return;
+      const bool is_pb = (command == m_commands("REFpb") || command == m_commands("RFMpb"));
+      const bool is_ab = (command == m_commands("REFab") || command == m_commands("RFMab"));
+      if (!is_pb && !is_ab) return;
       const int ch = addr_vec[m_levels["channel"]], ra = addr_vec[m_levels["rank"]];
       if (ch < 0 || ra < 0) return;
       const int n_bk = m_organization.count[m_levels["bank"]];
-      const int bg = addr_vec[m_levels["bankgroup"]], bk = addr_vec[m_levels["bank"]];
+      // [P5-12] all-bank 유지보수는 **랭크 전체**를 예약하므로 전체를 푼다.
+      //   per-bank 는 그룹만. 주소의 bank 가 -1 이어도 같은 경로로 처리된다.
+      const int bg = is_ab ? -1 : addr_vec[m_levels["bankgroup"]];
+      const int bk = is_ab ? -1 : addr_vec[m_levels["bank"]];
 
       // ⚠ **쌍을 주소에서 직접 계산한다.** 한때 `pair_partner_addrs` 를 불러 그
       //   반환값을 해제했는데, 그러면 해제가 **그 함수의 정확성에 의존**한다.
