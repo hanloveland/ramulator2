@@ -29,6 +29,7 @@ target_sources(
   impl/rowpolicy/basic_rowpolicies.cpp
 
   impl/plugin/raa_manager.cpp
+  impl/plugin/thermal_model.cpp
   impl/plugin/trace_recorder.cpp
   impl/plugin/cmd_counter.cpp
   impl/plugin/para.cpp

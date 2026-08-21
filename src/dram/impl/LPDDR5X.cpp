@@ -711,7 +711,19 @@ class LPDDR5X : public IDRAM, public Implementation {
      * IDD0 의 tRC 분해도 대수적으로 정확하다:
      *   IDD3N*tRAS + IDD2N*tRP + (IDD0-IDD3N)*tRAS + (IDD0-IDD2N)*tRP = IDD0*tRC
      *********************************************************************/
-    void process_rank_energy(PowerStats& ps, Node* rank) {
+    /**
+     * @param accumulate  false 면 **전역 누적기와 경고를 전부 건너뛴다** (P7-01).
+     *   구간 전력 표본(`sample_rank_energy_nJ`)이 이 경로를 재사용하기 위한 것이다.
+     *   에너지 식을 두 번 유도하는 대신 **같은 식을 관측 모드로** 부른다 —
+     *   재유도는 이 파일이 이미 여러 번 겪은 실패 모드다 ("여기서 다시 유도하면
+     *   분해가 총합과 갈라진다"). 대신 `accumulate` 를 놓치면 질의가 보고 에너지를
+     *   바꾸므로, 열 모델을 켠 골든이 **비트 동일**한지로 그것을 잡는다.
+     *
+     *   ⚠ **트립와이어(P4-07 / P4-H4 / P4-G)는 건너뛰지 않는다.** 세 검사 모두
+     *     실행 중 임의 시점에서 성립해야 하는 관계이므로, 표본 경로에서도 유효하고
+     *     오히려 더 자주 확인된다.
+     */
+    void process_rank_energy(PowerStats& ps, Node* rank, bool accumulate = true) {
       // 종료 시점의 열린 구간을 닫는다
       enter_state(ps, ps.cur_power_state, m_clk);
 
@@ -783,8 +795,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   여러 레일에서 발동하면 횟수만으로는 원인을 특정할 수 없다.
       auto delta_val = [&](double d, const std::string& hi, const std::string& lo) {
         if (d < 0) {
-          s_neg_delta_clamped++;
-          if (m_clamp_examples.size() < 8) m_clamp_examples.push_back(hi + " - " + lo);
+          if (accumulate) {
+            s_neg_delta_clamped++;
+            if (m_clamp_examples.size() < 8) m_clamp_examples.push_back(hi + " - " + lo);
+          }
           return 0.0;
         }
         return d;
@@ -891,9 +905,10 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   그 문구를 골든에 구워 넣어 침묵시킨다 — 경고가 골든의 일부가 되는 순간
         //   경고이기를 그만둔다. stat 이면 값이 1 인 채로 고정되고, 그것을 0 으로
         //   되돌리려면 진짜로 검증해야 한다.
-        s_refpb_energy_unvalidated = (n_REFpb > 0 || n_RFMpb > 0) ? 1 : s_refpb_energy_unvalidated;
+        if (accumulate)
+          s_refpb_energy_unvalidated = (n_REFpb > 0 || n_RFMpb > 0) ? 1 : s_refpb_energy_unvalidated;
         const double n_RFMab = (double)ps.cmd_counters[m_cmds_counted("RFMab")];
-        if (n_RFMab > 0 && !s_rfmab_warned) {
+        if (accumulate && n_RFMab > 0 && !s_rfmab_warned) {
           s_rfmab_warned = true;
           s_refab_amplitude_borrowed = 1;
           m_logger->warn(
@@ -904,7 +919,7 @@ class LPDDR5X : public IDRAM, public Implementation {
               "amplitude is probably higher. Do not report RFM energy without stating this.",
               get_name(), (long long)n_RFMab);
         }
-        if ((n_REFpb > 0 || n_RFMpb > 0) && !s_refpb_warned) {
+        if (accumulate && (n_REFpb > 0 || n_RFMpb > 0) && !s_refpb_warned) {
           s_refpb_warned = true;
           m_logger->warn(
               "{}: per-bank refresh is now being issued (REFpb {} / RFMpb {}), which activates "
@@ -923,7 +938,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   배경·REFab·REFpb 는 k_bg, 접근(ACT/PRE/RD/WR)은 k_cmd.
         const double e_bg  = V * (bg + refab + c_refpb) * m_k_bg  * tCK_ns / 1e3;   // nJ
         const double e_cmd = V *  cmd                   * m_k_cmd * tCK_ns / 1e3;
-        s_rail_energy[i] += e_bg + e_cmd;
+        if (accumulate) s_rail_energy[i] += e_bg + e_cmd;
         bg_total  += e_bg;
         cmd_total += e_cmd;
 
@@ -931,18 +946,21 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   여기서 다시 유도하면 분해가 총합과 갈라진다.
         const double kb = V * m_k_bg  * tCK_ns / 1e3;
         const double kc = V * m_k_cmd * tCK_ns / 1e3;
-        s_e_background += kb * bg;
-        s_e_refab      += kb * refab;
-        s_e_act        += kc * c_act;
-        s_e_pre        += kc * c_pre;
-        s_e_rd         += kc * c_rd;
-        s_e_wr         += kc * c_wr;
-        s_e_refpb      += kb * c_refpb;   // refresh 계수 (위 e_bg 와 동일)
+        if (accumulate) {
+          s_e_background += kb * bg;
+          s_e_refab      += kb * refab;
+          s_e_act        += kc * c_act;
+          s_e_pre        += kc * c_pre;
+          s_e_rd         += kc * c_rd;
+          s_e_wr         += kc * c_wr;
+          s_e_refpb      += kb * c_refpb;   // refresh 계수 (위 e_bg 와 동일)
+        }
       }
 
       ps.total_background_energy = bg_total;
       ps.total_cmd_energy = cmd_total;
       ps.total_energy = bg_total + cmd_total;
+      if (!accumulate) return;
       s_total_background_energy += bg_total;
       s_total_cmd_energy += cmd_total;
       s_total_energy += ps.total_energy;
@@ -1269,6 +1287,28 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
       return true;
     };
+
+    /**
+     * @brief  [P7-01] 누적 랭크 에너지의 **비파괴 표본** (nJ). 계약은 dram.h 참조.
+     *
+     * `PowerStats` 사본을 만들어 `process_rank_energy(..., accumulate=false)` 로
+     * 계산한다. 사본이므로 열린 구간을 `m_clk` 에서 **가상으로 닫아도** 원본의
+     * `*_start_cycle` 이 상하지 않는다 — 그것이 이 방식의 요점이다.
+     *
+     * ⚠ 전력 모델이 꺼져 있으면 -1 이다. `m_power_stats` 가 채워지지 않으므로
+     *   0 을 반환하면 열 모델이 "전력 0" 을 정상값으로 받아 T_j = T_ambient 를
+     *   조용히 내놓는다 — 그것은 결과가 아니라 침묵이다.
+     */
+    double sample_rank_energy_nJ(int channel_id, int rank_id) override {
+      if (!m_drampower_enable) return -1.0;
+      const int n_ch = m_organization.count[m_levels["channel"]];
+      const int n_ra = m_organization.count[m_levels["rank"]];
+      if (channel_id < 0 || channel_id >= n_ch || rank_id < 0 || rank_id >= n_ra)
+        return -1.0;
+      PowerStats snap = m_power_stats[channel_id * n_ra + rank_id];   // 사본
+      process_rank_energy(snap, nullptr, /*accumulate=*/false);
+      return snap.total_energy;
+    }
 
     int query_bank_state(const AddrVec_t& addr_vec) override {
       const int ch = addr_vec[m_levels["channel"]], ra = addr_vec[m_levels["rank"]];

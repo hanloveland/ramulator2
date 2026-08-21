@@ -143,6 +143,27 @@ class IDRAM : public Clocked<IDRAM> {
     virtual int query_bank_state(const AddrVec_t& addr_vec) { return -1; };
 
     /**
+     * @brief   지금까지 누적된 랭크 에너지를 **비파괴로** 표본한다 (nJ).
+     * @return  에너지 [nJ], 또는 지원하지 않거나 전력 모델이 꺼져 있으면 **-1**.
+     *
+     * ## 왜 필요한가 (P7-01)
+     *
+     * 열 모델은 **구간 평균 전력**을 요구한다 (`ΔT = P_avg × θ`). 그런데 이 저장소의
+     * 에너지 회계는 `finalize()` 에서 **단 한 번** 카운터를 적분한다 — 구간 전력이
+     * 존재하지 않았다. 표본을 두 시점에서 떠 차분하는 것이 구간 에너지다.
+     *
+     * ⚠ **"비파괴" 가 계약의 전부다.** 에너지 적분 경로는 전역 누적기
+     *   (`s_total_energy`, `s_rail_energy`, `s_e_*`)와 트립와이어·경고를 함께
+     *   건드리므로, 질의가 그것들을 오염시키면 열 모델을 켰다는 이유만으로
+     *   보고 에너지가 달라진다. 구현은 상태 사본에 대해 계산하고 누적을 건너뛴다.
+     *   검증: 열 모델을 켠 실행(되먹임 없음)의 `total_energy` 가 끈 실행과
+     *   **비트 동일**해야 한다 — 골든이 그것을 고정한다.
+     *
+     * ⚠ 같은 이유로 `get_preq_command` 를 상태 조회에 쓸 수 없다 (위 참조).
+     */
+    virtual double sample_rank_energy_nJ(int channel_id, int rank_id) { return -1.0; };
+
+    /**
      * @brief     An universal interface for the host to change DRAM configurations on the fly
      * @details
      * Provide a universal interface to let the host change the DRAM configurations on the fly (e.g., set refresh mode),
