@@ -30,6 +30,7 @@ target_sources(
 
   impl/plugin/raa_manager.cpp
   impl/plugin/thermal_model.cpp
+  impl/plugin/rank_power_down.cpp
   impl/plugin/trace_recorder.cpp
   impl/plugin/cmd_counter.cpp
   impl/plugin/para.cpp

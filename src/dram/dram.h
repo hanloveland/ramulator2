@@ -184,6 +184,28 @@ class IDRAM : public Clocked<IDRAM> {
     uint64_t m_timing_generation = 0;
 
     /**
+     * @brief   랭크의 **프로토콜** 전력 상태. 0 = on · 1 = power-down · 2 = self-refresh.
+     *          비어 있으면 그 구현이 PD/SR 를 모델링하지 않는다는 뜻이다.
+     *          색인은 `channel_id * ranks + rank_id`.
+     *
+     * ## 왜 필요한가 (P7-09)
+     *
+     * PDX / SRX 는 컨트롤러 정책이 **명시적으로 발행하지 않는다** — 요청이 들어오면
+     * preq 기계가 자동으로 낸다 (ACT 가 RD 앞에 자동으로 나는 것과 같다). 그래서
+     * power-down 정책 플러그인은 **자기가 내린 랭크가 언제 다시 올라왔는지 모른다.**
+     * 자기 믿음만으로 추적하면 desync 되고, 그러면 PDE 를 두 번 다시 안 낸다 —
+     * 크래시가 아니라 **power-down 이 조용히 한 번만 일어나는** 결과가 된다.
+     *
+     * virtual 이 아니라 **데이터 멤버**다. 이유는 `m_timing_generation` 과 같다 —
+     * vtable 을 바꾸지 않고, 정책이 tick 마다 읽어도 가상 호출이 없다.
+     *
+     * ⚠ 이것은 **프로토콜 상태**이고 전력 회계 상태(`PowerStats::cur_power_state`)와
+     *   다른 축이다. 후자는 `drampower_enable` 이 false 면 유지되지 않으므로
+     *   프로토콜 결정에 쓸 수 없다.
+     */
+    std::vector<int> m_rank_power_state;
+
+    /**
      * @brief     An universal interface for the host to change DRAM configurations on the fly
      * @details
      * Provide a universal interface to let the host change the DRAM configurations on the fly (e.g., set refresh mode),

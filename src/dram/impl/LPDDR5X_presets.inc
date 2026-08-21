@@ -158,6 +158,7 @@ inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
   {"nXP",      {  7.00f, 3}},         // [DS] JESD209-5C max(7ns 3nCK) — power-down exit. P4 의 IDD2P/IDD3P 상태에 필요
   {"nSR",      { 15.00f, 2}},         // [DS] JESD209-5C max(15ns 2nCK) — self-refresh entry. P4 의 IDD6 에 필요
   {"nCS",      {  0.00f, 2}},         // [EST] modeling convention (gem5 도 default 라 호칭) — JEDEC 파라미터가 아니다. rank 전환 표준값은 tWCK2CK_rank2rank(0-650ps) 뿐. 실제 rank-to-rank read 갭은 훨씬 크다 (WCK2CK sync 재수행) -> P6
+  {"nCKE",     {  7.00f, 4}},         // [EST] JESD209-5C tCKE (원문 독립 검증 실패) — **power-down 최소 CKE-low 지속**. P7-09 가 요구한다 — 없으면 PDE 직후 PDX 가 가능해져 power-down 민첩성을 과대평가한다. ⚠ 값 7 ns 는 tXP 와 같은 자릿수라는 근거뿐이며 **스펙 값을 확인하지 못했다** — 그래서 [EST] 이고 sweep 4~20 ns 다. PD 잔류시간이 짧은 워크로드에서만 결과에 영향을 준다
 };
 
 // --- RL/WL speed bin (CK 주파수 색인) — params/timing_speedbin.csv -------

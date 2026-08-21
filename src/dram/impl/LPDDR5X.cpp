@@ -157,6 +157,11 @@ class LPDDR5X : public IDRAM, public Implementation {
     double m_refresh_rate_multiplier = 1.0;
     double m_tREFI_ns_base = 0.0, m_tREFIpb_ns_base = 0.0;   // [P7-04] 1x 기준값
     long   s_refresh_mult_changes = 0;
+    // [P7-09] PD/SR 전이 횟수. 0 이면 그 경로가 이 실행에서 도달하지 않았다.
+    long   s_pde_issued = 0, s_pdx_issued = 0, s_sre_issued = 0, s_srx_issued = 0;
+    // [P7-09] 배경 요율 (단일 die, mW). ΣV·IDD.
+    double s_bg_rate_idd2n = 0.0, s_bg_rate_idd2p = 0.0;
+    double s_bg_rate_idd3n = 0.0, s_bg_rate_idd3p = 0.0;
     double s_refresh_rate_multiplier = 1.0;
     int    m_dies_per_rank = 1;
     std::string m_org_preset_name;
@@ -270,6 +275,17 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   "거의 맞는" 값이 나오는 가장 발견하기 어려운 형태의 오류다.
       "REFab_end", "REFpb_end",
       "RFMab_end", "RFMpb_end",
+      /*** [P7-09] power-down / self-refresh 전이 ****************************
+       * 이 넷이 없는 동안 `IDD2P / IDD3P / IDD6(T)` 세 항이 **죽은 코드**였다 —
+       * 잔류시간이 구조적으로 0 이므로 곱해질 시간이 없었다. 그리고 온도에
+       * 의존하는 IDD 항은 IDD6 하나뿐이므로, **온도가 에너지에 닿는 경로가
+       * 아예 없었다** (교차검증 MODEL-01: T = 25/45/85 °C 에서 에너지 비트 동일).
+       *
+       * ⚠ PDX / SRX 는 정책이 **발행하지 않는다.** 요청이 오면 preq 기계가 자동으로
+       *   낸다 (ACT 가 RD 앞에 자동으로 나는 것과 같은 구조). 정책은 PDE/SRE 만 낸다.
+       ***********************************************************************/
+      "PDE",    "PDX",
+      "SRE",    "SRX",
     };
 
     inline static const ImplLUT m_command_scopes = LUT (
@@ -290,6 +306,9 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   겪은 실패다 (REFab_end 누락으로 랭크가 영구 REFRESHING 에 갇혔다).
         {"REFab_end", "rank"}, {"REFpb_end", "bank"},
         {"RFMab_end", "rank"}, {"RFMpb_end", "bank"},
+        // [P7-09] CKE 는 랭크 단위 신호다.
+        {"PDE", "rank"}, {"PDX", "rank"},
+        {"SRE", "rank"}, {"SRX", "rank"},
       }
     );
 
@@ -323,6 +342,21 @@ class LPDDR5X : public IDRAM, public Implementation {
         {"REFpb_end", {false, true,   false,   false}},
         {"RFMab_end", {false, true,   false,   false}},
         {"RFMpb_end", {false, true,   false,   false}},
+        /*** [P7-09] 네 플래그 **전부 false** 다. 왜 그런지가 중요하다:
+         *   open?    PD/SR 는 row 를 열지 않는다. true 로 두면 컨트롤러가 발행 요청을
+         *            `m_active_buffer` 로 옮긴다 (ACT-1 이 그래서 true 다) — PD 요청은
+         *            열린 row 를 갖지 않으므로 그 버퍼에서 영원히 나오지 못한다.
+         *   close?   PDE 는 bank 를 닫지 **않는다** — active power-down 은 열린 채로
+         *            들어간다 (그것이 IDD3P 와 IDD2P 를 가르는 축이다). true 로 두면
+         *            `m_rowopens` 가 지워져 PDX 후 row-hit 이 전부 miss 가 된다.
+         *   access?  데이터 이동이 없다.
+         *   refresh? SRE 는 **장치가 스스로** refresh 하지만 컨트롤러의 refresh
+         *            회계와는 다른 축이다. true 로 두면 refresh 카운터에 섞인다.
+         ******************************************************************/
+        {"PDE",    {false,  false,   false,   false}},
+        {"PDX",    {false,  false,   false,   false}},
+        {"SRE",    {false,  false,   false,   false}},
+        {"SRX",    {false,  false,   false,   false}},
       }
     );
 
@@ -334,7 +368,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       "read16", "write16",
       "all-bank-refresh", "per-bank-refresh",
       "rfm", "per-bank-rfm",
-      "open-row", "close-row"
+      "open-row", "close-row",
+      // [P7-09] 정책이 내는 것은 **진입뿐**이다. 복귀는 preq 가 자동으로 낸다.
+      "power-down", "self-refresh",
     };
 
     inline static const ImplLUT m_request_translations = LUT (
@@ -343,6 +379,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         {"all-bank-refresh", "REFab"}, {"per-bank-refresh", "REFpb"},
         {"rfm", "RFMab"}, {"per-bank-rfm", "RFMpb"},
         {"open-row", "ACT-1"}, {"close-row", "PRE"},
+        {"power-down", "PDE"}, {"self-refresh", "SRE"},
       }
     );
 
@@ -361,6 +398,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       "nCL", "nCWL", "nRCD", "nRPab", "nRPpb", "nRAS", "nRC", "nRCab", "nWR", "nRBTP",
       "nRRD", "nWTRS", "nWTRL", "nFAW", "nPPD", "nCS",
       "nRCDW", "nXP", "nSR", "nXSR", "nAAD",
+      // [P7-09] power-down 최소 CKE-low. **[EST]** (params/timing_core.csv 참조)
+      "nCKE",
       // refresh
       "nRFCab", "nRFCpb", "nREFI", "nREFIpb",
       "nRFMab", "nRFMpb",
@@ -499,6 +538,12 @@ class LPDDR5X : public IDRAM, public Implementation {
       if (auto m = param<double>("refresh_rate_multiplier").optional()) {
         m_refresh_rate_multiplier = *m;
       }
+      // [P7-09] 랭크 프로토콜 상태 테이블. **preq 가드가 이것을 읽으므로
+      //   set_preqs 보다 앞에서 만들어야 한다.** 비어 있으면 가드가 전부 -1 을
+      //   돌려 PD/SR 가 조용히 무력화된다.
+      m_rank_power_state.assign(
+          (size_t)m_organization.count[m_levels["channel"]]
+        * (size_t)m_organization.count[m_levels["rank"]], 0);
       set_timing_vals();
 
       set_actions();
@@ -746,21 +791,43 @@ class LPDDR5X : public IDRAM, public Implementation {
             (long long)ps.active_pd_cycles, (long long)ps.self_refresh_cycles);
       }
 
-      // [P4 교차검증 H4] PD / SR 항은 **현재 도달 불가**다 (m_commands 에 PDE/PDX/
-      //   SRE/SRX 가 없다). 누군가 전이를 구현하면 IDD2P/IDD3P/IDD6 항이 **조용히
-      //   살아나** 한 번도 검증된 적 없는 값으로 에너지를 바꾼다. 그때 소리를 내게 한다.
-      if (ps.precharge_pd_cycles || ps.active_pd_cycles || ps.self_refresh_cycles) {
+      /*** [P4 교차검증 H4 -> P7-09] 트립와이어를 **좁힌다.**
+       *
+       * 원래: PD / SR 잔류가 조금이라도 있으면 throw. 사유는 "IDD2P/IDD3P/IDD6 이
+       *   도달 불가여서 어떤 앵커·골든·불변식도 구속하지 않는다" 였다.
+       *
+       * **PD 두 항(IDD2P / IDD3P)은 P7-09 에서 검증됐다:**
+       *   - 세 배경 요율이 **분리 관측 가능**해졌다 — `bg_rate_mW_IDD2P` = 5.415,
+       *     `bg_rate_mW_IDD3P` = 17.58, `bg_rate_mW_IDD2N` = 32.22 mW (8533, dies=1).
+       *     트립와이어가 적어 둔 세 수치와 일치한다.
+       *   - `energy_nJ_background` 를 **에너지 식과 독립된 산술**로 완전히 재구성한다:
+       *       (IDD3N x active + IDD2N x idle + IDD3P x actPD + IDD2P x prePD)
+       *         x die_scale_background x tCK_ns / 1000
+       *     V-10 `family_powerdown` 이 이 항등식을 상시 검사한다 (tol 1e-9).
+       *   - PD 가 배경 에너지를 **줄이는 방향**임을 검사한다 (IDD3P < IDD3N).
+       *
+       * ⚠⚠ **self-refresh 는 여전히 미검증이므로 트립와이어를 남긴다.** 두 이유:
+       *   (1) `IDD6(T)` 보간이 에너지에 반영된 적이 없다 — `>85 °C` 외삽 정책
+       *       (`current.idd6_extrapolation` 의 세 끝점)이 한 번도 판정되지 않았다.
+       *   (2) 더 중요한 것: **SR 중 refresh 상호작용을 모델링하지 않았다.** SR 에서는
+       *       장치가 스스로 refresh 하고 컨트롤러는 REF 를 보내면 안 되는데, refresh
+       *       매니저는 자기 일정을 계속 돌린다. 즉 SR 잔류가 생기면 refresh 가
+       *       **이중 계상**된다.
+       *   -> `RankPowerDown` 의 SR 진입은 기본 꺼짐이고, 켜면 경고하고, 잔류가 생기면
+       *      여기서 거부한다. 세 겹이다.
+       ******************************************************************/
+      if (ps.self_refresh_cycles) {
         throw ConfigurationError(
-            "{} [P4-H4]: rank {} spent cycles in a power-down/self-refresh state "
-            "(pre-PD {} / act-PD {} / SR {}), but the IDD2P/IDD3P/IDD6 energy terms have "
-            "never been validated - they were unreachable when the power model was written, "
-            "so no anchor, golden, or invariant constrains them. If you have just implemented "
-            "PDE/PDX/SRE/SRX or a rank power-down policy, re-validate those terms (and the "
-            "IDD6(T) interpolation, which until now could not affect any energy output) "
-            "before removing this tripwire.",
-            get_name(), ps.rank_id,
-            (long long)ps.precharge_pd_cycles, (long long)ps.active_pd_cycles,
-            (long long)ps.self_refresh_cycles);
+            "{} [P4-H4/P7-09]: rank {} spent {} cycles in self-refresh. The PD terms "
+            "(IDD2P/IDD3P) were validated in P7-09 and are now allowed, but self-refresh "
+            "is still refused for two reasons: (1) the IDD6(T) interpolation has never "
+            "affected any energy output, so its >85 C extrapolation policy "
+            "(current.idd6_extrapolation) is unjudged; (2) more importantly, the "
+            "interaction between self-refresh and the refresh manager is NOT modelled - "
+            "during self-refresh the DEVICE refreshes itself and the controller must not "
+            "send REF, but the refresh manager keeps its own schedule, so refresh would be "
+            "double-counted. Validate both before removing this.",
+            get_name(), ps.rank_id, (long long)ps.self_refresh_cycles);
       }
 
       auto TS = [&](std::string_view t) { return (double)m_timing_vals(t); };
@@ -1096,6 +1163,12 @@ class LPDDR5X : public IDRAM, public Implementation {
         for (int b = lo; b < hi && b < n_bk; b++)
           m_reserved_until[reserve_index(ch, ra, g, b)] = 0;
     };
+
+    /** [P7-09] 랭크 프로토콜 상태 색인. `IDRAM::m_rank_power_state` 와 **같은 식**이어야
+     *  한다 — 정책 플러그인도 이 식으로 읽는다 (`ch * n_ra + ra`). */
+    size_t rank_index(int ch, int ra) const {
+      return (size_t)ch * m_organization.count[m_levels["rank"]] + ra;
+    }
 
     /** 예약 테이블 평탄화 — [ch][rank][flat bank]. ⚠ 매니저의 res_key() 와 **같은 식**이어야
      *  한다. 어긋나면 notify 가 범위 밖 인덱스로 throw 한다 (조용히 무시하지 않는다). */
@@ -2112,6 +2185,33 @@ class LPDDR5X : public IDRAM, public Implementation {
           ///    적어 두었는데 P5-04 도 B-1 도 그 줄을 읽지 않았다.)
           {.level = "rank", .preceding = {"REFpb"}, .following = {"REFab", "RFMab"}, .latency = V("nRFCpb")},
           {.level = "rank", .preceding = {"RFMpb"}, .following = {"REFab", "RFMab"}, .latency = V("nRFMpb")},
+
+          /*** [P7-09] power-down / self-refresh ***************************
+           * ⚠ **모든 커맨드가 PDX / SRX 뒤에서 대기해야 한다.** 하나라도 빠지면
+           *   그 커맨드는 복귀 지연 없이 발행되어 **PD 를 공짜로** 만든다 — 그러면
+           *   power-down 이 성능에 손실 없이 전력만 줄이는 것으로 보인다.
+           *   `.following` 목록을 커맨드 추가 시 함께 늘려야 하고, 아래 I7 불변식이
+           *   그것을 강제한다 (목록에서 빠진 커맨드를 런타임에 잡는다).
+           *****************************************************************/
+          {.level = "rank", .preceding = {"PDX"},
+           .following = {"ACT-1", "ACT-2", "PRE", "PREA", "CASRD", "CASWR",
+                         "RD16", "WR16", "RD16A", "WR16A",
+                         "REFab", "REFpb", "RFMab", "RFMpb", "PDE", "SRE"},
+           .latency = V("nXP")},
+          {.level = "rank", .preceding = {"SRX"},
+           .following = {"ACT-1", "ACT-2", "PRE", "PREA", "CASRD", "CASWR",
+                         "RD16", "WR16", "RD16A", "WR16A",
+                         "REFab", "REFpb", "RFMab", "RFMpb", "PDE", "SRE"},
+           .latency = V("nXSR")},
+          // 최소 CKE-low 지속. 없으면 PDE 직후 PDX 가 가능해져 PD 민첩성을
+          //   과대평가한다. nCKE 는 **[EST]** 다 (params/timing_core.csv 참조).
+          {.level = "rank", .preceding = {"PDE"}, .following = {"PDX"}, .latency = V("nCKE")},
+          // self-refresh 최소 잔류. tSR = max(15ns, 2nCK) [DS]
+          {.level = "rank", .preceding = {"SRE"}, .following = {"SRX"}, .latency = V("nSR")},
+          // ⚠ refresh 직후 PD 진입은 tRFC 를 존중해야 한다 — 그러지 않으면 refresh 가
+          //   끝나기 전에 CKE 를 내려 refresh 를 잘라먹는다.
+          {.level = "rank", .preceding = {"REFab", "RFMab"}, .following = {"PDE", "SRE"},
+           .latency = V("nRFCab")},
           /// ⚠ [P5-04] **precharge -> REFpb 제약이 하나도 없었다.** preq 가 PRE/PREA 를
           ///   발행시킨 **바로 다음 사이클**에 REFpb 가 나갈 수 있었다 — tRP 가
           ///   per-bank refresh 앞에서 전혀 강제되지 않았다.
@@ -2251,10 +2351,12 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   않아 소비처가 0 이다 (H4). 그 거짓 사유가 이 방어 검사를 면제받는 데
         //   쓰였고, 즉 검사가 자기 목적을 배반한 상태였다 (3차 검증 F-05).
         //   목록을 갈라 두면 "소비된다" 와 "미구현이라 안 쓴다" 가 섞이지 않는다.
+        // ⚠ [P7-09] **이 목록이 비었다.** nXP / nSR / nXSR 은 P7-09 가 착지해
+        //   populate_timingcons 에 배선됐으므로 면제가 필요 없다. 목록을 지우지 않고
+        //   비워 두는 이유는, 다음에 "미구현이라 안 쓴다" 항목이 생겼을 때 그것을
+        //   `consumed_elsewhere`(= 소비된다)와 **섞지 않기** 위한 자리를 남기는 것이다.
+        //   그 둘을 섞은 것이 과거 F-05 의 결함이었다.
         static const std::set<std::string> declared_but_unconsumed = {
-          // P7-09 (power-down / self-refresh 전이)가 착지하면 소비된다.
-          //   그때 이 목록에서 빼고 timing_cons 에 배선할 것.
-          "nXP", "nSR", "nXSR",
         };
         std::vector<std::string> unused;
         for (int i = 0; i < m_timings.size(); i++) {
@@ -2548,6 +2650,43 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   약간 짧으므로 sync 삽입은 보수적(과다) 방향이다.
        *********************************************************************/
       m_actions[m_levels["rank"]][m_commands["PREA"]] = Lambdas::Action::Rank::PREab<LPDDR5X>;
+
+      /*********************************************************************
+       * [P7-09] power-down / self-refresh 프로토콜 상태 전이
+       *
+       * ⚠ 이것은 **프로토콜 상태**이고 전력 회계 상태와 다른 축이다. 전력 쪽은
+       *   `m_powers` 의 람다가 `enter_state()` 로 따로 잡는다 —
+       *   `drampower_enable` 이 false 면 전력 상태는 유지되지 않으므로 프로토콜
+       *   결정을 그것에 의존할 수 없다.
+       *
+       * ⚠ **PDE 는 bank 를 닫지 않는다.** 열린 채로 들어가면 active power-down
+       *   (IDD3P), 닫힌 채로 들어가면 precharge power-down (IDD2P) 이다.
+       *   그 구별이 두 IDD 항을 가르는 유일한 축이므로 여기서 지운다.
+       *********************************************************************/
+      m_actions[m_levels["rank"]][m_commands["PDE"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
+        auto* spec = node->m_spec;
+        const int ch = node->m_parent_node->m_node_id;
+        const size_t i = spec->rank_index(ch, node->m_node_id);
+        if (i < spec->m_rank_power_state.size()) spec->m_rank_power_state[i] = 1;
+      };
+      m_actions[m_levels["rank"]][m_commands["PDX"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
+        auto* spec = node->m_spec;
+        const int ch = node->m_parent_node->m_node_id;
+        const size_t i = spec->rank_index(ch, node->m_node_id);
+        if (i < spec->m_rank_power_state.size()) spec->m_rank_power_state[i] = 0;
+      };
+      m_actions[m_levels["rank"]][m_commands["SRE"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
+        auto* spec = node->m_spec;
+        const int ch = node->m_parent_node->m_node_id;
+        const size_t i = spec->rank_index(ch, node->m_node_id);
+        if (i < spec->m_rank_power_state.size()) spec->m_rank_power_state[i] = 2;
+      };
+      m_actions[m_levels["rank"]][m_commands["SRX"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
+        auto* spec = node->m_spec;
+        const int ch = node->m_parent_node->m_node_id;
+        const size_t i = spec->rank_index(ch, node->m_node_id);
+        if (i < spec->m_rank_power_state.size()) spec->m_rank_power_state[i] = 0;
+      };
       m_actions[m_levels["rank"]][m_commands["CASRD"]] = [] (Node* node, int cmd, int target_id, Clk_t clk) {
         auto& tv = node->m_spec->m_timing_vals;
         node->m_final_synced_cycle = clk + tv("nCL") + tv("nBL_max") + 1;
@@ -2732,6 +2871,74 @@ class LPDDR5X : public IDRAM, public Implementation {
 
       // [P2/F9] close-row(PRE) 선행 조건 — DDR5 와 동일 패턴.
       m_preqs[m_levels["bank"]][m_commands["PRE"]] = Lambdas::Preq::Bank::RequireBankClosed<LPDDR5X>;
+
+      /**********************************************************************
+       * [P7-09] **PD / SR 복귀는 preq 가 자동으로 낸다.**
+       *
+       * `PDX` / `SRX` 를 정책이 발행하지 않는 이유: 컨트롤러가 요청을 스케줄할 때
+       * `get_preq_command` 로 "이 커맨드 앞에 무엇이 필요한가" 를 묻는다. ACT 가
+       * RD 앞에 자동으로 나는 것과 **같은 자리**에 복귀를 끼우면, 정책은 진입만
+       * 결정하고 복귀는 트래픽이 스스로 끌어낸다.
+       *
+       * preq 순회는 위에서 아래로 돌며 **-1 이 아닌 값을 만나면 멈춘다**
+       * (`node.h::get_preq_command`). 그래서 랭크 레벨에서 PD 상태를 먼저 보고,
+       * PD 가 아니면 -1 을 돌려 기존 하위 preq 로 넘긴다.
+       *
+       * ⚠ **기존 랭크 preq 를 덮어쓰지 않고 감싼다.** REFab/RFMab 의
+       *   `RequireAllBanksClosed` 와 REFpb/RFMpb 의 쌍 검사가 이미 랭크 레벨에
+       *   있으므로, 그냥 대입하면 그것들이 **조용히 사라진다** — REFab 이 열린
+       *   bank 위로 발행되고 아무도 모른다.
+       *
+       * ⚠ 감싸는 대상에서 **PDX / SRX / PDE / SRE 는 제외한다.** 복귀 커맨드 자신이
+       *   "PD 상태이므로 복귀가 필요하다" 는 답을 받으면 무한 재귀가 된다.
+       *   PDE 도 제외한다 — 이미 내려간 랭크에 PDE 를 다시 내는 것은 정책 버그이고,
+       *   preq 로 덮으면 그 버그가 조용히 정상 동작으로 보인다.
+       **********************************************************************/
+      /*** ⚠⚠ **PDE / SRE / PDX / SRX 자신도 랭크에서 순회를 멈춰야 한다.**
+       *
+       * `node.h::get_preq_command` 는 preq 가 **-1 을 돌려주면 자식으로 내려간다.**
+       * PD/SR 요청의 주소는 rank 까지만 지정돼 있고 bankgroup/bank 가 -1 이므로,
+       * 랭크에서 멈추지 않으면 `m_child_nodes[-1]` 을 읽어 **세그폴트**한다.
+       * (실측: clock_ratio 32 에서 core dump. 낮은 듀티에서만 정책이 발동하므로
+       *  고듀티 실행에서는 증상이 전혀 안 보였다 — 가장 나쁜 형태다.)
+       *
+       * upstream 이 이 문제를 어떻게 피하는지가 힌트였다: `RequireAllBanksClosed` 는
+       * 마지막에 **-1 이 아니라 `cmd` 를 돌려준다.** 랭크 스코프 커맨드의 preq 는
+       * 항상 그렇게 끝나야 한다.
+       *
+       *   PDE : 조건 없음 — active PD 는 bank 가 열린 채로도 들어간다 (IDD3P).
+       *   SRE : **all-bank precharge 필요** -> RequireAllBanksClosed (PREA 를 앞세운다).
+       *   PDX / SRX : 조건 없음. 복귀 자체다.
+       ******************************************************************/
+      m_preqs[m_levels["rank"]][m_commands["PDE"]] =
+          [] (Node*, int cmd, const AddrVec_t&, Clk_t) { return cmd; };
+      m_preqs[m_levels["rank"]][m_commands["PDX"]] =
+          [] (Node*, int cmd, const AddrVec_t&, Clk_t) { return cmd; };
+      m_preqs[m_levels["rank"]][m_commands["SRX"]] =
+          [] (Node*, int cmd, const AddrVec_t&, Clk_t) { return cmd; };
+      m_preqs[m_levels["rank"]][m_commands["SRE"]] =
+          Lambdas::Preq::Rank::RequireAllBanksClosed<LPDDR5X>;
+
+      {
+        const int lv = m_levels["rank"];
+        const int c_pdx = m_commands["PDX"], c_srx = m_commands["SRX"];
+        const int c_pde = m_commands["PDE"], c_sre = m_commands["SRE"];
+        for (int cmd = 0; cmd < (int)m_commands.size(); cmd++) {
+          if (cmd == c_pdx || cmd == c_srx || cmd == c_pde || cmd == c_sre) continue;
+          auto inner = m_preqs[lv][cmd];   // 없을 수도 있다 (대부분 없다)
+          m_preqs[lv][cmd] = [this, inner, c_pdx, c_srx]
+              (Node* node, int cmd_, const AddrVec_t& addr_vec, Clk_t clk) -> int {
+            const int ch = node->m_parent_node->m_node_id;
+            const size_t i = rank_index(ch, node->m_node_id);
+            if (i < m_rank_power_state.size()) {
+              const int st = m_rank_power_state[i];
+              if (st == 1) return c_pdx;
+              if (st == 2) return c_srx;
+            }
+            return inner ? inner(node, cmd_, addr_vec, clk) : -1;
+          };
+        }
+      }
     };
 
     void set_rowhits() {
@@ -2879,6 +3086,29 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [P7-04] 되먹임이 배수를 **실제로** 바꿨는가. 0 이면 폐루프가 열려 있다 —
       //   되먹임을 켰다는 config 만으로 닫혔다고 믿지 못하게 한다.
       register_stat(s_refresh_mult_changes).name("refresh_mult_changes");
+      // [P7-09] PD/SR 전이. ⚠ **전력 게이트 앞에 둔다** — 프로토콜 카운터이므로
+      //   `drampower_enable: false` 에서도 정책이 동작했는지 보여야 한다 (SR-03).
+      /*** [P7-09] **세 배경 요율을 분리 관측 가능하게 만든다.**
+       *
+       * P4-H4 트립와이어가 요구한 첫 항목이 이것이다 —
+       *   "ΣV·IDD2P = 5.415 mW / ΣV·IDD3P = 17.58 mW / ΣV·IDD2N = 32.22 mW
+       *    (8533, dies=1) 세 배경 요율이 실제로 분리 관측되는가".
+       *
+       * 요율을 stat 으로 내면 **에너지 = 요율 x 잔류시간 x tCK** 를 외부에서
+       * 검산할 수 있다. 그것이 없으면 PD 에너지가 맞는지 확인할 방법이 없고,
+       * 골든은 코드가 내는 값을 그대로 고정할 뿐이다.
+       *
+       * ⚠ 이 요율은 **die 계수를 곱하지 않은 단일 die** 값이다. 실제 에너지는
+       *   `m_k_bg` 를 곱하므로, 검산할 때 그 계수를 함께 써야 한다.
+       *******************************************************************/
+      register_stat(s_bg_rate_idd2n).name("bg_rate_mW_IDD2N");
+      register_stat(s_bg_rate_idd2p).name("bg_rate_mW_IDD2P");
+      register_stat(s_bg_rate_idd3n).name("bg_rate_mW_IDD3N");
+      register_stat(s_bg_rate_idd3p).name("bg_rate_mW_IDD3P");
+      register_stat(s_pde_issued).name("n_PDE");
+      register_stat(s_pdx_issued).name("n_PDX");
+      register_stat(s_sre_issued).name("n_SRE");
+      register_stat(s_srx_issued).name("n_SRX");
       if (!m_drampower_enable) {
         return;
       }
@@ -2992,6 +3222,41 @@ class LPDDR5X : public IDRAM, public Implementation {
         enter_state(n->m_spec->m_power_stats[flat_rank_id(n)],
                     PowerStats::PowerState::IDLE, clk);
       };
+      /*********************************************************************
+       * [P7-09] power-down / self-refresh **전력 상태**
+       *
+       * ⚠ **PDE 의 목적지는 열린 bank 수가 정한다** — 그것이 IDD3P(active PD)와
+       *   IDD2P(precharge PD)를 가르는 유일한 축이다. 하나로 합치면 두 IDD 항 중
+       *   하나가 영원히 도달 불가가 되고, 그러면 그 항을 검증할 방법이 없다.
+       *
+       * ⚠ **PDX 의 복귀 목적지도 열린 bank 수가 정한다.** 무조건 IDLE 로 돌리면
+       *   active power-down 에서 나온 랭크가 IDD2N 으로 계상돼 배경이 **낮아진다**
+       *   (IDD3N 32.22 vs IDD2N — 열린 bank 가 있는데 닫힌 요율을 청구한다).
+       *********************************************************************/
+      m_powers[m_levels["rank"]][m_commands["PDE"]] = [] (Node* n, int, const AddrVec_t&, Clk_t clk) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        enter_state(ps, open_bank_count(n) > 0 ? PowerStats::PowerState::ACTIVE_PD
+                                              : PowerStats::PowerState::PRECHARGE_PD, clk);
+        n->m_spec->s_pde_issued++;
+      };
+      m_powers[m_levels["rank"]][m_commands["PDX"]] = [] (Node* n, int, const AddrVec_t&, Clk_t clk) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        enter_state(ps, open_bank_count(n) > 0 ? PowerStats::PowerState::ACTIVE
+                                              : PowerStats::PowerState::IDLE, clk);
+        n->m_spec->s_pdx_issued++;
+      };
+      m_powers[m_levels["rank"]][m_commands["SRE"]] = [] (Node* n, int, const AddrVec_t&, Clk_t clk) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        enter_state(ps, PowerStats::PowerState::SELF_REFRESH, clk);
+        n->m_spec->s_sre_issued++;
+      };
+      m_powers[m_levels["rank"]][m_commands["SRX"]] = [] (Node* n, int, const AddrVec_t&, Clk_t clk) {
+        auto& ps = n->m_spec->m_power_stats[flat_rank_id(n)];
+        // self-refresh 진입 조건이 all-bank precharge 이므로 복귀는 항상 IDLE 이다.
+        enter_state(ps, PowerStats::PowerState::IDLE, clk);
+        n->m_spec->s_srx_issued++;
+      };
+
       m_powers[m_levels["rank"]][m_commands["REFab"]]     = ref_ab;
       m_powers[m_levels["rank"]][m_commands["RFMab"]]     = ref_ab;
       m_powers[m_levels["rank"]][m_commands["REFab_end"]] = ref_ab_end;
@@ -3060,15 +3325,25 @@ class LPDDR5X : public IDRAM, public Implementation {
         register_stat(ps.active_cycles).name("active_cycles_rank{}", ps.rank_id);
         register_stat(ps.idle_cycles).name("idle_cycles_rank{}", ps.rank_id);
         register_stat(ps.refreshing_cycles).name("refreshing_cycles_rank{}", ps.rank_id);
-        // ⚠ 아래 셋은 **현재 구조적으로 0** 이다 (H4: PDE/PDX/SRE/SRX 미선언).
-        //   "랭크가 PD 에 안 갔다" 와 "PD 가 미구현이다" 를 독자가 구분할 수 있도록
-        //   이름에 not_modeled 를 박는다. P7 에서 구현되면 이름을 바꿀 것.
-        register_stat(ps.precharge_pd_cycles).name("precharge_pd_cycles_rank{}_not_modeled",
-                                                   ps.rank_id);
-        register_stat(ps.active_pd_cycles).name("active_pd_cycles_rank{}_not_modeled",
-                                                ps.rank_id);
-        register_stat(ps.self_refresh_cycles).name("self_refresh_cycles_rank{}_not_modeled",
-                                                   ps.rank_id);
+        /*** [P7-09] `_not_modeled` 접미사를 **떼었다.**
+         *
+         * 원래 주석: "아래 셋은 현재 구조적으로 0 이다 (H4: PDE/PDX/SRE/SRX 미선언).
+         *   '랭크가 PD 에 안 갔다' 와 'PD 가 미구현이다' 를 독자가 구분할 수 있도록
+         *   이름에 not_modeled 를 박는다. P7 에서 구현되면 이름을 바꿀 것."
+         *
+         * PD 두 항은 P7-09 로 **구현됐다** — `RankPowerDown` 정책이 PDE 를 내고
+         * 장치가 열린 bank 수에 따라 ACTIVE_PD / PRECHARGE_PD 로 나눈다.
+         *
+         * ⚠ **self-refresh 는 다르다.** SRE 커맨드는 구현했지만 **컨트롤러와의
+         *   상호작용을 모델링하지 않았다** — SR 중에는 장치가 스스로 refresh 하고
+         *   컨트롤러는 REF 를 보내면 안 되는데, refresh 매니저는 자기 일정을 계속
+         *   돌린다. 그래서 이름에 `_unmodeled_refresh_interaction` 을 남긴다.
+         *   기본 정책은 SR 진입이 **꺼져 있다**.
+         ******************************************************************/
+        register_stat(ps.precharge_pd_cycles).name("precharge_pd_cycles_rank{}", ps.rank_id);
+        register_stat(ps.active_pd_cycles).name("active_pd_cycles_rank{}", ps.rank_id);
+        register_stat(ps.self_refresh_cycles)
+            .name("self_refresh_cycles_rank{}_unmodeled_refresh_interaction", ps.rank_id);
       }
     };
 
@@ -3290,6 +3565,12 @@ class LPDDR5X : public IDRAM, public Implementation {
         s_idd6_mA[i] = m_current_vals(key);
       }
 
+      // [P7-09] 배경 요율 ΣV·IDD (단일 die, mW). 트립와이어가 요구한 분리 관측.
+      //   ⚠ **여기서 계산한다** — IDD 스케일(P4-15)과 코너 보정 **전**의 값이므로,
+      //   `idd_scale != 1` 이나 voltage corner 를 켜면 실제 에너지의 요율과
+      //   갈라진다. 그 경우 아래 s_* 는 **명목 요율**이고 검산에 쓸 수 없다.
+      //   -> 스케일 적용 후에 다시 계산하도록 아래로 미룬다. 여기서는 안 한다.
+
       // 전 항목이 채워졌는지 — -1 방치는 D4 계열의 조용한 오류다
       for (int i = 0; i < m_currents.size(); i++) {
         if (m_current_vals(i) < 0) {
@@ -3353,6 +3634,28 @@ class LPDDR5X : public IDRAM, public Implementation {
             "construction. Report them as a band against the k=1.0 run, never alone. "
             "The idd_scale_applied stat records this.",
             get_name(), m_idd_scale, m_n_scaled_currents, set_id);
+      }
+
+      /********************************************************************
+       * [P7-09] 배경 요율 ΣV·IDD (단일 die, mW).
+       *
+       * ⚠ **IDD 스케일(P4-15) 과 전압 코너 보정이 끝난 뒤에 계산한다.** 앞에서
+       *   계산하면 `idd_scale != 1` 이나 voltage corner 를 켠 실행에서 이 요율이
+       *   실제 에너지의 요율과 갈라지고, 그러면 "에너지 = 요율 x 잔류시간 x tCK"
+       *   검산이 조용히 틀린 답을 낸다.
+       ********************************************************************/
+      {
+        auto rate = [&](const char* st) {
+          double w = 0.0;
+          for (int i = 0; i < m_voltages.size(); i++)
+            w += m_voltage_vals(i) * m_current_vals(std::string(st) + "_"
+                                                    + std::string(m_voltages(i)));
+          return w;   // V x mA = mW
+        };
+        s_bg_rate_idd2n = rate("IDD2N");
+        s_bg_rate_idd2p = rate("IDD2P");
+        s_bg_rate_idd3n = rate("IDD3N");
+        s_bg_rate_idd3p = rate("IDD3P");
       }
     };
 
