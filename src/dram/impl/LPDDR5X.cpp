@@ -152,6 +152,10 @@ class LPDDR5X : public IDRAM, public Implementation {
     double s_e_refpb      = 0.0;   // (IDD5pb_burst - IDD3N) x (REFpb + RFMpb 창)
 
     float  m_temperature_C = 85.0f;
+    // [P7] MR4 refresh-rate multiplier. 1.0 = 기본(tREFI 그대로).
+    //   ⚠ 온도 임계를 장치에 박지 않는다 — 배수만 받는다 (ERRATA E-7).
+    double m_refresh_rate_multiplier = 1.0;
+    double s_refresh_rate_multiplier = 1.0;
     int    m_dies_per_rank = 1;
     std::string m_org_preset_name;
     // 어느 (state,rail) 차분이 클램프됐는지 — 횟수만으로는 원인을 특정할 수 없다.
@@ -487,6 +491,12 @@ class LPDDR5X : public IDRAM, public Implementation {
     void init() override {
       RAMULATOR_DECLARE_SPECS();
       set_organization();
+      // ⚠ [P7] MR4 배수는 **set_timing_vals 앞에서** 읽어야 한다 — nREFI 가 거기서
+      //   계산된다. 처음에 set_powers 안(load_currents)에서 읽었더니 이미 계산이
+      //   끝난 뒤여서 배수가 **조용히 무시됐다** (nREFI 가 4165 로 고정).
+      if (auto m = param<double>("refresh_rate_multiplier").optional()) {
+        m_refresh_rate_multiplier = *m;
+      }
       set_timing_vals();
 
       set_actions();
@@ -1817,8 +1827,32 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_timing_vals("nRFCpb")   = JEDEC_rounding(rs.tRFCpb_ns,   tCK_ps);
       m_timing_vals("nPBR2PBR") = JEDEC_rounding(rs.tPBR2PBR_ns, tCK_ps);
       m_timing_vals("nPBR2ACT") = JEDEC_rounding(tPBR2ACT_ns,    tCK_ps);
-      m_timing_vals("nREFI")    = JEDEC_rounding(tREFI_ns,       tCK_ps);
-      m_timing_vals("nREFIpb")  = JEDEC_rounding(tREFIpb_ns,     tCK_ps);
+      /*** [P7] **MR4 refresh-rate multiplier** — 온도 -> refresh 경로 ***********
+       * ⚠ 이것이 **온도가 모델에 영향을 주는 유일한 실효 경로**다.
+       *   `temperature_C` 는 IDD6/IDD2P/IDD3P 만 건드리는데 그 항들은 에너지 경로에
+       *   도달하지 않는다 (self-refresh 잔류시간이 구조적으로 0 — 교차검증 MODEL-01).
+       *   실측으로 T = 25/45/85 °C 에서 `total_energy_rank0` 가 **완전히 동일**했다.
+       *   -> 온도 폐루프(P7-04)를 세우려면 refresh **주기**가 움직여야 한다.
+       *
+       * ⚠ **"85 °C 초과 시 2배" 는 스펙 조항이 아니다** (ERRATA E-7). [REF] 원문이
+       *   그렇게 적었지만 명시적 조항을 찾지 못했고, 실제 기전은
+       *   **MR4 OP[4:0] refresh-rate multiplier** (8x ... 0.125x) 이며 2x 는 그중 한
+       *   설정이다. 그래서 임계값을 코드에 박지 않고 **배수를 파라미터로** 받는다.
+       *   온도->배수 매핑은 상위(P7 열 루프)가 정한다 — 장치는 배수를 받을 뿐이다.
+       *
+       * refresh 주기가 배수만큼 짧아진다: tREFI_eff = tREFI / multiplier.
+       * 배수 1.0 이면 종전과 동일하므로 기존 골든이 바뀌지 않는다.
+       ******************************************************************/
+      const double refi_mult = m_refresh_rate_multiplier;
+      if (refi_mult <= 0.0) {
+        throw ConfigurationError(
+            "LPDDR5X: refresh_rate_multiplier must be > 0 (got {}). MR4 OP[4:0] defines "
+            "8x ... 0.125x; a non-positive multiplier has no physical meaning.",
+            refi_mult);
+      }
+      m_timing_vals("nREFI")   = JEDEC_rounding(tREFI_ns   / refi_mult, tCK_ps);
+      m_timing_vals("nREFIpb") = JEDEC_rounding(tREFIpb_ns / refi_mult, tCK_ps);
+      s_refresh_rate_multiplier = refi_mult;
       // RFM 이 정의되지 않는 저밀도에서는 REFab/REFpb 값으로 대체한다 (RFM 자체를
       // 발행하지 않으므로 무해하지만 -1 완전성 검사를 통과해야 한다).
       m_timing_vals("nRFMab") = (rs.tRFMab_ns > 0)
@@ -2765,6 +2799,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [B-1 교차검증 HC-07] 쌍 크기도 낸다 — 불변식이 2 를 리터럴로 박지 않게 한다.
       m_pair_size_stat = m_pair_size;
       register_stat(m_pair_size_stat).name("org_pair_size");
+      // [P7] 배수를 stat 으로 낸다 — 결과가 어느 refresh 주기로 나왔는지 스스로 설명한다.
+      register_stat(s_refresh_rate_multiplier).name("refresh_rate_multiplier");
       if (!m_drampower_enable) {
         return;
       }
