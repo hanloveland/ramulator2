@@ -160,6 +160,20 @@ class LPDDR5X : public IDRAM, public Implementation {
     long   s_refresh_mult_changes = 0;
     // [P7-09] PD/SR 전이 횟수. 0 이면 그 경로가 이 실행에서 도달하지 않았다.
     long   s_pde_issued = 0, s_pdx_issued = 0, s_sre_issued = 0, s_srx_issued = 0;
+    /*** [P5-07] **RAAMMT hard block.** refresh 예약과 **별 테이블**이다.
+     *
+     * 왜 나누는가: 두 기구가 같은 테이블을 쓰면 한쪽의 해제가 다른 쪽의 예약을
+     * 지운다 — RAA 가 bank 를 풀면 per-bank refresh 가 보호를 잃고 아무도 모른다.
+     *
+     * ⚠ **TTL 이 없다.** refresh 예약은 TTL 로 누수를 흡수하지만, RAAMMT 는 JEDEC
+     *   상한이므로 시간이 지나 조용히 풀리면 **스펙 위반이 관측되지 않는다.**
+     *   대신 워치독을 둔다 — 한 bank 가 너무 오래 막히면 **throw** 한다.
+     *   그것이 이 저장소가 겪은 24시간 livelock 을 소리로 바꾸는 방법이다. */
+    std::vector<Clk_t> m_raa_block_since;
+    Clk_t  m_raa_block_watchdog = 0;
+    long   s_raa_block_cycles = 0, s_raa_block_engaged = 0;
+    Clk_t  m_last_raa_block = (Clk_t)-1;
+    bool   m_any_raa_blocked = false;
     // [P7-09] 배경 요율 (단일 die, mW). ΣV·IDD.
     double s_bg_rate_idd2n = 0.0, s_bg_rate_idd2p = 0.0;
     double s_bg_rate_idd3n = 0.0, s_bg_rate_idd3p = 0.0;
@@ -611,6 +625,21 @@ class LPDDR5X : public IDRAM, public Implementation {
             "understate activate throughput. This is a modelling bug, not a workload "
             "property - do not report numbers from this run.",
             s_reserve_leaked, m_reserve_ttl);
+      }
+
+      // [P5-07] 실행 끝에 남은 hard block 은 해제 누락이다 — TTL 이 없으므로
+      //   조용히 사라지지 않고 여기서 드러난다.
+      {
+        long stuck = 0;
+        for (Clk_t v : m_raa_block_since) if (v) stuck++;
+        if (stuck) {
+          throw ConfigurationError(
+              "{} [P5-07]: {} bank(s) were still ACT-blocked by the RAAMMT hard block when "
+              "the run ended. Every raa_block must have a matching raa_unblock after the "
+              "RFM decrement; a leftover block understates activate throughput for the rest "
+              "of the run. Do not report numbers from this run.",
+              get_name(), stuck);
+        }
       }
 
       const int n_ch = m_organization.count[m_levels["channel"]];
@@ -1337,6 +1366,37 @@ class LPDDR5X : public IDRAM, public Implementation {
         m_timing_generation++;
         return;
       }
+      /*** [P5-07] RAAMMT hard block — refresh 예약과 별 테이블 ****************
+       * `value` 는 refresh 예약과 **같은 평탄화**를 쓴다 ([ch][rank][flat bank]).
+       ***********************************************************************/
+      if (key == "raa_block" || key == "raa_unblock") {
+        if (m_raa_block_since.empty()) {
+          const int n_ch = m_organization.count[m_levels["channel"]];
+          const int n_ra = m_organization.count[m_levels["rank"]];
+          m_raa_block_since.assign((size_t)n_ch * n_ra * banks_per_rank(), 0);
+          // 워치독: nREFI 의 64 배. 정상 차단은 다음 RFM 까지(수십~수백 CK)다.
+          m_raa_block_watchdog = std::max<Clk_t>(1, m_timing_vals("nREFI")) * 64;
+        }
+        if (value >= m_raa_block_since.size()) {
+          throw ConfigurationError(
+              "LPDDR5X::notify(\"{}\"): index {} is out of range (size {}). The RAA "
+              "manager and the device disagree on the [ch][rank][flat bank] flattening. "
+              "A silently ignored block means RAAMMT is not enforced at all.",
+              std::string(key), value, m_raa_block_since.size());
+        }
+        if (key == "raa_block") {
+          if (m_raa_block_since[value] == 0) {
+            m_raa_block_since[value] = m_clk == 0 ? 1 : m_clk;   // 0 은 "미차단" 표식
+            s_raa_block_engaged++;
+          }
+          m_any_raa_blocked = true;
+        } else {
+          m_raa_block_since[value] = 0;
+          m_any_raa_blocked = false;
+          for (Clk_t v : m_raa_block_since) if (v) { m_any_raa_blocked = true; break; }
+        }
+        return;
+      }
       const bool set = (key == "refresh_reserve");
       if (!set && key != "refresh_release") return;
       if (m_reserved_until.empty()) {
@@ -1381,6 +1441,37 @@ class LPDDR5X : public IDRAM, public Implementation {
             if (m_last_reserve_block != m_clk) {
               m_last_reserve_block = m_clk;
               s_reserve_blocked_cycles++;
+            }
+            return false;
+          }
+        }
+      }
+      /*** [P5-07] **RAAMMT hard block.** ACT-1 만 막는다 — ACT-2 를 막으면 이미
+       * Pre-Opened 인 bank 가 중간 상태에 갇힌다 (refresh 예약과 같은 이유).
+       ***********************************************************************/
+      if (m_any_raa_blocked && command == m_commands("ACT-1")) {
+        const int ra = addr_vec[m_levels["rank"]];
+        const int bg = addr_vec[m_levels["bankgroup"]];
+        const int bk = addr_vec[m_levels["bank"]];
+        if (ra >= 0 && bg >= 0 && bk >= 0) {
+          const size_t i = reserve_index(channel_id, ra, bg, bk);
+          if (i < m_raa_block_since.size() && m_raa_block_since[i] != 0) {
+            // ⚠ 워치독. 해제를 놓치면 ACT 가 영구히 막혀 **livelock** 이 된다 —
+            //   이 저장소가 24시간 겪은 실패 모드다. 소리로 바꾼다.
+            if (m_clk - m_raa_block_since[i] > m_raa_block_watchdog) {
+              throw ConfigurationError(
+                  "{} [P5-07]: bank (rank {} / bg {} / bank {}) has been ACT-blocked by the "
+                  "RAAMMT hard block for {} cycles (watchdog {} = 64 x nREFI). The RAA "
+                  "manager reserved it and never released it, so ACT is permanently blocked "
+                  "on that bank - a livelock, not a stall. Check that every raa_block has a "
+                  "matching raa_unblock after the RFM decrement.",
+                  get_name(), ra, bg, bk,
+                  (long long)(m_clk - m_raa_block_since[i]),
+                  (long long)m_raa_block_watchdog);
+            }
+            if (m_last_raa_block != m_clk) {
+              m_last_raa_block = m_clk;
+              s_raa_block_cycles++;
             }
             return false;
           }
@@ -3187,6 +3278,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(s_bg_rate_idd2p).name("bg_rate_mW_IDD2P");
       register_stat(s_bg_rate_idd3n).name("bg_rate_mW_IDD3N");
       register_stat(s_bg_rate_idd3p).name("bg_rate_mW_IDD3P");
+      // [P5-07] RAAMMT hard block. 0 이면 그 상한이 이 실행에서 **구속하지 않았다**.
+      register_stat(s_raa_block_cycles).name("raa_hard_block_cycles");
+      register_stat(s_raa_block_engaged).name("raa_hard_block_engaged");
       register_stat(s_pde_issued).name("n_PDE");
       register_stat(s_pdx_issued).name("n_PDX");
       register_stat(s_sre_issued).name("n_SRE");

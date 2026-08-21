@@ -124,6 +124,24 @@ class RAAManager : public IControllerPlugin, public Implementation {
 
     int s_rfm_issued = 0;
     int s_raa_overshoot_acts = 0;    // RAAMMT 를 넘고도 통과한 ACT (인터페이스 한계)
+    /*** [P5-07] **RAAMMT hard block.**
+     *
+     * ⚠ 이 태스크의 실질은 "동작 확인" 이 아니라 **구현**이었다. 이전에는
+     *   `s_raa_overshoot_acts` 가 RAAMMT 초과를 **세기만** 했다 — 아무도 강제하지
+     *   않는 규칙의 위반을 세는 stat 이었고, 그래서 항상 0 이었다(우선순위 RFM 이
+     *   늘 성공해 다음 ACT 전에 감산된다). "동작 확인" 의 대상이 없었다.
+     *
+     * 지렛대는 P5-12/B-1 이 만든 **예약 기구**다 — 장치의 `check_ready` 가 ACT-1 을
+     * 막는다. 플러그인은 컨트롤러가 발행하기 직전에 불려 그 자리에서 막을 수 없지만,
+     * 장치에 차단을 걸어 **다음 사이클부터** 확실히 막을 수 있다.
+     *
+     * ⚠ refresh 예약과 **별 테이블**을 쓴다 (`raa_block` / `raa_unblock`). 같은
+     *   테이블이면 한쪽 해제가 다른 쪽 예약을 지운다.
+     * ⚠ 장치 쪽에 **TTL 이 없다** — RAAMMT 는 JEDEC 상한이므로 시간이 지나 조용히
+     *   풀리면 위반이 관측되지 않는다. 대신 워치독이 throw 한다. */
+    bool m_hard_block = true;
+    std::vector<char> m_blocked;
+    int s_hard_block_engaged = 0;
     int s_raa_max = 0;               // 관측된 RAA 최대값
     int s_rfm_send_failed = 0;
     int s_ref_decrements = 0;      // REF 가 RAA 를 RAAIMT 만큼 감산한 횟수
@@ -169,6 +187,9 @@ class RAAManager : public IControllerPlugin, public Implementation {
       else throw ConfigurationError(
           "RAAManager: unknown rfm_policy '{}'. Expected eager | lazy.", pol);
       m_lazy_margin = param<int>("lazy_margin").default_val(8);
+      /** [P5-07] RAAMMT 에서 ACT 를 **실제로** 막는다. JEDEC 요구사항이므로 기본 켬.
+       *  끄면 이전 동작(초과를 세기만 함)으로 돌아간다 — 그 대조가 P5-07 의 측정이다. */
+      m_hard_block = param<bool>("hard_block").default_val(true);
     };
 
     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
@@ -227,12 +248,20 @@ class RAAManager : public IControllerPlugin, public Implementation {
       m_trigger = m_lazy ? std::max(m_RAAIMT, m_RAAMMT - m_lazy_margin) : m_RAAIMT;
 
       m_raa.assign(m_num_ranks * m_counters_per_rank, 0);
+      /** ⚠ **`m_raa` 다음에 와야 한다.** 처음에 `m_trigger` 계산 직후(= `m_raa.assign`
+       *  **앞**)에 두었더니 `m_raa.size()` 가 0 이라 `m_blocked` 가 비었고,
+       *  `sync_block` 의 경계 검사에 걸려 **조용히 아무것도 하지 않았다** —
+       *  `raa_hard_block_engaged = 0` 이 "상한이 구속하지 않았다" 로 오독된다.
+       *  이번 작업에서 같은 계열의 순서 오류를 세 번 밟았다 (MR4 파라미터 · I7-PD · 이것). */
+      m_blocked.assign(m_raa.size(), 0);
       m_pending.assign(m_raa.size(), 0);
 
       m_closing_mask.assign(m_raa.size(), 0);
       m_rfm_flat.assign(m_raa.size(), 0);
       register_stat(s_rfm_issued).name("raa_rfm_issued");
       register_stat(s_raa_overshoot_acts).name("raa_overshoot_acts");
+      // [P5-07] 0 이면 이 실행에서 RAAMMT 상한이 **구속하지 않았다**.
+      register_stat(s_hard_block_engaged).name("raa_hard_block_engaged_mgr");
       register_stat(s_raa_max).name("raa_max_observed");
       register_stat(s_rfm_send_failed).name("raa_rfm_send_failed");
       register_stat(m_closer.s_pre_issued).name("raa_pair_pre_issued");
@@ -284,6 +313,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
             //   않는다(비트가 서 있어 재발행도 안 한다). REFab 이 감산했더라도
             //   진행 중인 RFM 을 끝내는 편이 보수적이다.
             if (m_pending[i] != 2) m_pending[i] = 0;
+            sync_block(req_it->addr_vec[m_rank_level], c);   // [P5-07]
           }
         }
         (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
@@ -306,6 +336,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
             //   않는다(비트가 서 있어 재발행도 안 한다). REFab 이 감산했더라도
             //   진행 중인 RFM 을 끝내는 편이 보수적이다.
             if (m_pending[i] != 2) m_pending[i] = 0;
+            sync_block(r0, c0);   // [P5-07]
           }
           (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
         } else if (r0 >= 0) {
@@ -322,6 +353,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
             //   않는다(비트가 서 있어 재발행도 안 한다). REFab 이 감산했더라도
             //   진행 중인 RFM 을 끝내는 편이 보수적이다.
             if (m_pending[i] != 2) m_pending[i] = 0;
+            sync_block(r0, c);   // [P5-07]
           }
           (is_rfm ? s_rfm_decrements : s_ref_decrements)++;
         }
@@ -349,6 +381,7 @@ class RAAManager : public IControllerPlugin, public Implementation {
       // ⚠ 이 ACT 는 **이미 통과했다** — 플러그인은 컨트롤러가 발행하기 직전에
       //   불리고 request_found 를 값으로 받는다. 임계를 넘은 채 통과한 것을 센다.
       if (raa > m_RAAMMT) s_raa_overshoot_acts++;
+      sync_block(rank, c);   // [P5-07] 상한에 닿으면 다음 사이클부터 ACT 를 막는다
 
       // ⚠ **pending 플래그가 이제 진짜로 필요하다.** 감산을 커맨드 발행 시점으로
       //   옮겼으므로 큐에 들어간 RFM 이 아직 안 나갔으면 카운터가 계속 높다 —
@@ -434,6 +467,22 @@ class RAAManager : public IControllerPlugin, public Implementation {
      *  된다. 미지정은 "어느 것인지 모른다" 이지 "0번" 이 아니다.
      *  호출부가 -1 을 걸러야 하고, 여기서는 방어적으로 -1 을 돌려준다.
      */
+    /** RAA 가 바뀐 뒤 hard block 상태를 장치와 동기화한다.
+     *  ⚠ **증가·감산 **모든** 지점에서 불러야 한다.** 한 곳이라도 빠지면 차단이
+     *    안 걸리거나(상한 미강제) 안 풀린다(livelock — 장치 워치독이 throw 한다). */
+    void sync_block(int rank, int c) {
+      if (!m_hard_block) return;
+      const int idx = rank * m_counters_per_rank + c;
+      if (idx < 0 || idx >= (int)m_blocked.size()) return;
+      const bool want = (m_raa[idx] >= m_RAAMMT);
+      if (want == (bool)m_blocked[idx]) return;
+      m_blocked[idx] = want ? 1 : 0;
+      const char* key = want ? "raa_block" : "raa_unblock";
+      for (int b = 0; b < m_banks_per_counter; b++)
+        m_dram->notify(key, res_key(rank, c * m_banks_per_counter + b));
+      if (want) s_hard_block_engaged++;
+    }
+
     int counter_of(const AddrVec_t& addr) const {
       const int bk_raw = addr[m_bank_level];
       if (bk_raw < 0) return -1;
