@@ -69,6 +69,8 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
     int m_num_ranks = -1;
     int m_num_pairs = -1;        // 랭크당 bank 그룹 수 (banks / PER_BANK_GROUP_SIZE)
     int m_nrefi_pb = -1;
+    uint64_t m_seen_timing_gen = 0;   // [P7-04] 타이밍 세대
+    int s_nrefi_updates = 0;
     int m_ref_req_id = -1;
     Clk_t m_next = -1;
     std::vector<int> m_target;   // 랭크별 다음 bank 쌍 인덱스
@@ -179,6 +181,8 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
       m_debt.assign(m_num_ranks, 0);
       m_closing.assign(m_num_ranks, 0);
       m_next = m_nrefi_pb;
+      m_seen_timing_gen = m_dram->m_timing_generation;
+      register_stat(s_nrefi_updates).name("refpb_nrefi_updates");
 
       auto existing = spdlog::get("Ramulator::PerBankRefresh");
       m_logger = existing ? existing : Logging::create_logger("PerBankRefresh");
@@ -275,6 +279,23 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
      *********************************************************************/
     void tick() override {
       m_clk++;
+      /*** [P7-04] nREFIpb 가 **런타임에** 바뀔 수 있다 (열 되먹임 -> MR4 배수).
+       * `setup()` 캐시를 그대로 쓰면 되먹임이 조용한 no-op 이 된다.
+       * ⚠ 여기 조건은 `>=` 이므로 all-bank 쪽처럼 정지하지는 않지만, 주기를 줄였을 때
+       *   `m_next` 가 과거면 다음 tick 에 즉시 발동하며 그 뒤로 정상 간격이 된다.
+       *   그래도 현재 시각에서 다시 세어 **폭주 발행**을 막는다.
+       ***********************************************************************/
+      if (m_dram->m_timing_generation != m_seen_timing_gen) {
+        m_seen_timing_gen = m_dram->m_timing_generation;
+        const int prev = m_nrefi_pb;
+        int v = m_dram->m_timing_vals("nREFIpb");
+        if (v <= 0) v = m_dram->m_timing_vals("nREFI") / m_num_pairs;
+        if (v > 0 && v != prev) {
+          m_nrefi_pb = v;
+          m_next = m_clk + m_nrefi_pb;
+          s_nrefi_updates++;
+        }
+      }
       const bool due = (m_clk >= m_next);
       if (due) m_next += m_nrefi_pb;
 

@@ -79,6 +79,12 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     double m_coupling = 0.0;          // [EST] 결합 계수 — 0 이면 결합 없음
     double m_damp_max = 5.0;          // 스텝당 |ΔT_j| 상한 [°C]
     int    m_pkg_declared = 0;        // 선언된 패키지 수 (복제 허용)
+    // [P7-04] 되먹임 — 온도 -> MR4 배수
+    bool   m_feedback = false;
+    std::vector<double> m_mr4_thresholds_C;   // 오름차순 임계
+    std::vector<double> m_mr4_multipliers;    // 각 임계 **초과** 시 배수
+    double m_mr4_current = 1.0;
+    double m_mr4_hyst = 0.0;          // 하강 임계 = 상승 임계 - 이 값
     double m_T_amb = 0.0;
     Clk_t  m_interval_ck = 0;         // 구간 길이 [CK]
     Clk_t  m_next_ck = 0;
@@ -109,6 +115,18 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     double s_dT_coup_max = 0.0;
     double s_coup_over_self = 0.0;  // ΔT_coup / ΔT_self — **1 을 넘으면 결합이 지배한다**
     int    s_damp_clamps = 0;
+    int    s_feedback_enabled = 0, s_mr4_changes = 0;
+    int    s_mr4_up = 0, s_mr4_down = 0;
+    /** ⚠ **리미트 사이클(채터링) 지표.** min(상승, 하강) 이 0 이 아니면 루프가
+     *  임계에서 왕복한다. P7-00 이 확정한 대로 memory-bound 에서 되먹임은 **음**
+     *  이므로, 배수를 올리면 평균전력이 떨어져 T_j 가 임계 아래로 내려가고 다시
+     *  올라간다 — MR4 가 히스테리시스 없는 이산 계단이라 진동한다.
+     *  **발산이 아니라 채터링이다.** 실제 컨트롤러가 MR4 판독에 히스테리시스를
+     *  두는 이유가 이것이고, `mr4_hysteresis_C` 로 그것을 재현한다. */
+    int    s_mr4_hunting = 0;
+    double s_mr4_hyst = 0.0;
+    double s_mr4_max = 1.0, s_mr4_final = 1.0;
+    double s_mr4_time_weighted = 0.0;   // Σ(배수 x Δt) / Σ Δt
     /** ⚠ **감쇠 없는 정상상태 목표.** damping 은 P7-04 의 되먹임 발산을 막기 위한
      *  **수치 가드**이고 열 시정수가 아니다 — 100 µs 구간에 5 °C 상한은
      *  50,000 °C/s 로, 어떤 패키지 시정수보다도 훨씬 빠르다. 그래서 되먹임이
@@ -127,6 +145,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     double m_T_j_ns_sum = 0.0;     // Σ (T_j 평균 x Δt)
     double m_E_sum = 0.0;          // Σ 패키지 구간 에너지 [nJ]
     double m_t_sum = 0.0;          // Σ Δt [ns]
+    double m_mr4_ns_sum = 0.0;     // Σ (배수 x Δt)
     std::vector<double> m_P_pkg;   // 이번 구간의 패키지별 전력 [W] (2단계용)
 
   public:
@@ -180,6 +199,69 @@ class ThermalModel : public IControllerPlugin, public Implementation {
        *   상한이 자주 발동하면 보고된 T_j 는 정상상태가 아니라 **과도값**이므로,
        *   `thermal_damping_clamps` 로 그 사실을 노출한다.
        ***********************************************************************/
+      /*** [P7-04] 열 -> DRAM 되먹임 ****************************************
+       *
+       *     T_j -> MR4 refresh 배수 -> nREFI -> (전력, 성능) -> T_j
+       *
+       * ⚠ **임계·배수 매핑이 여기 있는 이유**: "85 °C 초과 시 refresh 2배" 는
+       *   스펙 조항이 아니다 (ERRATA E-7). 실제 기전은 MR4 OP[4:0] 이고 배수 집합만
+       *   스펙이 정한다 — 어느 온도에서 어느 배수로 갈지는 **컨트롤러 정책**이다.
+       *   그래서 장치는 배수만 받고(`notify("refresh_multiplier")`), 정책은 여기 있다.
+       *   기본값 85 -> 2x 는 널리 인용되는 값이지만 **[EST]** 다.
+       *
+       * ⚠ 배수는 MR4 집합 {0.125, 0.25, 0.5, 1, 2, 4, 8} 로 **제한**한다. 임의 실수를
+       *   허용하면 스펙에 없는 refresh 주기로 결론을 내게 된다.
+       *
+       * ⚠ **되먹임의 부호는 듀티에 따라 다르다** (P7-00 / ERRATA E-11).
+       *   memory-bound 에서는 배수를 올리면 평균전력이 **떨어져** 루프가 수렴한다.
+       *   frontend-bound 에서만 발산할 수 있다. 즉 이 루프를 켜는 것 자체가
+       *   "발산한다" 를 뜻하지 않는다 — 그것이 P7-05/07 이 측정할 것이다.
+       ***********************************************************************/
+      m_feedback = param<bool>("feedback").default_val(false);
+      {
+        std::vector<double> def_t{85.0}, def_m{2.0};
+        m_mr4_thresholds_C = param<std::vector<double>>("mr4_thresholds_C")
+                               .default_val(def_t);
+        m_mr4_multipliers  = param<std::vector<double>>("mr4_multipliers")
+                               .default_val(def_m);
+      }
+      if (m_mr4_thresholds_C.size() != m_mr4_multipliers.size()) {
+        throw ConfigurationError(
+            "ThermalModel: mr4_thresholds_C has {} entries but mr4_multipliers has {}. "
+            "They are a table read pairwise; a length mismatch would silently drop the "
+            "tail of whichever is longer.",
+            m_mr4_thresholds_C.size(), m_mr4_multipliers.size());
+      }
+      static const double MR4_SET[] = {0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0};
+      for (size_t i = 0; i < m_mr4_multipliers.size(); i++) {
+        bool ok = false;
+        for (double v : MR4_SET) if (m_mr4_multipliers[i] == v) ok = true;
+        if (!ok) {
+          throw ConfigurationError(
+              "ThermalModel: mr4_multipliers[{}] = {} is not one of the MR4 OP[4:0] "
+              "refresh-rate multipliers (0.125 / 0.25 / 0.5 / 1 / 2 / 4 / 8). An arbitrary "
+              "multiplier would put the model on a refresh period the spec does not define.",
+              i, m_mr4_multipliers[i]);
+        }
+        if (i > 0 && m_mr4_thresholds_C[i] <= m_mr4_thresholds_C[i - 1]) {
+          throw ConfigurationError(
+              "ThermalModel: mr4_thresholds_C must be strictly ascending (entry {} = {} "
+              "follows {}). Out-of-order thresholds make the selected multiplier depend on "
+              "table order rather than temperature.",
+              i, m_mr4_thresholds_C[i], m_mr4_thresholds_C[i - 1]);
+        }
+      }
+
+      /** 상승 임계와 하강 임계를 벌린다. 0 이면 히스테리시스 없음 — 임계에서
+       *  왕복한다 (실측: T_amb 50 °C 에서 MR4 가 **7회 토글**). */
+      m_mr4_hyst = param<double>("mr4_hysteresis_C").default_val(0.0);
+      if (m_mr4_hyst < 0.0) {
+        throw ConfigurationError(
+            "ThermalModel: mr4_hysteresis_C = {} is negative, which would make the "
+            "down-threshold higher than the up-threshold - the multiplier would toggle on "
+            "every sample regardless of temperature.", m_mr4_hyst);
+      }
+
       m_damp_max = param<double>("damping_max_dT_per_step_C").default_val(5.0);
       if (m_damp_max <= 0.0) {
         throw ConfigurationError(
@@ -299,6 +381,8 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       s_n_pkg      = m_pkg_declared;
       s_coupling   = m_coupling;
       s_damp_max   = m_damp_max;
+      s_feedback_enabled = m_feedback ? 1 : 0;
+      s_mr4_hyst = m_mr4_hyst;
       s_T_j_final  = m_T_amb;
 
       if (!m_leader) return;   // stat 은 집계자만 등록한다 (채널마다 중복 등록 방지)
@@ -327,6 +411,15 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       register_stat(s_damp_clamps).name("thermal_damping_clamps");
       register_stat(s_T_j_steady_max).name("thermal_T_j_steady_max_C");
       register_stat(s_T_j_ramp_gap).name("thermal_T_j_ramp_gap_C");
+      register_stat(s_feedback_enabled).name("thermal_feedback_enabled");
+      register_stat(s_mr4_changes).name("thermal_mr4_changes");
+      register_stat(s_mr4_max).name("thermal_mr4_max");
+      register_stat(s_mr4_final).name("thermal_mr4_final");
+      register_stat(s_mr4_time_weighted).name("thermal_mr4_time_weighted");
+      register_stat(s_mr4_up).name("thermal_mr4_increases");
+      register_stat(s_mr4_down).name("thermal_mr4_decreases");
+      register_stat(s_mr4_hunting).name("thermal_mr4_hunting");
+      register_stat(s_mr4_hyst).name("thermal_mr4_hysteresis_C");
 
       if (s_ch_replicated > 0) {
         m_logger->warn(
@@ -439,6 +532,43 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       m_t_sum += dt_ns;
       m_T_j_ns_sum += (T_sum / m_pkg_declared) * dt_ns;
       s_T_j_final = m_T_j[m_pkg_declared - 1];
+      m_mr4_ns_sum += m_mr4_current * dt_ns;
+
+      /*** 3단계 — [P7-04] **되먹임.** 여기서 루프가 닫힌다 ********************
+       *
+       * ⚠ **가장 뜨거운 패키지로 판정한다.** 장치는 랭크별 refresh 배수를 갖지
+       *   않으므로(`notify` 가 전역이다) 배수는 하나뿐이다. 평균으로 판정하면
+       *   임계를 넘은 패키지가 보호받지 못한다 — 실제 컨트롤러도 MR4 를 가장
+       *   뜨거운 die 기준으로 읽는다.
+       *
+       * ⚠ **damped T_j 로 판정한다** (정상상태 목표가 아니라). 되먹임은 실제
+       *   시간에 따라 일어나야 하고, 목표값으로 판정하면 damping 이 무의미해져
+       *   루프가 한 스텝에 최종 배수로 점프한다 — 그것은 안정성 측정을 없앤다.
+       ***********************************************************************/
+      if (!m_feedback) return;
+      double T_hot = m_T_j[0];
+      for (int p = 1; p < m_pkg_declared; p++) T_hot = std::max(T_hot, m_T_j[p]);
+
+      /** 히스테시스: **이미 올라가 있는 단계는 임계 - hyst 아래로 내려가야 풀린다.**
+       *  기준을 `m_mr4_current` 와 비교해 잡는다 — 단계별로 다른 임계를 쓰면
+       *  중간 단계에서 다시 왕복한다. */
+      double want = 1.0;
+      for (size_t i = 0; i < m_mr4_thresholds_C.size(); i++) {
+        const bool engaged = (m_mr4_current >= m_mr4_multipliers[i]);
+        const double thr = m_mr4_thresholds_C[i] - (engaged ? m_mr4_hyst : 0.0);
+        if (T_hot > thr) want = m_mr4_multipliers[i];
+      }
+
+      if (want != m_mr4_current) {
+        if (want > m_mr4_current) s_mr4_up++; else s_mr4_down++;
+        s_mr4_hunting = std::min(s_mr4_up, s_mr4_down);
+        m_mr4_current = want;
+        s_mr4_changes++;
+        if (want > s_mr4_max) s_mr4_max = want;
+        s_mr4_final = want;
+        // 밀리 배수로 인코딩 — notify 는 uint64_t 만 받는다.
+        m_dram->notify("refresh_multiplier", (uint64_t)std::llround(want * 1000.0));
+      }
     }
 
     void finalize() override {
@@ -462,6 +592,32 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       s_P_pkg_mean_W = m_t_sum > 0 ? m_E_sum / m_t_sum / m_n_pkg : 0.0;
       s_coup_over_self = s_dT_self_max > 0 ? s_dT_coup_max / s_dT_self_max : 0.0;
       s_T_j_ramp_gap   = s_T_j_steady_max - s_T_j_max;
+      s_mr4_time_weighted = m_t_sum > 0 ? m_mr4_ns_sum / m_t_sum : 1.0;
+
+      /*** [P7-04] 폐루프가 **실제로 닫혔는가** *******************************
+       * `feedback: true` 를 적었다는 것과 루프가 닫혔다는 것은 다르다. 임계에
+       * 도달하지 못했으면 배수가 한 번도 안 바뀌고, 그러면 이 실행은 되먹임
+       * 없는 실행과 **비트 동일**하다 — "되먹임 효과가 없다" 로 오독된다.
+       ***********************************************************************/
+      if (s_mr4_hunting > 0) {
+        m_logger->warn(
+            "{}: the MR4 multiplier hunted at the threshold - {} increases and {} decreases "
+            "(mr4_hysteresis_C = {:.2f}). This is a LIMIT CYCLE, not thermal runaway: in the "
+            "memory-bound regime raising the refresh rate LOWERS average power (P7-00 / "
+            "ERRATA E-11), so crossing the threshold pushes T_j back under it and the "
+            "discrete MR4 step toggles. Report thermal_mr4_time_weighted ({:.3f}) rather "
+            "than thermal_mr4_max, and set mr4_hysteresis_C to model a real controller.",
+            get_name(), s_mr4_up, s_mr4_down, m_mr4_hyst, s_mr4_time_weighted);
+      }
+      if (m_feedback && s_mr4_changes == 0) {
+        m_logger->warn(
+            "{}: feedback is enabled but the MR4 multiplier never changed (T_j peaked at "
+            "{:.2f} °C, first threshold is {:.2f} °C). This run is bit-identical to a run "
+            "with feedback disabled - report it as 'the loop was not exercised', not as "
+            "'feedback has no effect'. thermal_mr4_changes = 0 records that.",
+            get_name(), s_T_j_max,
+            m_mr4_thresholds_C.empty() ? 0.0 : m_mr4_thresholds_C[0]);
+      }
       if (s_T_j_ramp_gap > 0.5) {
         m_logger->warn(
             "{}: T_j never reached its steady state - the interval power implies {:.2f} °C but "

@@ -17,6 +17,10 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
     int m_num_ranks = -1;
 
     int m_nrefi = -1;
+
+    uint64_t m_seen_timing_gen = 0;
+
+    int s_nrefi_updates = 0;
     int m_ref_req_id = -1;
     Clk_t m_next_refresh_cycle = -1;
 
@@ -45,12 +49,36 @@ class AllBankRefresh : public IRefreshManager, public Implementation {
       // 예약이 0 사이클 발동한다 — 골든이 바뀌지 않는다.
       m_reserve = param<bool>("reserve_rank").default_val(true);
       register_stat(s_reserve_requests).name("refab_reserve_requests");
+      // [P7-04] nREFI 가 런타임에 갱신된 횟수. 되먹임이 켜졌는데 0 이면 폐루프가
+      //   장치까지만 닿고 매니저에는 도달하지 않은 것이다.
+      register_stat(s_nrefi_updates).name("refab_nrefi_updates");
+      m_seen_timing_gen = m_dram->m_timing_generation;
 
       m_next_refresh_cycle = m_nrefi;
     };
 
     void tick() {
       m_clk++;
+
+      /*** [P7-04] nREFI 가 **런타임에** 바뀔 수 있다 (열 되먹임 -> MR4 배수) ****
+       * `setup()` 에서 캐시한 `m_nrefi` 를 그대로 쓰면 되먹임이 **조용한 no-op** 이
+       * 된다. 장치가 타이밍을 바꿀 때 `m_timing_generation` 을 올리므로, tick 마다
+       * 정수 비교 하나로 감지한다 (LUT 재조회는 바뀔 때만).
+       *
+       * ⚠ 아래 조건이 `==` 이므로 **다음 시점을 반드시 다시 잡아야 한다.**
+       *   주기를 줄이면 `m_next_refresh_cycle` 이 이미 지난 값이 될 수 있고, 그러면
+       *   `==` 가 영원히 성립하지 않아 refresh 가 **완전히 멈춘다** — 크래시가 아니라
+       *   조용한 정지다. 새 주기로 현재 시각에서 다시 센다.
+       ***********************************************************************/
+      if (m_dram->m_timing_generation != m_seen_timing_gen) {
+        m_seen_timing_gen = m_dram->m_timing_generation;
+        const int prev = m_nrefi;
+        m_nrefi = m_dram->m_timing_vals("nREFI");
+        if (m_nrefi != prev) {
+          m_next_refresh_cycle = m_clk + m_nrefi;
+          s_nrefi_updates++;
+        }
+      }
 
       if (m_clk == m_next_refresh_cycle) {
         m_next_refresh_cycle += m_nrefi;

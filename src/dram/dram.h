@@ -164,6 +164,26 @@ class IDRAM : public Clocked<IDRAM> {
     virtual double sample_rank_energy_nJ(int channel_id, int rank_id) { return -1.0; };
 
     /**
+     * @brief   타이밍 값이 **런타임에** 바뀔 때마다 증가하는 세대 카운터.
+     *
+     * ## 왜 필요한가 (P7-04)
+     *
+     * refresh 매니저들은 `setup()` 에서 `nREFI` 를 **캐시한다**
+     * (`all_bank_refresh.cpp` 의 `m_nrefi = m_dram->m_timing_vals("nREFI")`).
+     * 그래서 열 되먹임이 `m_timing_vals("nREFI")` 를 고쳐도 **조용한 no-op** 이 된다 —
+     * 이 저장소가 반복해 겪은 실패 모드다 (MR4 파라미터를 계산 이후에 읽어 배수가
+     * 무시된 것이 바로 그것이었다).
+     *
+     * virtual 이 아니라 **데이터 멤버**다. virtual 을 추가하면 vtable 이 바뀌어
+     * 증분 빌드가 조용히 틀린 값을 낸다 (실측 2배). 매니저는 tick 마다 정수 비교
+     * 하나만 하고, 값이 달라졌을 때만 LUT 를 다시 읽는다.
+     *
+     * ⚠ 이 카운터를 올리지 않고 타이밍을 바꾸면 아무 일도 일어나지 않는다.
+     *   바꾸는 쪽이 올릴 책임을 진다.
+     */
+    uint64_t m_timing_generation = 0;
+
+    /**
      * @brief     An universal interface for the host to change DRAM configurations on the fly
      * @details
      * Provide a universal interface to let the host change the DRAM configurations on the fly (e.g., set refresh mode),

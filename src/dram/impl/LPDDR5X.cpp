@@ -155,6 +155,8 @@ class LPDDR5X : public IDRAM, public Implementation {
     // [P7] MR4 refresh-rate multiplier. 1.0 = 기본(tREFI 그대로).
     //   ⚠ 온도 임계를 장치에 박지 않는다 — 배수만 받는다 (ERRATA E-7).
     double m_refresh_rate_multiplier = 1.0;
+    double m_tREFI_ns_base = 0.0, m_tREFIpb_ns_base = 0.0;   // [P7-04] 1x 기준값
+    long   s_refresh_mult_changes = 0;
     double s_refresh_rate_multiplier = 1.0;
     int    m_dies_per_rank = 1;
     std::string m_org_preset_name;
@@ -1232,6 +1234,35 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   중간 상태에 갇힌다. PRE 는 당연히 막지 않는다 — 그것이 목적이다.
      *********************************************************************/
     void notify(std::string_view key, uint64_t value) override {
+      /*** [P7-04] 열 되먹임 — **MR4 refresh 배수를 런타임에 바꾼다** ***********
+       *
+       * `value` 는 **밀리 단위 배수**다 (2000 = 2.0x). `notify` 가 uint64_t 만
+       * 받으므로 그렇게 인코딩한다.
+       *
+       * ⚠ **온도 임계는 여기 없다.** 장치는 배수만 받는다 — "85 °C 에서 2배" 는
+       *   스펙 조항이 아니고(ERRATA E-7) 실제 기전은 MR4 OP[4:0] 이며 임계·배수
+       *   매핑은 **컨트롤러 정책**이다. 그 정책은 `thermal_model.cpp` 에 있다.
+       *
+       * ⚠ **세대 카운터를 올려야 한다.** refresh 매니저가 nREFI 를 setup 에서
+       *   캐시하므로, 올리지 않으면 이 갱신이 조용히 무시된다.
+       ***********************************************************************/
+      if (key == "refresh_multiplier") {
+        const double mult = (double)value / 1000.0;
+        if (mult <= 0.0) {
+          throw ConfigurationError(
+              "LPDDR5X::notify(\"refresh_multiplier\"): multiplier {} (raw {}) must be "
+              "positive; zero would make nREFI diverge.", mult, value);
+        }
+        if (mult == m_refresh_rate_multiplier) return;      // 변화 없음
+        m_refresh_rate_multiplier = mult;
+        const double tCK_ps = (double)m_timing_vals("tCK_ps");
+        m_timing_vals("nREFI")   = JEDEC_rounding(m_tREFI_ns_base   / mult, tCK_ps);
+        m_timing_vals("nREFIpb") = JEDEC_rounding(m_tREFIpb_ns_base / mult, tCK_ps);
+        s_refresh_rate_multiplier = mult;
+        s_refresh_mult_changes++;
+        m_timing_generation++;
+        return;
+      }
       const bool set = (key == "refresh_reserve");
       if (!set && key != "refresh_release") return;
       if (m_reserved_until.empty()) {
@@ -1849,6 +1880,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [DS] T240: tREFW = 32 ms @1x, R = 8192 REFab/tREFW -> tREFI = 32ms/8192
       constexpr float tREFI_ns   = 3906.25f;
       constexpr float tREFIpb_ns = 3906.25f / 8.0f;   // [DS] 488 ns
+      // [P7-04] 되먹임이 배수를 바꿀 때 재계산할 **1x 기준값**을 보관한다.
+      //   배수가 적용된 값에서 다시 나누면 배수가 누적돼 조용히 발산한다.
+      m_tREFI_ns_base   = tREFI_ns;
+      m_tREFIpb_ns_base = tREFIpb_ns;
 
       auto ref_it = refresh_by_density.find(m_organization.density);
       if (ref_it == refresh_by_density.end()) {
@@ -2841,6 +2876,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(m_pair_size_stat).name("org_pair_size");
       // [P7] 배수를 stat 으로 낸다 — 결과가 어느 refresh 주기로 나왔는지 스스로 설명한다.
       register_stat(s_refresh_rate_multiplier).name("refresh_rate_multiplier");
+      // [P7-04] 되먹임이 배수를 **실제로** 바꿨는가. 0 이면 폐루프가 열려 있다 —
+      //   되먹임을 켰다는 config 만으로 닫혔다고 믿지 못하게 한다.
+      register_stat(s_refresh_mult_changes).name("refresh_mult_changes");
       if (!m_drampower_enable) {
         return;
       }
