@@ -238,7 +238,9 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
       // ⚠ 예약을 **먼저** 건다. 쌍을 닫아 놔도 REFpb 가 발행되기 전에 다시 열리면
       //   preq 가 PREA 로 간다. (실측에서는 우선순위 버퍼가 head 미준비 시 채널
       //   전체를 멈추므로 예약이 실제로 발동하지 않는다 — `reserve_blocked_cycles`
-      //   가 0 이다. `priority_blocks_channel: false` 에서는 26,803 사이클 발동한다.)
+      //   가 0 이다. `priority_blocks_channel: false` 에서는 **16,146 사이클** 발동한다
+      //   — 골든 `lp5x_perbank_noblock` 이 그것을 고정한다.
+      //   ⚠ 26,803 은 예약 해제를 발행 시점으로 옮기기 전의 값이었다 (NUM-05).)
       for (int k = 0; k < BankPairCloser::PAIR; k++)
         m_dram->notify("refresh_reserve", res_key(r, flat0 + k));
 

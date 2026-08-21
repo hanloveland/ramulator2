@@ -1182,7 +1182,12 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   미준비면 채널 전체가 멈추므로 아무도 bank 를 다시 열 수 없다 — 예약은 0 사이클
      *   발동한다. 그러나 그 정지가 per-bank 에 하드웨어에 없는 페널티를 물리므로
      *   (실측 33,512 cyc = 7.0 %) P5-12 는 그것을 끄는 방향이고, **끄는 순간 예약이
-     *   유일한 보호 장치가 된다** (실측 26,803 cyc 발동, refresh 굶김 861/685 -> 867/867).
+     *   유일한 보호 장치가 된다.** `priority_blocks_channel: false` 실측
+     *   (골든 `lp5x_perbank_noblock`):
+     *       refpb_reserve_blocked_cycles 16,146   예약이 ACT 를 막은 사이클
+     *       refpb_issued 867 == n_REFpb 867       굶김 없음 (고치기 전 861/685)
+     *   ⚠ 26,803 이라고 적었던 것은 **예약 해제를 발행 시점으로 옮기기 전**의 값이다
+     *     (교차검증 NUM-05).
      *
      * ## 왜 여기에 넣나
      *
