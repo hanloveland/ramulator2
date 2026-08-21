@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -85,6 +86,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     std::vector<double> m_mr4_multipliers;    // 각 임계 **초과** 시 배수
     double m_mr4_current = 1.0;
     double m_mr4_hyst = 0.0;          // 하강 임계 = 상승 임계 - 이 값
+    std::string m_mr4_table;
     double m_T_amb = 0.0;
     Clk_t  m_interval_ck = 0;         // 구간 길이 [CK]
     Clk_t  m_next_ck = 0;
@@ -125,6 +127,21 @@ class ThermalModel : public IControllerPlugin, public Implementation {
      *  두는 이유가 이것이고, `mr4_hysteresis_C` 로 그것을 재현한다. */
     int    s_mr4_hunting = 0;
     double s_mr4_hyst = 0.0;
+    /*** [P7-05] **runaway 검출** *******************************************
+     * 정의: **컨트롤러가 최대 배수를 걸었는데도 T_j 가 최상단 임계 아래로
+     *   내려오지 않는다.** 즉 제어 권한이 소진됐다. 이것이 이 모델이 말할 수 있는
+     *   "열폭주" 의 조작적 정의다 — 온도가 무한히 오르는 것을 보이는 것이 아니라,
+     *   **MR4 로는 더 이상 대응할 수 없는 상태에 도달했음**을 보인다.
+     *
+     * ⚠ abort 하지 않는다 ([PLAN] §2.6). 발산은 실패가 아니라 관측 대상이므로
+     *   stat 으로 기록하고 정상 종료한다.
+     *
+     * ⚠ 채터링(`thermal_mr4_hunting > 0`)과 **배타적**이다 — 왕복은 제어가
+     *   먹히고 있다는 증거다. 둘을 구별하지 않으면 "MR4 변경 횟수가 많다" 를
+     *   발산으로 오독한다. 실측: T_amb 50 에서 7회 변경은 **수렴**이었다.
+     *********************************************************************/
+    int    s_runaway = 0, s_runaway_step = -1;
+    double s_runaway_Tj = 0.0, s_ceiling_mult = 0.0;
     double s_mr4_max = 1.0, s_mr4_final = 1.0;
     double s_mr4_time_weighted = 0.0;   // Σ(배수 x Δt) / Σ Δt
     /** ⚠ **감쇠 없는 정상상태 목표.** damping 은 P7-04 의 되먹임 발산을 막기 위한
@@ -218,39 +235,18 @@ class ThermalModel : public IControllerPlugin, public Implementation {
        *   "발산한다" 를 뜻하지 않는다 — 그것이 P7-05/07 이 측정할 것이다.
        ***********************************************************************/
       m_feedback = param<bool>("feedback").default_val(false);
-      {
-        std::vector<double> def_t{85.0}, def_m{2.0};
-        m_mr4_thresholds_C = param<std::vector<double>>("mr4_thresholds_C")
-                               .default_val(def_t);
-        m_mr4_multipliers  = param<std::vector<double>>("mr4_multipliers")
-                               .default_val(def_m);
-      }
-      if (m_mr4_thresholds_C.size() != m_mr4_multipliers.size()) {
-        throw ConfigurationError(
-            "ThermalModel: mr4_thresholds_C has {} entries but mr4_multipliers has {}. "
-            "They are a table read pairwise; a length mismatch would silently drop the "
-            "tail of whichever is longer.",
-            m_mr4_thresholds_C.size(), m_mr4_multipliers.size());
-      }
-      static const double MR4_SET[] = {0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0};
-      for (size_t i = 0; i < m_mr4_multipliers.size(); i++) {
-        bool ok = false;
-        for (double v : MR4_SET) if (m_mr4_multipliers[i] == v) ok = true;
-        if (!ok) {
-          throw ConfigurationError(
-              "ThermalModel: mr4_multipliers[{}] = {} is not one of the MR4 OP[4:0] "
-              "refresh-rate multipliers (0.125 / 0.25 / 0.5 / 1 / 2 / 4 / 8). An arbitrary "
-              "multiplier would put the model on a refresh period the spec does not define.",
-              i, m_mr4_multipliers[i]);
-        }
-        if (i > 0 && m_mr4_thresholds_C[i] <= m_mr4_thresholds_C[i - 1]) {
-          throw ConfigurationError(
-              "ThermalModel: mr4_thresholds_C must be strictly ascending (entry {} = {} "
-              "follows {}). Out-of-order thresholds make the selected multiplier depend on "
-              "table order rather than temperature.",
-              i, m_mr4_thresholds_C[i], m_mr4_thresholds_C[i - 1]);
-        }
-      }
+
+      /** 임계->배수 표를 **문자열 하나**로 받는다: `"85:2,95:4,105:8"`.
+       *
+       *  ⚠ 처음에 `std::vector<double>` 두 개로 받았는데 **`-p` 로 덮을 수 없다** —
+       *    오버라이드가 스칼라 YAML 문자열을 만들어 시퀀스 파싱이 실패한다
+       *    ("Failed to parse Param"). P7-07 의 격자가 이 표를 축으로 쓰므로 그것은
+       *    치명적이다. 문자열 표는 sweep 가능하고, 쌍이 한 토큰 안에 있으므로
+       *    **길이 불일치라는 오류 부류 자체가 사라진다.** */
+      m_mr4_table = param<std::string>("mr4_table")
+                      .desc("온도:배수 쌍의 콤마 목록 (예: 85:2,95:4). 배수는 MR4 집합")
+                      .default_val(std::string("85:2"));
+      parse_mr4_table(m_mr4_table);
 
       /** 상승 임계와 하강 임계를 벌린다. 0 이면 히스테리시스 없음 — 임계에서
        *  왕복한다 (실측: T_amb 50 °C 에서 MR4 가 **7회 토글**). */
@@ -383,6 +379,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       s_damp_max   = m_damp_max;
       s_feedback_enabled = m_feedback ? 1 : 0;
       s_mr4_hyst = m_mr4_hyst;
+      s_ceiling_mult = m_mr4_multipliers.back();
       s_T_j_final  = m_T_amb;
 
       if (!m_leader) return;   // stat 은 집계자만 등록한다 (채널마다 중복 등록 방지)
@@ -420,6 +417,10 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       register_stat(s_mr4_down).name("thermal_mr4_decreases");
       register_stat(s_mr4_hunting).name("thermal_mr4_hunting");
       register_stat(s_mr4_hyst).name("thermal_mr4_hysteresis_C");
+      register_stat(s_runaway).name("thermal_runaway");
+      register_stat(s_runaway_step).name("thermal_runaway_step");
+      register_stat(s_runaway_Tj).name("thermal_runaway_Tj_C");
+      register_stat(s_ceiling_mult).name("thermal_mr4_ceiling");
 
       if (s_ch_replicated > 0) {
         m_logger->warn(
@@ -569,6 +570,71 @@ class ThermalModel : public IControllerPlugin, public Implementation {
         // 밀리 배수로 인코딩 — notify 는 uint64_t 만 받는다.
         m_dram->notify("refresh_multiplier", (uint64_t)std::llround(want * 1000.0));
       }
+
+      // [P7-05] 최대 배수를 걸었는데도 최상단 임계 위에 있으면 제어 권한 소진이다.
+      if (m_mr4_current >= m_mr4_multipliers.back()
+          && T_hot > m_mr4_thresholds_C.back() && !s_runaway) {
+        s_runaway = 1;
+        s_runaway_step = s_samples;
+        s_runaway_Tj = T_hot;
+      }
+    }
+
+    /** `"85:2,95:4"` -> 임계/배수 벡터. 오름차순·MR4 집합을 강제한다. */
+    void parse_mr4_table(const std::string& spec) {
+      m_mr4_thresholds_C.clear();
+      m_mr4_multipliers.clear();
+      static const double MR4_SET[] = {0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0};
+      size_t pos = 0;
+      while (pos <= spec.size()) {
+        const size_t comma = spec.find(',', pos);
+        std::string tok = spec.substr(pos, comma == std::string::npos
+                                          ? std::string::npos : comma - pos);
+        pos = (comma == std::string::npos) ? spec.size() + 1 : comma + 1;
+        // 공백 제거
+        while (!tok.empty() && std::isspace((unsigned char)tok.front())) tok.erase(tok.begin());
+        while (!tok.empty() && std::isspace((unsigned char)tok.back()))  tok.pop_back();
+        if (tok.empty()) continue;
+        const size_t colon = tok.find(':');
+        if (colon == std::string::npos) {
+          throw ConfigurationError(
+              "ThermalModel: mr4_table entry \"{}\" is not of the form <temperature>:"
+              "<multiplier> (the whole table was \"{}\"). Pairing the two in one token is "
+              "deliberate - two separate lists could differ in length and silently drop "
+              "the tail of the longer one.", tok, spec);
+        }
+        double t = 0.0, m = 0.0;
+        try {
+          t = std::stod(tok.substr(0, colon));
+          m = std::stod(tok.substr(colon + 1));
+        } catch (const std::exception&) {
+          throw ConfigurationError(
+              "ThermalModel: mr4_table entry \"{}\" has a non-numeric field.", tok);
+        }
+        bool ok = false;
+        for (double v : MR4_SET) if (m == v) ok = true;
+        if (!ok) {
+          throw ConfigurationError(
+              "ThermalModel: mr4_table multiplier {} (entry \"{}\") is not one of the MR4 "
+              "OP[4:0] refresh-rate multipliers (0.125 / 0.25 / 0.5 / 1 / 2 / 4 / 8). An "
+              "arbitrary multiplier would put the model on a refresh period the spec does "
+              "not define.", m, tok);
+        }
+        if (!m_mr4_thresholds_C.empty() && t <= m_mr4_thresholds_C.back()) {
+          throw ConfigurationError(
+              "ThermalModel: mr4_table thresholds must be strictly ascending ({} follows "
+              "{}). Out-of-order thresholds make the selected multiplier depend on table "
+              "order rather than temperature.", t, m_mr4_thresholds_C.back());
+        }
+        m_mr4_thresholds_C.push_back(t);
+        m_mr4_multipliers.push_back(m);
+      }
+      if (m_mr4_thresholds_C.empty()) {
+        throw ConfigurationError(
+            "ThermalModel: mr4_table \"{}\" produced no entries. An empty table means the "
+            "feedback loop can never engage, which would read as 'feedback has no effect'.",
+            spec);
+      }
     }
 
     void finalize() override {
@@ -599,6 +665,19 @@ class ThermalModel : public IControllerPlugin, public Implementation {
        * 도달하지 못했으면 배수가 한 번도 안 바뀌고, 그러면 이 실행은 되먹임
        * 없는 실행과 **비트 동일**하다 — "되먹임 효과가 없다" 로 오독된다.
        ***********************************************************************/
+      if (s_runaway) {
+        m_logger->warn(
+            "{}: THERMAL RUNAWAY recorded at sample {} (T_j = {:.2f} °C). The controller was "
+            "already at its maximum MR4 multiplier ({:g}x) and T_j was still above the top "
+            "threshold ({:.2f} °C) - the control authority is exhausted. This is NOT an "
+            "error: [PLAN] §2.6 treats divergence as an observation, so the run completed "
+            "normally. Note what it does and does not mean: it shows MR4 can no longer "
+            "respond, not that temperature grows without bound (this is a steady-state "
+            "lumped model with no throttle or shutdown path). Distinguish it from hunting "
+            "(thermal_mr4_hunting = {}), which is evidence that control IS working.",
+            get_name(), s_runaway_step, s_runaway_Tj, m_mr4_multipliers.back(),
+            m_mr4_thresholds_C.back(), s_mr4_hunting);
+      }
       if (s_mr4_hunting > 0) {
         m_logger->warn(
             "{}: the MR4 multiplier hunted at the threshold - {} increases and {} decreases "
