@@ -115,6 +115,11 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     int    s_pkg_replicated = 0;    // 선언 패키지가 시믈보다 많아 복제한 수
     double s_coupling = 0.0, s_damp_max = 0.0;
     double s_dT_coup_max = 0.0;
+    /** ⚠ **평균 기반 ΔT_self.** P4-17 후처리(`post_thermal.py`)는 전 구간 평균전력을
+     *  쓰므로 `*_max` 와 비교하면 **없는 불일치를 쫓게 된다** — 실측 0.19 % 차이가
+     *  전부 max-vs-mean 이었다 (후처리 3.7965 vs 시뮬 max 3.8039 °C).
+     *  이 stat 이 있으면 두 구현이 **마지막 자리까지** 대조된다 (P7-06). */
+    double s_dT_self_mean = 0.0;
     double s_coup_over_self = 0.0;  // ΔT_coup / ΔT_self — **1 을 넘으면 결합이 지배한다**
     int    s_damp_clamps = 0;
     int    s_feedback_enabled = 0, s_mr4_changes = 0;
@@ -388,6 +393,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       register_stat(s_T_j_final).name("thermal_T_j_final_C");
       register_stat(s_T_j_mean).name("thermal_T_j_mean_C");
       register_stat(s_dT_self_max).name("thermal_dT_self_max_C");
+      register_stat(s_dT_self_mean).name("thermal_dT_self_mean_C");
       register_stat(s_P_pkg_max_W).name("thermal_P_pkg_max_W");
       register_stat(s_P_pkg_mean_W).name("thermal_P_pkg_mean_W");
       register_stat(s_theta_used).name("thermal_theta_used_CperW");
@@ -656,6 +662,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       // 시간가중. 분모는 패키지 수 — m_E_sum 은 모든 패키지의 에너지 합이다.
       s_T_j_mean     = m_t_sum > 0 ? m_T_j_ns_sum / m_t_sum : m_T_amb;
       s_P_pkg_mean_W = m_t_sum > 0 ? m_E_sum / m_t_sum / m_n_pkg : 0.0;
+      s_dT_self_mean   = s_P_pkg_mean_W * m_theta;
       s_coup_over_self = s_dT_self_max > 0 ? s_dT_coup_max / s_dT_self_max : 0.0;
       s_T_j_ramp_gap   = s_T_j_steady_max - s_T_j_max;
       s_mr4_time_weighted = m_t_sum > 0 ? m_mr4_ns_sum / m_t_sum : 1.0;
