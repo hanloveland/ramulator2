@@ -1,4 +1,5 @@
 #include <set>
+#include <utility>
 #include <cmath>
 
 #include "dram/dram.h"
@@ -2331,6 +2332,20 @@ class LPDDR5X : public IDRAM, public Implementation {
       );
       #undef V
 
+      /*** ⚠⚠ **I7-PD 는 반드시 여기, `populate_timingcons` 뒤에서 부른다.**
+       *
+       * 처음에 `check_invariants()`(위쪽, 타이밍 제약보다 **앞**) 안에서 불렀다.
+       * 그러면 `m_timing_cons` 가 아직 비어 있어 `m_timing_cons[rank][PDX]` 가
+       * **범위 밖 접근(UB)** 이다. 그런데 첫 시험에서 **통과했다** — 쓰레기 값을
+       * 읽어 `covered` 가 모든 커맨드를 담은 것처럼 보였기 때문이다. 목록에서
+       * PRE 를 일부러 빼자 **세그폴트**로 드러났다.
+       *
+       * 즉 잘못 놓인 검사는 "통과하는 검사" 처럼 보인다. 그래서 아래에서
+       * **테이블이 비어 있으면 거부**한다 — 나중에 누가 순서를 되돌리면 조용히
+       * 무력화되는 대신 소리가 난다.
+       ******************************************************************/
+      check_invariant_pd_exit_completeness();
+
       /**********************************************************************
        * [CODE-04 재발 방지] 선언되었으나 **어떤 timing constraint 에도 쓰이지 않는**
        * 타이밍을 검출한다. nRFMab/nRFMpb 가 정확히 그 상태였다 — 계산만 하고
@@ -2393,7 +2408,74 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   I4  무공백 조건: nCCD <= nBL16
      *   I5  구조 제약  : channel_width == dq,  prefetch == native_BL
      *   I6  scope 결합 : REFpb/RFMpb 는 bank scope 여야 한다 (B-1 SCOPE-03)
+     *   I7-PD PD/SR 복귀 지연 완전성 : 모든 커맨드가 PDX/SRX 뒤에서 대기해야 한다 (P7-09)
      *********************************************************************/
+    /*********************************************************************
+     * I7-PD  [P7-09] **PD / SR 복귀 지연의 완전성**
+     *
+     * `PDX` / `SRX` 뒤에서 대기해야 하는 커맨드 목록에서 하나라도 빠지면, 그
+     * 커맨드는 복귀 지연 없이 발행되어 **power-down 을 공짜로** 만든다. 그러면
+     * PD 가 성능 손실 없이 전력만 줄이는 것으로 보인다 — 크래시가 아니라 조용히
+     * 유리한 결과다.
+     *
+     * ⚠ `populate_timingcons` 의 `.following` 목록은 **손으로 적는 것**이므로,
+     *   커맨드를 새로 추가하면 그 목록에 넣는 것을 잊는다. 이 검사가 그것을 잡는다.
+     *
+     * ⚠ 이름이 `I7-PD` 인 이유: `validation/invariants/test_invariants.py` 의
+     *   I7~I10 (pJ/bit 자기정합 등, V-03)과 **다른 계열**이다. 여기 I1~I6 은 장치
+     *   내부 불변식이고 번호가 겹치므로 접미사로 구분한다.
+     *
+     * 면제: PDE/PDX/SRE/SRX 자신(복귀가 복귀를 기다릴 수 없다)과 `*_end`
+     *   (실제 CA 커맨드가 아니라 m_future_actions 로 스케줄되는 내부 상태 전이다 —
+     *   CKE 와 무관하고, 진행 중인 refresh 의 종료를 막으면 랭크가 영구히
+     *   REFRESHING 에 갇힌다).
+     *********************************************************************/
+    void check_invariant_pd_exit_completeness() {
+      const int lv = m_levels["rank"];
+      // ⚠ **테이블이 채워지기 전에 부르면 UB 다.** 잘못된 순서에서 이 검사는
+      //   "통과하는 검사" 처럼 보인다 (쓰레기를 읽어 전부 덮인 것처럼 나온다).
+      if ((int)m_timing_cons.size() <= lv
+          || (int)m_timing_cons[lv].size() < (int)m_commands.size()) {
+        throw ConfigurationError(
+            "{} [I7-PD]: the timing-constraint table is not populated yet (levels {} / "
+            "rank-level entries {}), so this invariant would read out of bounds and appear "
+            "to pass. Call check_invariant_pd_exit_completeness() AFTER "
+            "populate_timingcons().",
+            get_name(), m_timing_cons.size(),
+            m_timing_cons.size() > (size_t)lv ? m_timing_cons[lv].size() : 0);
+      }
+      // ⚠ `m_commands[...]` 는 **constexpr 첨자**다 — 런타임 변수로는 못 쓴다
+      //   (`the value of 'exiter' is not usable in a constant expression`).
+      //   그래서 id 를 미리 뽑아 pair 로 돈다. 같은 계열의 제약이 이 파일에 여럿 있다
+      //   (`m_levels(int)` 는 consteval, `ImplLUT::operator[](string)` 는 인스턴스화 불가).
+      const std::pair<int, const char*> exiters[] = {
+        {m_commands["PDX"], "PDX"}, {m_commands["SRX"], "SRX"},
+      };
+      for (const auto& [p, exiter] : exiters) {
+        std::set<int> covered;
+        for (const auto& e : m_timing_cons[lv][p]) covered.insert(e.cmd);
+        std::vector<std::string> missing;
+        for (int c = 0; c < (int)m_commands.size(); c++) {
+          const std::string name(m_commands(c));
+          if (name == "PDE" || name == "PDX" || name == "SRE" || name == "SRX") continue;
+          if (name.size() > 4 && name.rfind("_end") == name.size() - 4) continue;
+          if (!covered.count(c)) missing.push_back(name);
+        }
+        if (!missing.empty()) {
+          std::string joined;
+          for (const auto& m : missing) joined += (joined.empty() ? "" : ", ") + m;
+          throw ConfigurationError(
+              "{} [I7-PD]: command(s) [{}] are not listed as following '{}' in any rank-level "
+              "timing constraint, so after a power-down/self-refresh exit they would issue "
+              "with NO recovery delay - power-down would be free. Add them to the "
+              ".following list of the {} constraint in populate_timingcons(). (Exempt: "
+              "PDE/PDX/SRE/SRX themselves, and *_end which are internal state transitions "
+              "scheduled through m_future_actions, not CA commands.)",
+              get_name(), joined, exiter, exiter);
+        }
+      }
+    }
+
     void check_invariants() {
       /*** I6  scope 결합 — [B-1 교차검증 SCOPE-03] ***********************
        * REFpb/RFMpb 의 scope 가 **bank** 여야 populate_timingcons 의
