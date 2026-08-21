@@ -75,6 +75,10 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     bool   m_leader = false;          // channel 0 만 집계한다
     int    m_n_ch = 0, m_n_ra = 0, m_n_pkg = 0, m_ch_per_pkg = 0;
     double m_theta = 0.0;             // 사용 중인 열저항 [°C/W]
+    double m_theta_JB = 0.0;          // 결합 경로 저항 (P7-03)
+    double m_coupling = 0.0;          // [EST] 결합 계수 — 0 이면 결합 없음
+    double m_damp_max = 5.0;          // 스텝당 |ΔT_j| 상한 [°C]
+    int    m_pkg_declared = 0;        // 선언된 패키지 수 (복제 허용)
     double m_T_amb = 0.0;
     Clk_t  m_interval_ck = 0;         // 구간 길이 [CK]
     Clk_t  m_next_ck = 0;
@@ -100,6 +104,20 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     int    s_ch_per_pkg = 0, s_n_pkg = 0, s_sample_unsupported = 0;
     int    s_ch_replicated = 0;     // 시믈 채널이 패키지보다 적어 복제한 채널 수
     int    s_ch_simulated = 0;
+    int    s_pkg_replicated = 0;    // 선언 패키지가 시믈보다 많아 복제한 수
+    double s_coupling = 0.0, s_damp_max = 0.0;
+    double s_dT_coup_max = 0.0;
+    double s_coup_over_self = 0.0;  // ΔT_coup / ΔT_self — **1 을 넘으면 결합이 지배한다**
+    int    s_damp_clamps = 0;
+    /** ⚠ **감쇠 없는 정상상태 목표.** damping 은 P7-04 의 되먹임 발산을 막기 위한
+     *  **수치 가드**이고 열 시정수가 아니다 — 100 µs 구간에 5 °C 상한은
+     *  50,000 °C/s 로, 어떤 패키지 시정수보다도 훨씬 빠르다. 그래서 되먹임이
+     *  없는 실행에서 damping 은 안정화가 아니라 **왜곡**이다.
+     *  실행이 짧으면 `T_j` 가 램프 도중에 끊겨 **"교차 없음" 으로 조용히 오독된다**
+     *  (실측: theta_source=forced 에서 55 °C 를 5 °C/스텝으로 오르려면 12 스텝).
+     *  -> 감쇠를 거치지 않은 목표를 따로 노출한다. 85 °C 교차 판정은 **이것**으로 한다. */
+    double s_T_j_steady_max = 0.0;
+    double s_T_j_ramp_gap = 0.0;    // 정상상태 목표 - 실제 도달 (0 이면 수렴)
     Clk_t  m_last_sample_ck = 0;
     /** ⚠ **시간가중** 누적이다. 구간 길이가 균일하지 않다 — 마지막 구간은 꼬리
      *  나머지이므로 짧다. 비가중 평균을 쓰면 `thermal_P_pkg_mean_W` 가
@@ -109,6 +127,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     double m_T_j_ns_sum = 0.0;     // Σ (T_j 평균 x Δt)
     double m_E_sum = 0.0;          // Σ 패키지 구간 에너지 [nJ]
     double m_t_sum = 0.0;          // Σ Δt [ns]
+    std::vector<double> m_P_pkg;   // 이번 구간의 패키지별 전력 [W] (2단계용)
 
   public:
     void init() override {
@@ -121,6 +140,52 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       m_T_amb      = param<double>("T_ambient_C").default_val(45.0);
       m_ch_per_pkg = param<int>("channels_per_package").default_val(0);   // 0 = 전 채널 1패키지
       m_interval_ns_param = param<double>("interval_ns").default_val(100000.0);  // 100 µs
+
+      /*** [P7-03] 패키지 간 열 결합 ([PLAN] §2.6, **[EST]**) ****************
+       *
+       *     ΔT_coup[p] = coupling_factor × Σ_{q≠p} P_pkg[q] × θ_JB / N_pkg
+       *
+       * 근거: θ_JB 경로는 **공유 PCB** 를 지나므로 이웃 패키지의 열이 같은 보드로
+       *   들어온다 (`params/thermal.csv` 가 그렇게 적는다). 평균장 근사다.
+       *
+       * ⚠⚠ **이 식은 결합을 자기발열보다 강하게 만든다 — 그리고 그것은
+       *   ERRATA E-10 의 부작용이다.** 자기발열은 `θ_eff = 1.94` 를 쓰고 결합은
+       *   `θ_JB = 6.3` 을 쓰므로, 와트당 결합이 **3.2배 더 효과적**이다.
+       *   물리적으로 뒤집혀 있다 — 이웃의 열이 내 접합에 도달하는 효율이 내 열이
+       *   보드로 빠지는 효율보다 클 수 없다.
+       *   원인은 결합식이 아니라 **자기발열 쪽 θ 가 하한이라는 것**이다.
+       *   `theta_source: forced`(28) 를 쓰면 자기발열이 다시 지배한다.
+       *   -> 그래서 `thermal_dT_coup_over_self` 를 stat 으로 노출한다. 1 을 넘는
+       *      실행은 "결합이 지배한다" 가 아니라 "**θ 를 하한으로 잡았다**" 로
+       *      읽어야 한다. 그 구별이 논문에서 85 °C 교차의 **기전 귀속**을 가른다.
+       *
+       * 기본값 0 = 결합 없음. [PLAN] 의 sweep 값은 1.0 / 1.5 / 2.0 이다.
+       ***********************************************************************/
+      m_coupling = param<double>("coupling_factor").default_val(0.0);
+      if (m_coupling < 0.0) {
+        throw ConfigurationError(
+            "ThermalModel: coupling_factor = {} is negative. Negative coupling would mean "
+            "a neighbouring package COOLS this one, which the shared-board conduction path "
+            "cannot do.", m_coupling);
+      }
+      m_pkg_declared = param<int>("packages").default_val(0);   // 0 = 채널에서 유도
+
+      /*** damping — **스텝당 ΔT 상한** ([PLAN] §2.6) *************************
+       * 양의 되먹임(P7-04)이 붙으면 T_j 가 스텝 간에 발산·진동할 수 있다.
+       * 물리적으로도 T_j 가 구간 하나에서 정상상태로 **점프**하는 것은 틀렸다 —
+       * 패키지 시정수는 ~초이고 구간은 ~100 µs 다. 이 상한은 그 시정수의 거친 대용이다.
+       *
+       * ⚠ **되먹임이 없으면 이 상한은 T_j 를 지연시킬 뿐 안정화하지 않는다.**
+       *   P7-04 이전에는 T_j 가 구간 전력의 함수일 뿐이므로 진동할 것이 없다.
+       *   상한이 자주 발동하면 보고된 T_j 는 정상상태가 아니라 **과도값**이므로,
+       *   `thermal_damping_clamps` 로 그 사실을 노출한다.
+       ***********************************************************************/
+      m_damp_max = param<double>("damping_max_dT_per_step_C").default_val(5.0);
+      if (m_damp_max <= 0.0) {
+        throw ConfigurationError(
+            "ThermalModel: damping_max_dT_per_step_C = {} must be positive; a zero or "
+            "negative cap freezes T_j at T_ambient forever.", m_damp_max);
+      }
     }
 
     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
@@ -147,6 +212,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
             "part. See params/thermal.csv.", m_package, avail);
       }
       const ThermalPreset& tp = it->second;
+      m_theta_JB = tp.theta_JB;
 
       if      (m_theta_src == "eff")     { m_theta = tp.theta_eff;        s_theta_is_lower_bound = 1; }
       else if (m_theta_src == "forced")  { m_theta = tp.theta_JA_forced;  }
@@ -192,6 +258,28 @@ class ThermalModel : public IControllerPlugin, public Implementation {
         m_n_pkg = m_n_ch / m_ch_per_pkg;
       }
 
+      // [P7-03] 선언 패키지가 시믈 패키지보다 많으면 **명시적 복제** (채널 복제와 같은 논리).
+      //   결합은 N_pkg >= 2 를 요구하는데 이 하니스는 채널을 다 포화시키지 못한다.
+      if (m_pkg_declared > m_n_pkg) {
+        s_pkg_replicated = m_pkg_declared - m_n_pkg;
+      } else if (m_pkg_declared > 0 && m_pkg_declared < m_n_pkg) {
+        throw ConfigurationError(
+            "ThermalModel: packages = {} is fewer than the {} packages implied by "
+            "{} channels / {} channels_per_package. Dropping simulated channels from the "
+            "thermal accounting would silently understate every package.",
+            m_pkg_declared, m_n_pkg, m_n_ch, m_ch_per_pkg);
+      }
+      if (m_pkg_declared <= 0) m_pkg_declared = m_n_pkg;
+      if (m_coupling > 0.0 && m_pkg_declared < 2) {
+        throw ConfigurationError(
+            "ThermalModel: coupling_factor = {} > 0 but this run has only {} package(s), so "
+            "the sum over q != p is empty and the coupling term is identically zero. That "
+            "would look like 'coupling has no effect' rather than 'coupling was not "
+            "exercised'. Set packages >= 2 (package power is then replicated - see "
+            "thermal_packages_replicated) or simulate more channels.",
+            m_coupling, m_pkg_declared);
+      }
+
       m_tCK_ns = m_dram->m_timing_vals("tCK_ps") / 1000.0;
       if (m_tCK_ns <= 0.0) {
         throw ConfigurationError("ThermalModel: tCK_ps is {} - cannot form an interval.",
@@ -202,12 +290,15 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       m_next_ck = m_interval_ck;
 
       m_last_E.assign((size_t)m_n_ch * m_n_ra, 0.0);
-      m_T_j.assign((size_t)m_n_pkg, m_T_amb);
+      m_T_j.assign((size_t)m_pkg_declared, m_T_amb);
+      m_P_pkg.assign((size_t)m_pkg_declared, 0.0);
 
       s_theta_used = m_theta;
       s_T_ambient  = m_T_amb;
       s_ch_per_pkg = m_ch_per_pkg;
-      s_n_pkg      = m_n_pkg;
+      s_n_pkg      = m_pkg_declared;
+      s_coupling   = m_coupling;
+      s_damp_max   = m_damp_max;
       s_T_j_final  = m_T_amb;
 
       if (!m_leader) return;   // stat 은 집계자만 등록한다 (채널마다 중복 등록 방지)
@@ -228,6 +319,14 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       register_stat(s_sample_unsupported).name("thermal_energy_sample_unsupported");
       register_stat(s_ch_replicated).name("thermal_channels_replicated");
       register_stat(s_ch_simulated).name("thermal_channels_simulated");
+      register_stat(s_pkg_replicated).name("thermal_packages_replicated");
+      register_stat(s_coupling).name("thermal_coupling_factor");
+      register_stat(s_dT_coup_max).name("thermal_dT_coupling_max_C");
+      register_stat(s_coup_over_self).name("thermal_dT_coup_over_self");
+      register_stat(s_damp_max).name("thermal_damping_cap_C");
+      register_stat(s_damp_clamps).name("thermal_damping_clamps");
+      register_stat(s_T_j_steady_max).name("thermal_T_j_steady_max_C");
+      register_stat(s_T_j_ramp_gap).name("thermal_T_j_ramp_gap_C");
 
       if (s_ch_replicated > 0) {
         m_logger->warn(
@@ -268,8 +367,11 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       if (dt_ns <= 0.0) return;
       m_last_sample_ck = clk;
 
-      // 시믈 채널의 구간 에너지를 먼저 모은다 — 복제는 그 평균을 쓴다.
-      double T_sum = 0.0;
+      /*** 1단계 — 패키지별 구간 전력 *****************************************
+       * 결합(P7-03)이 **모든** 패키지의 전력을 요구하므로 온도를 여기서 정하면
+       * 안 된다. 두 단계로 나눈다.
+       ***********************************************************************/
+      m_P_pkg.assign((size_t)m_pkg_declared, 0.0);
       for (int p = 0; p < m_n_pkg; p++) {
         const int c_lo = p * std::min(m_ch_per_pkg, m_n_ch);
         const int c_hi = std::min(c_lo + m_ch_per_pkg, m_n_ch);
@@ -292,22 +394,51 @@ class ThermalModel : public IControllerPlugin, public Implementation {
         }
         // 채널 복제: 관측된 채널의 평균을 패키지 크기까지 채운다 (setup 의 경고 참조)
         if (s_ch_replicated > 0 && n_seen > 0) dE *= (double)m_ch_per_pkg / (double)n_seen;
+        m_P_pkg[p] = dE / dt_ns;            // nJ / ns = W
+      }
+      // 패키지 복제: 시믈된 패키지의 평균으로 선언 패키지를 채운다 (P7-03)
+      if (s_pkg_replicated > 0) {
+        double mean = 0.0;
+        for (int p = 0; p < m_n_pkg; p++) mean += m_P_pkg[p];
+        mean /= (double)m_n_pkg;
+        for (int p = m_n_pkg; p < m_pkg_declared; p++) m_P_pkg[p] = mean;
+      }
 
-        const double P_W = dE / dt_ns;      // nJ / ns = W
-        const double dT  = P_W * m_theta;
-        m_T_j[p] = m_T_amb + dT;
+      /*** 2단계 — 온도 ******************************************************/
+      double P_tot = 0.0;
+      for (int p = 0; p < m_pkg_declared; p++) P_tot += m_P_pkg[p];
 
-        if (P_W > s_P_pkg_max_W) s_P_pkg_max_W = P_W;
-        if (dT  > s_dT_self_max) s_dT_self_max = dT;
-        if (m_T_j[p] > s_T_j_max) s_T_j_max = m_T_j[p];
+      double T_sum = 0.0;
+      for (int p = 0; p < m_pkg_declared; p++) {
+        const double dT_self = m_P_pkg[p] * m_theta;
+        // ΔT_coup = coupling × Σ_{q≠p} P[q] × θ_JB / N_pkg   ([PLAN] §2.6, [EST])
+        const double dT_coup = m_coupling > 0.0
+            ? m_coupling * (P_tot - m_P_pkg[p]) * m_theta_JB / (double)m_pkg_declared
+            : 0.0;
+        const double T_target = m_T_amb + dT_self + dT_coup;
+
+        // damping — 스텝당 |ΔT_j| 상한. 열 시정수의 거친 대용이다.
+        double T_new = T_target;
+        const double step = T_target - m_T_j[p];
+        if (step > m_damp_max)       { T_new = m_T_j[p] + m_damp_max; s_damp_clamps++; }
+        else if (step < -m_damp_max) { T_new = m_T_j[p] - m_damp_max; s_damp_clamps++; }
+        m_T_j[p] = T_new;
+
+        if (m_P_pkg[p] > s_P_pkg_max_W) s_P_pkg_max_W = m_P_pkg[p];
+        if (dT_self > s_dT_self_max)    s_dT_self_max = dT_self;
+        if (dT_coup > s_dT_coup_max)    s_dT_coup_max = dT_coup;
+        if (m_T_j[p] > s_T_j_max)       s_T_j_max = m_T_j[p];
+        if (T_target > s_T_j_steady_max) s_T_j_steady_max = T_target;
         if (m_T_j[p] > 85.0) s_cross_85++;
-        m_E_sum += dE;
         T_sum += m_T_j[p];
       }
+      // ⚠ 에너지 합은 **시믈된** 패키지만 센다 — 복제분을 더하면 V-10 의
+      //   `P_pkg == mW/ch x ch/pkg` 교차검증이 복제 배수만큼 어긋난다.
+      for (int p = 0; p < m_n_pkg; p++) m_E_sum += m_P_pkg[p] * dt_ns;
       s_samples++;
       m_t_sum += dt_ns;
-      m_T_j_ns_sum += (T_sum / m_n_pkg) * dt_ns;
-      s_T_j_final = m_T_j[m_n_pkg - 1];
+      m_T_j_ns_sum += (T_sum / m_pkg_declared) * dt_ns;
+      s_T_j_final = m_T_j[m_pkg_declared - 1];
     }
 
     void finalize() override {
@@ -329,6 +460,38 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       // 시간가중. 분모는 패키지 수 — m_E_sum 은 모든 패키지의 에너지 합이다.
       s_T_j_mean     = m_t_sum > 0 ? m_T_j_ns_sum / m_t_sum : m_T_amb;
       s_P_pkg_mean_W = m_t_sum > 0 ? m_E_sum / m_t_sum / m_n_pkg : 0.0;
+      s_coup_over_self = s_dT_self_max > 0 ? s_dT_coup_max / s_dT_self_max : 0.0;
+      s_T_j_ramp_gap   = s_T_j_steady_max - s_T_j_max;
+      if (s_T_j_ramp_gap > 0.5) {
+        m_logger->warn(
+            "{}: T_j never reached its steady state - the interval power implies {:.2f} °C but "
+            "the damped trajectory only got to {:.2f} °C (gap {:.2f} °C) before the run ended. "
+            "Judge the 85 °C threshold with thermal_T_j_steady_max_C, NOT thermal_T_j_max_C: "
+            "reading the damped value here would report 'no crossing' for a configuration "
+            "that crosses. Lengthen the run or raise damping_max_dT_per_step_C.",
+            get_name(), s_T_j_steady_max, s_T_j_max, s_T_j_ramp_gap);
+      }
+      if (s_coup_over_self > 1.0) {
+        m_logger->warn(
+            "{}: dT_coupling ({:.2f} °C) exceeds dT_self ({:.2f} °C), ratio {:.2f}. Read this "
+            "as 'theta was taken at its lower bound', NOT as 'coupling dominates'. The self "
+            "term uses theta_source = {} ({:.3f} °C/W) while the coupling term uses theta_JB "
+            "({:.3f} °C/W) per [PLAN] §2.6, so with theta_source = eff the coupling path is "
+            "{:.1f}x more effective per watt - which is physically backwards (a neighbour's "
+            "heat cannot reach this junction more easily than this die's own heat leaves it). "
+            "The cause is ERRATA E-10, not the coupling formula: with theta_source = forced "
+            "the self term dominates again. This distinction decides which mechanism a paper "
+            "would credit for an 85 °C crossing.",
+            get_name(), s_dT_coup_max, s_dT_self_max, s_coup_over_self,
+            m_theta_src, m_theta, m_theta_JB, m_theta_JB / m_theta);
+      }
+      if (s_damp_clamps > 0) {
+        m_logger->warn(
+            "{}: the damping cap ({:.2f} °C/step) engaged {} times, so the reported T_j is a "
+            "TRANSIENT, not the steady state the interval power implies. Either raise "
+            "damping_max_dT_per_step_C, lengthen the run, or report T_j as a lower bound.",
+            get_name(), m_damp_max, s_damp_clamps);
+      }
       if (s_samples == 0) {
         throw ConfigurationError(
             "ThermalModel: no thermal sample was taken, so thermal_T_j_* / thermal_P_pkg_* "
