@@ -41,7 +41,7 @@ inline static const std::map<std::string, Organization> org_presets = {
   {"LPDDR5X_16Gb_x16",                     { 16384, 16, { 1,  1,  4,  4,  65536,   1024}}},  // [DS] DS-C / T6 — R[15:0]
   // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
   // LPDDR5X_24Gb_x16
-  {"LPDDR5X_32Gb_x16",                     { 32768, 16, { 1,  1,  4,  4, 131072,   1024}}},  // [DS] JESD209-5C T6 / Micron 2026-03-03 — R[16:0]. monolithic 32Gb 는 2026-03 샘플 출하
+  {"LPDDR5X_32Gb_x16",                     { 32768, 16, { 1,  1,  4,  4, 131072,   1024}}},  // [DS] JESD209-5C T6 / Micron 2026-03-03 — R[16:0]. ⚠ **채널당 32 Gb** — 대응 출하 부품 없음. 'monolithic 32Gb 2026-03 샘플 출하' 라고 적혀 있었는데 그 부품은 32 Gb/**package** (= 8 Gb/channel
   // === die 단위 : 16B mode (1 x 16 bank
   {"LPDDR5X_8Gb_x16_16B",                  {  8192, 16, { 1,  1,  1, 16,  32768,   1024}}},  // [DS] JESD209-5C T6/T10 — 16B mode 는 tCCD 단일 (Any Bank to Bank)
   {"LPDDR5X_16Gb_x16_16B",                 { 16384, 16, { 1,  1,  1, 16,  65536,   1024}}},  // [DS] JESD209-5C T6/T10
@@ -155,10 +155,10 @@ inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
   {"nRD2PRE",  {  7.50f, 0}},         // [DS] JESD209-5C T381/T221 — RD 커맨드 기준 PRE 하한. nRBTP 는 RU(7.5ns/tCK)-nBL_min 으로 **파생**한다 — 이전에는 5.00ns 상수로 박혀 있었고 그것은 7.5-2x1.25 로 tCK=1250ps 와 ratio=4 가 박제된 값이었다. JEDEC nRBTP 표 5개 bin(5500->4 6000->4 6400->4 7500->6 8533->6)과 2:1 두 행(=2)을 모두 역산 재현
   {"nRCDW",    {  8.00f, 2}},         // [DS?] JESD209-5C T396 NOTE 1 (LPDDR5X ACT-2 -> WR) — **ACT-2 기준**. RD 경로는 ACT-1 기준 nRCD(18ns) 유지. T396 NOTE 1/2 원문을 외부 독립 검증하지 못해 [DS?] 로 강등 — sweep 8~18ns 이며 18 로 두면 이전(보수적) 해석이 복원된다
   {"nPPD",     {  0.00f, 2}},         // [DS] JESD209-5C T381 tPPD = 2 nCK — ns 하한 없음
-  {"nXP",      {  7.00f, 3}},         // [DS] JESD209-5C max(7ns 3nCK) — power-down exit. P4 의 IDD2P/IDD3P 상태에 필요
+  {"nXP",      {  7.00f, 3}},         // [DS] LPDDR5X spec Table 245 / LPDDR5 Table 216 — tXP Min Max(7ns, 3nCK) — power-down exit. P4 의 IDD2P/IDD3P 상태에 필요. ★ 2026-08-23 원문 직접 확인 — 두 리비전(LPDDR5 T216 / LPDDR5X T245) 동일. X-01 에서 제외 가능
   {"nSR",      { 15.00f, 2}},         // [DS] JESD209-5C max(15ns 2nCK) — self-refresh entry. P4 의 IDD6 에 필요
-  {"nCS",      {  0.00f, 2}},         // [EST] modeling convention (gem5 도 default 라 호칭) — JEDEC 파라미터가 아니다. rank 전환 표준값은 tWCK2CK_rank2rank(0-650ps) 뿐. 실제 rank-to-rank read 갭은 훨씬 크다 (WCK2CK sync 재수행) -> P6
-  {"nCKE",     {  7.00f, 4}},         // [EST] JESD209-5C tCKE (원문 독립 검증 실패) — **power-down 최소 CKE-low 지속**. P7-09 가 요구한다 — 없으면 PDE 직후 PDX 가 가능해져 power-down 민첩성을 과대평가한다. ⚠ 값 7 ns 는 tXP 와 같은 자릿수라는 근거뿐이며 **스펙 값을 확인하지 못했다** — 그래서 [EST] 이고 sweep 4~20 ns 다. PD 잔류시간이 짧은 워크로드에서만 결과에 영향을 준다
+  {"nCS",      {  0.00f, 2}},         // [DS?] LPDDR5X spec 8.7 Table 376-380 (informative) — ⚠ **2026-08-23 전면 개정 (A-9 / WEB-08). 이전 note 는 두 군데가 틀렸다.** (1) ''JEDEC 파라미터가 아니다'' 는 부정확 — 스펙이 **명시적으로 수식화**한다: LPDDR5X 스펙 8.7 (LPDDR5 판은 8.6) Rank to Rank Command Timing Constraints Table 376~380 이 서로 다른 rank 의 READ->READ 를 **BL/n_min + 1 + RU((tRPST+tRPRE-0.5*tWCK)/tCK)** 로 준다. 같은 rank 는 BL/n_min (= nCCD_S = 2 @4:1 BL16) 이므로 **증분 nCS = 1 + RU(...)** 다. 정확한 표현은 규범적 AC 파라미터는 아니지만 스펙이 수식화한 제약 이다 (Table 376 NOTE 6: for LPDDR5 users design and consideration only = informative). (2) tWCK2CK_rank2rank(0-650ps) 는 **파라미터 혼동**이다. Table 338 실측 확인: tWCK2CK_rank2rank = 0~100 ps (6400) / 0~**90 ps** (7500·8533) 이고, **650 ps 는 tWCK2DQO_rank2rank 의 Low Freq Mode max** 다. 별개 파라미터다. | **값 유도**: MR20 OP[1:0] 기본값이 01B: RDQS_t enabled(Table 105 축자 (default)) 이므로 tRPRE/tRPST 가 살아 있고, tRPST=2.5 nWCK (Figure 48/84 등) + tRPRE~2 nWCK -> (2.5+2-0.5)=4 nWCK, tCK=4 tWCK -> RU=1 -> **nCS = 2 CK**. 즉 floor 2 는 약간 과대 가 아니라 **스펙 수식과 일치**한다. ns=0.00 은 물리적으로 불가(최소 1 CK) 이므로 floor 가 실질 값이다. | **sweep 1~4 의 의미**: 1 = RDQS 완전 disable (MR20=00B -> NOTE 7 로 tRPRE=tRPST=0 -> RU(-0.125)=0 -> nCS=1) / 2 = 기본 / 3~4 = 2:1 비율·최대 프리·포스트앰블. ⚠ **NT-ODT ON 은 별개 영역**이다 — Table 358/380 이 지배해 총 제약 7~9 CK(BL16), 증분 5~7 로 뛴다. NT-ODT 기본값은 MR11 OP[3] disabled 이므로 baseline 에는 없다. NT-ODT / RDQS / MR10 프리·포스트앰블을 module.yaml 에 명시 config 로 노출할 것. | ⚠ **단위 예외**: 이 파라미터는 스펙 자체가 CK/tWCK 도메인으로 정의한다 (BL/n_min + RU(...) + ODTL 차) — 이 CSV 의 ns 로 보관 대전제의 예외다. | ⚠ LPDDR5 에 **tRTRS 는 존재하지 않는다** (스펙 전문 0 건). tRTRRD 는 rank 전환이 아니라 array READ <-> READ DQ Calibration 지연이므로 혼동하지 말 것. | 잔여 미확보: tRPRE/tRPST 의 **수치**는 스펙 7.4.2 가 **TBD** 다 (X-01). 그래서 라벨이 [DS] 가 아니라 [DS?] — 구조는 스펙, 수치는 도면 유도다.
+  {"nCSPD",    { 10.00f, 0}},         // [DS] LPDDR5X spec Table 245 / LPDDR5 Table 216 — ⚠ **2026-08-23 개명 + 값 정정 (A-10 / WEB-09). 이전 이름 `nCKE` 는 존재하지 않는 핀의 이름이었다.** **LPDDR5/LPDDR5X 에는 CKE 핀도 tCKE 파라미터도 없다** — SK hynix LPDDR5X 스펙 619 쪽 전문과 [DS-A] Y52Q 양쪽에서 CKE 0 건 / tCKE 0 건 (직접 grep 확인). LPDDR4 에는 있었다. LPDDR5 는 **CS 가 power-down entry/exit 를 겸한다**. 대응 파라미터는 Table 245(LPDDR5X) / Table 216(LPDDR5) Power Down AC Timing 의 **tCSPD = Min 10.0 ns + 1 tCK** (두 리비전 동일). | **값**: 이전 7 ns 는 8533 실제값 10.94 ns 의 **64 %** — PDE 직후 PDX 를 과대허용했다. 이전 note 의 우려(power-down 민첩성을 과대평가한다)가 맞았고 방향도 맞았다. | ⚠ **스키마 예외 — 가산형이다.** 스펙은 `10.0 ns + 1 tCK` 이고 이 CSV 는 `max(ns, nCK)` 다. 상수 10.94 를 넣으면 nRD2PRE/nRBTP 에서 이미 고친 것과 **같은 종류의 speed-lock 오류**를 새로 심는다. 그래서 여기에는 **base 10.00 ns 만** 두고, `+1 tCK` 는 LPDDR5X.cpp 가 nRBTP 와 동일한 방식으로 **파생**한다: nCSPD = RU(10.0ns/tCK) + 1. | **PD 왕복은 단일 파라미터가 아니다**: tCMDPD(3 nCK) + tCSPD(10 ns + 1 tCK) + tCSH(3 ns) + tXP(max(7 ns, 3 nCK)). 우리는 tCSPD 와 tXP 만 모델링한다 — tCMDPD/tCSH 는 미모델.
 };
 
 // --- RL/WL speed bin (CK 주파수 색인) — params/timing_speedbin.csv -------
@@ -224,9 +224,22 @@ inline static const std::vector<SpeedBin> speed_bins = {
 // RFM 오버헤드를 약 40 % 과소계상한다.
 // -1 = RFM 미정의 (8 Gb 미만)
 //
-// 공통: tPBR2ACT 7.5 ns (전 밀도) / tREFW 32 ms / R = 8192 REFab per tREFW
-// tREFI 3906.25 ns / tREFIpb 488 ns (= tREFI/8
+// ⚠⚠ **밀도 축의 단위는 "채널당" 이다 — 패키지당이 아니다** (2026-08-23
+// 이 표의 `density_Mb` 는 **채널당(= die 당) 밀도**다. 부품명을 이 표에 귀속시킬 때
+// 가장 흔한 오류가 패키지 용량을 그대로 들고 오는 것이다:
+// [DS-A] Y52Q  512M64 = **32 Gb/package**  -> Density per channel **8 Gb**  -> 210 ns
+// [DS-D] Y5BP  768M32 = **24 Gb/package**  -> die **12 Gb**                 -> 280 ns
+// 즉 "32 Gb 부품" 이 380 ns 행이 아니다. 32768 행에 대응하는 출하 부품은 아직 없다.
+//
+// 공통: tPBR2ACT 7.5 ns — ⚠ **BG/16B mode 한정** (8B mode 는 전 밀도 10 ns
+// 에 따라 우리 모델은 BG/16B 만 쓴다) / tREFW 32 ms / R = 8192 REFab per tREFW
+// tREFI **3.906 us** (스펙 인쇄값) — CSV 의 3906.25 는 32 ms/8192 파생값이다.
+// "스펙에 3906.25 라고 적혀 있다" 고 쓰지 말 것 (A-15). tREFIpb 488 ns
+// (= tREFI/8
 // postpone 최대 8 / pull-in 최대 8 / REFab 간 최대 9 x tREFI
+// ⚠ 이 postpone/pull-in 한도는 **1x 배수 한정**이다 (Table 239: 8x->1
+// 2.0x->4
+// MR4 배수 sweep 에서 이 한도를 고정으로 두면 저배수 구간이 틀린다 (A-14).
 // E-DVFSC 활성 시 별도 표: tRFCab 230/300/300/410/410
 // tPBR2PBR 100  -> P4 의 DVFSC 시나리오에서 사용
 // ---------------------------------------------------------------------------
@@ -240,7 +253,7 @@ inline static const std::map<int, RefreshSpec> refresh_by_density = {
   { 12288, { 280,  140,  90,  280,  190}},  // [DS] JESD209-5C T240 / DS-B — [REF] §2 와 일치
   { 16384, { 280,  140,  90,  280,  190}},  // [DS] JESD209-5C T240 / DS-C
   { 24576, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240
-  { 32768, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240 — monolithic 32Gb 는 Micron 2026-03-03 샘플 출하
+  { 32768, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240 (via [DS-D2] SK hynix Jedec-C 재수록) — ⚠ **채널당 32 Gb** 행이다 — 이 행에 대응하는 출하 부품은 아직 없다. 한때 note 가 'monolithic 32Gb 는 Micron 2026-03-03 샘플 출하' 였는데 그 부품은 **32 Gb/package** 이고 채널당은 8 Gb 다 (org.csv:46 LPDDR5X_pkg_x64_4ch_1r_8Gb). 실물 대조: [DS-A] Y52Q 512M64 = 32 Gb/package -> Table 4 'Density per channel 8Gb' -> Table 5 tRFCab **210**. [DS-D] Y5BP 768M32 = 24 Gb/package -> die 12 Gb -> tRFCab **280**. 그 note 를 신뢰하면 refresh 비용을 380/210 = **1.81배** 과대계상한다 (A-11 / WEB-07). 채널 구성(x16 1ch vs x32 2ch)이 380 vs 280 을 가르는 것은 ERRATA E-5 가 이미 [EST] 로 남겼다
 };
 
 // --- 데이터율 x WCK:CK 조합 — params/timing_speedpoint.csv ---------------
@@ -290,6 +303,13 @@ inline static const std::map<std::string, VoltageSpec> voltage_presets = {
 //
 // `is_max` — IDD4RQ 를 뺀 전 항목이 worst-case **max** 다 ([REF] §3.1 각주).
 // P4-15 의 typical 추정 0.8x sweep 은 is_max=true 행에만 적용한다.
+// ⚠ **2026-08-23 정정 (X-08 부수 발견)**: 이 규약을 적어 두고도 **모든 IDD4R/VDDQ 행이
+// `is_max=true` 였다.** 데이터시트 Note 4 는 축자로 *"IDD4RQ value is **reference only.
+// Typical value**. Output load = 5pF; RON = 40 ohms; TC = 25 °C"* 다 — 즉 이미 typical 이다.
+// `true` 로 두면 `current.idd_scale=0.8` 실행에서 **이 값에만 0.8 배가 이중 적용**된다
+// (LPDDR5X.cpp 가 `is_max=false` 를 스케일 제외로 쓴다). 11 행 전부 `false` 로 정정.
+// ⚠ 이것은 골든 기본값(k=1.0)에는 영향이 없고 **`lp5x_power_idd_scale08` 만 바뀐다** —
+// 그래서 오래 숨어 있었다. sweep 축에만 나타나는 결함은 골든이 잡지 못한다.
 //
 // 검산: IDD4R@8533 x V = 16x1.8 + 382x1.05 + 0.2x0.9 + 121x0.5 = 490.58 mW
 // -> [REF] §0.2 의 490.6 mW 재현. pJ/bit = 490.58/(17.07x8) = 3.592
@@ -309,7 +329,7 @@ inline static const std::map<std::string,
     {"IDD5", {{"VDD1", {14.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {124.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
     {"IDD5AB", {{"VDD1", {3.5, IddWindow::tREFI_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
     {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
-    {"IDD4R", {{"VDD1", {14.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {349.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {111.0, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD4R", {{"VDD1", {14.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {349.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {111.0, IddWindow::per_burst_nBLmin, false}}, }},
     {"IDD4W", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {254.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
   }},
   {"DSA_8Gb_WT_8533_BG", {
@@ -323,7 +343,7 @@ inline static const std::map<std::string,
     {"IDD5", {{"VDD1", {14.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {124.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
     {"IDD5AB", {{"VDD1", {3.5, IddWindow::tREFI_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
     {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
-    {"IDD4R", {{"VDD1", {16.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {382.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD4R", {{"VDD1", {16.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {382.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, false}}, }},
     {"IDD4W", {{"VDD1", {14.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {280.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
   }},
   {"DSA_8Gb_WT_9600_BG", {
@@ -337,11 +357,11 @@ inline static const std::map<std::string,
     {"IDD5", {{"VDD1", {14.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {124.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
     {"IDD5AB", {{"VDD1", {3.5, IddWindow::tREFI_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
     {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
-    {"IDD4R", {{"VDD1", {17.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {416.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.5, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD4R", {{"VDD1", {17.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {416.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.5, IddWindow::per_burst_nBLmin, false}}, }},
     {"IDD4W", {{"VDD1", {15.3, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {306.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
   }},
   {"DSA_8Gb_WT_3200_16B_EDVFSC", {
-    {"IDD4R", {{"VDD1", {8.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {32.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {100.0, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {76.0, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD4R", {{"VDD1", {8.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {32.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {100.0, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {76.0, IddWindow::per_burst_nBLmin, false}}, }},
     {"IDD4W", {{"VDD1", {8.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {29.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {75.0, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
     {"IDD5", {{"VDD1", {13.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {110.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {18.0, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
     {"IDD5AB", {{"VDD1", {3.3, IddWindow::tREFI_avg, true}}, {"VDD2H", {18.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {14.0, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
@@ -355,21 +375,21 @@ inline static const std::map<std::string,
     {"IDD2PS", {{"VDD1", {2.9, IddWindow::per_cycle_background, true}}, {"VDD2H", {1.01, IddWindow::per_cycle_background, true}}, {"VDD2L", {1.13, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
   }},
   {"DSA_8Gb_IT_8533_BG", {
-    {"IDD4R", {{"VDD1", {16.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {421.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, true}}, }},
-    {"IDD4W", {{"VDD1", {16.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {313.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
-    {"IDD5", {{"VDD1", {14.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {149.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
-    {"IDD0", {{"VDD1", {3.5, IddWindow::tRC_decomposed, true}}, {"VDD2H", {40.0, IddWindow::tRC_decomposed, true}}, {"VDD2L", {0.2, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6, IddWindow::tRC_decomposed, true}}, }},
-    {"IDD2P", {{"VDD1", {1.4, IddWindow::per_cycle_background, true}}, {"VDD2H", {2.3, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
-    {"IDD2PS", {{"VDD1", {1.4, IddWindow::per_cycle_background, true}}, {"VDD2H", {2.3, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
-    {"IDD2N", {{"VDD1", {1.3, IddWindow::per_cycle_background, true}}, {"VDD2H", {28.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
-    {"IDD2NS", {{"VDD1", {1.3, IddWindow::per_cycle_background, true}}, {"VDD2H", {28.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
-    {"IDD3P", {{"VDD1", {2.5, IddWindow::per_cycle_background, true}}, {"VDD2H", {12.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
-    {"IDD3N", {{"VDD1", {2.7, IddWindow::per_cycle_background, true}}, {"VDD2H", {35.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
-    {"IDD5AB", {{"VDD1", {3.5, IddWindow::tREFI_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
-    {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
+    {"IDD4R", {{"VDD1", {16.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {421.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, false}}, }},
+    {"IDD4W", {{"VDD1", {15.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {313.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.0, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD5", {{"VDD1", {15.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {149.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
+    {"IDD0", {{"VDD1", {3.8, IddWindow::tRC_decomposed, true}}, {"VDD2H", {57.0, IddWindow::tRC_decomposed, true}}, {"VDD2L", {0.2, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6, IddWindow::tRC_decomposed, true}}, }},
+    {"IDD2P", {{"VDD1", {1.7, IddWindow::per_cycle_background, true}}, {"VDD2H", {4.2, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2PS", {{"VDD1", {1.7, IddWindow::per_cycle_background, true}}, {"VDD2H", {4.2, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2N", {{"VDD1", {1.5, IddWindow::per_cycle_background, true}}, {"VDD2H", {39.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2NS", {{"VDD1", {1.5, IddWindow::per_cycle_background, true}}, {"VDD2H", {39.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD3P", {{"VDD1", {2.9, IddWindow::per_cycle_background, true}}, {"VDD2H", {16.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD3N", {{"VDD1", {3.0, IddWindow::per_cycle_background, true}}, {"VDD2H", {48.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD5AB", {{"VDD1", {3.5, IddWindow::tREFI_avg, true}}, {"VDD2H", {48.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
+    {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {48.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
   }},
   {"DSB_12Gb_WT_8533_BG", {
-    {"IDD4R", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {475.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD4R", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {475.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, false}}, }},
     {"IDD4W", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {310.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
     {"IDD5", {{"VDD1", {14.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {115.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
     {"IDD0", {{"VDD1", {3.5, IddWindow::tRC_decomposed, true}}, {"VDD2H", {40.0, IddWindow::tRC_decomposed, true}}, {"VDD2L", {0.2, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6, IddWindow::tRC_decomposed, true}}, }},
@@ -383,7 +403,7 @@ inline static const std::map<std::string,
     {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
   }},
   {"DSB_12Gb_IT_8533_BG", {
-    {"IDD4R", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {480.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD4R", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {480.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, false}}, }},
     {"IDD4W", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {315.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
     {"IDD5", {{"VDD1", {14.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {115.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
     {"IDD0", {{"VDD1", {3.5, IddWindow::tRC_decomposed, true}}, {"VDD2H", {40.0, IddWindow::tRC_decomposed, true}}, {"VDD2L", {0.2, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6, IddWindow::tRC_decomposed, true}}, }},
@@ -397,7 +417,7 @@ inline static const std::map<std::string,
     {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
   }},
   {"DSC_16Gb_AIT_8533_BG", {
-    {"IDD4R", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {490.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD4R", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {490.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, false}}, }},
     {"IDD4W", {{"VDD1", {12.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {340.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
     {"IDD5", {{"VDD1", {14.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {165.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
     {"IDD0", {{"VDD1", {3.5, IddWindow::tRC_decomposed, true}}, {"VDD2H", {40.0, IddWindow::tRC_decomposed, true}}, {"VDD2L", {0.2, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6, IddWindow::tRC_decomposed, true}}, }},
@@ -411,7 +431,7 @@ inline static const std::map<std::string,
     {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
   }},
   {"DSC_16Gb_AUT_8533_BG", {
-    {"IDD4R", {{"VDD1", {13.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {500.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD4R", {{"VDD1", {13.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {500.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, false}}, }},
     {"IDD4W", {{"VDD1", {13.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {350.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
     {"IDD5", {{"VDD1", {14.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {170.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
     {"IDD0", {{"VDD1", {3.5, IddWindow::tRC_decomposed, true}}, {"VDD2H", {40.0, IddWindow::tRC_decomposed, true}}, {"VDD2L", {0.2, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6, IddWindow::tRC_decomposed, true}}, }},
@@ -423,6 +443,34 @@ inline static const std::map<std::string,
     {"IDD3N", {{"VDD1", {2.7, IddWindow::per_cycle_background, true}}, {"VDD2H", {35.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
     {"IDD5AB", {{"VDD1", {3.5, IddWindow::tREFI_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
     {"IDD5PB", {{"VDD1", {3.5, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {35.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
+  }},
+  {"DSD_12Gb_IT_8533_BG", {
+    {"IDD4R", {{"VDD1", {19.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {450.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, false}}, }},
+    {"IDD4W", {{"VDD1", {17.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {295.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD5", {{"VDD1", {22.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {175.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
+    {"IDD0", {{"VDD1", {3.9, IddWindow::tRC_decomposed, true}}, {"VDD2H", {57.0, IddWindow::tRC_decomposed, true}}, {"VDD2L", {0.2, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6, IddWindow::tRC_decomposed, true}}, }},
+    {"IDD2P", {{"VDD1", {1.8, IddWindow::per_cycle_background, true}}, {"VDD2H", {4.5, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2PS", {{"VDD1", {1.8, IddWindow::per_cycle_background, true}}, {"VDD2H", {4.5, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2N", {{"VDD1", {1.7, IddWindow::per_cycle_background, true}}, {"VDD2H", {39.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2NS", {{"VDD1", {1.7, IddWindow::per_cycle_background, true}}, {"VDD2H", {39.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD3P", {{"VDD1", {2.9, IddWindow::per_cycle_background, true}}, {"VDD2H", {16.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD3N", {{"VDD1", {3.1, IddWindow::per_cycle_background, true}}, {"VDD2H", {48.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD5AB", {{"VDD1", {3.6, IddWindow::tREFI_avg, true}}, {"VDD2H", {48.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
+    {"IDD5PB", {{"VDD1", {3.6, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {48.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
+  }},
+  {"DSD_12Gb_UT_8533_BG", {
+    {"IDD4R", {{"VDD1", {20.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {495.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {121.0, IddWindow::per_burst_nBLmin, false}}, }},
+    {"IDD4W", {{"VDD1", {18.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2H", {335.0, IddWindow::per_burst_nBLmin, true}}, {"VDD2L", {0.2, IddWindow::per_burst_nBLmin, true}}, {"VDDQ", {0.6, IddWindow::per_burst_nBLmin, true}}, }},
+    {"IDD5", {{"VDD1", {23.0, IddWindow::tRFCab_burst, true}}, {"VDD2H", {210.0, IddWindow::tRFCab_burst, true}}, {"VDD2L", {0.2, IddWindow::tRFCab_burst, true}}, {"VDDQ", {0.6, IddWindow::tRFCab_burst, true}}, }},
+    {"IDD0", {{"VDD1", {4.3, IddWindow::tRC_decomposed, true}}, {"VDD2H", {79.0, IddWindow::tRC_decomposed, true}}, {"VDD2L", {0.2, IddWindow::tRC_decomposed, true}}, {"VDDQ", {0.6, IddWindow::tRC_decomposed, true}}, }},
+    {"IDD2P", {{"VDD1", {2.2, IddWindow::per_cycle_background, true}}, {"VDD2H", {7.5, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2PS", {{"VDD1", {2.2, IddWindow::per_cycle_background, true}}, {"VDD2H", {7.5, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2N", {{"VDD1", {2.2, IddWindow::per_cycle_background, true}}, {"VDD2H", {58.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD2NS", {{"VDD1", {2.2, IddWindow::per_cycle_background, true}}, {"VDD2H", {58.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD3P", {{"VDD1", {3.4, IddWindow::per_cycle_background, true}}, {"VDD2H", {25.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD3N", {{"VDD1", {3.6, IddWindow::per_cycle_background, true}}, {"VDD2H", {70.0, IddWindow::per_cycle_background, true}}, {"VDD2L", {0.2, IddWindow::per_cycle_background, true}}, {"VDDQ", {0.6, IddWindow::per_cycle_background, true}}, }},
+    {"IDD5AB", {{"VDD1", {4.0, IddWindow::tREFI_avg, true}}, {"VDD2H", {68.0, IddWindow::tREFI_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFI_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFI_avg, true}}, }},
+    {"IDD5PB", {{"VDD1", {4.0, IddWindow::tREFIpb_avg, true}}, {"VDD2H", {68.0, IddWindow::tREFIpb_avg, true}}, {"VDD2L", {0.2, IddWindow::tREFIpb_avg, true}}, {"VDDQ", {0.6, IddWindow::tREFIpb_avg, true}}, }},
   }},
 };
 
@@ -438,6 +486,8 @@ inline static const std::map<std::string, IddSetMeta> idd_set_meta = {
   {"DSB_12Gb_IT_8533_BG", {8533, "BG", 12288, "IT", false}},
   {"DSC_16Gb_AIT_8533_BG", {8533, "BG", 16384, "AIT", false}},
   {"DSC_16Gb_AUT_8533_BG", {8533, "BG", 16384, "AUT", false}},
+  {"DSD_12Gb_IT_8533_BG", {8533, "BG", 12288, "IT", false}},
+  {"DSD_12Gb_UT_8533_BG", {8533, "BG", 12288, "UT", false}},
 };
 
 // --- IDD6(T) (mA) — params/idd6_temp.csv --------------------------------

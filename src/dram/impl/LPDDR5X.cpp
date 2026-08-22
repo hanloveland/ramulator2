@@ -272,6 +272,9 @@ class LPDDR5X : public IDRAM, public Implementation {
     // [CODE-05] RD -> PRE 커맨드 기준 하한 (ns). nRBTP 는 여기서 파생한다.
     //   [DS] JESD209-5C T381/T221. nRBTP 표 5개 bin 을 전부 역산 재현했다.
     float m_rd2pre_ns = 7.50f;
+    // [A-10] tCSPD = 10.0 ns + 1 tCK. **가산형**이라 max(ns,nCK) 스키마로 표현할 수
+    //   없다 -> base ns 만 CSV 에 두고 nRBTP 와 동일하게 여기서 파생한다.
+    float m_cspd_ns  = 10.00f;
 
     static constexpr std::string_view bank_mode_name(BankMode m) {
       return (m == BankMode::BG) ? "BG" : "16B";
@@ -422,8 +425,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       "nCL", "nCWL", "nRCD", "nRPab", "nRPpb", "nRAS", "nRC", "nRCab", "nWR", "nRBTP",
       "nRRD", "nWTRS", "nWTRL", "nFAW", "nPPD", "nCS",
       "nRCDW", "nXP", "nSR", "nXSR", "nAAD",
-      // [P7-09] power-down 최소 CKE-low. **[EST]** (params/timing_core.csv 참조)
-      "nCKE",
+      // [P7-09/A-10] power-down entry 최소 CS-low. **tCSPD** — LPDDR5 에 CKE 는 없다
+      //   (한때 "nCKE" 라고 불렀다: 존재하지 않는 핀의 이름이었다).
+      "nCSPD",
       // refresh
       "nRFCab", "nRFCpb", "nREFI", "nREFIpb",
       "nRFMab", "nRFMpb",
@@ -707,14 +711,24 @@ class LPDDR5X : public IDRAM, public Implementation {
         s_pJ_per_bit = s_total_energy * 1000.0 / bits;                     // nJ -> pJ
       }
       if (s_neg_delta_clamped > 0) {
+        // ⚠ [X-08] 이 경고문은 한동안 E-DVFSC 사례 하나만 설명했다. 원인은 **서로 다른
+        //   두 가지**이므로 갈라 쓴다 — 아닌 원인을 지목하는 경고는 디버깅을 반대로
+        //   이끈다. IT preset 을 넣자 실제로 그렇게 나왔다: 데이터시트가 배경 전류를
+        //   버젓이 싣고 있는데도 경고는 "배경 전류가 없다" 고 말했다.
         m_logger->warn(
-            "{}: clamped {} negative (IDD - IDD3N) differentials to zero [{}]. The IDD set "
-            "lacks measured background currents for this operating point - the E-DVFSC "
-            "datasheet tables publish no IDD0/IDD2N/IDD3N, so params/idd.csv carries [EST] "
-            "values derived from the refresh-consistency relation - and a rail would "
+            "{}: clamped {} negative (IDD - IDD3N) differentials to zero [{}]. A rail would "
             "otherwise INCREASE as utilization drops. Total power stays monotone because "
-            "VDD2L dominates; only the per-rail breakdown is affected, which is exactly "
-            "what T4-3 measures.",
+            "VDD2H/VDD2L dominate; only the per-rail breakdown is affected, which is exactly "
+            "what T4-3 measures. TWO DISTINCT CAUSES produce this - check which one applies: "
+            "(a) the IDD set has NO measured background currents (the E-DVFSC tables publish "
+            "no IDD0/IDD2N/IDD3N, so params/idd.csv carries [EST] values derived from the "
+            "refresh-consistency relation); or (b) the datasheet itself prints a value below "
+            "IDD3N - [DS-A] Y52Q Rev G Table 19 (IT) prints IDD4W VDD2L = 0 while the same "
+            "table prints IDD3N VDD2L = 0.2, a rounding artifact at the rail floor "
+            "(-0.18 mW). Case (b) is recorded in gen_presets.py NEG_DELTA_ALLOWED and the "
+            "CSV value is deliberately NOT edited, because editing it would falsify the "
+            "datasheet. Case (a) means the [EST] background is doing real work and its "
+            "uncertainty propagates to the T4-3 headline.",
             get_name(), s_neg_delta_clamped, fmt::join(m_clamp_examples, ", "));
       }
 
@@ -1990,6 +2004,7 @@ class LPDDR5X : public IDRAM, public Implementation {
        *********************************************************************/
       for (const auto& [name, ac] : core_ac_ns) {
         if (name == "nRD2PRE") { m_rd2pre_ns = ac.ns; continue; }   // 파생 입력 — 직접 등록 안 함
+        if (name == "nCSPD")   { m_cspd_ns  = ac.ns; continue; }   // 파생 입력 (가산형 +1 tCK)
         m_timing_vals(name) = std::max<int>(JEDEC_rounding(ac.ns, tCK_ps), ac.nck_floor);
       }
 
@@ -2006,6 +2021,22 @@ class LPDDR5X : public IDRAM, public Implementation {
        *********************************************************************/
       m_timing_vals("nRBTP") = std::max<int>(
           (int)JEDEC_rounding(m_rd2pre_ns, tCK_ps) - m_timing_vals("nBL_min"), 2);
+
+      /**********************************************************************
+       * [A-10 / WEB-09] nCSPD 를 **파생**한다 — 스펙이 가산형이다.
+       *   Table 245(LPDDR5X) / Table 216(LPDDR5): tCSPD Min = **10.0 ns + 1 tCK**.
+       *   두 리비전 동일. `max(ns, nCK_floor)` 스키마로는 표현할 수 없으므로
+       *   CSV 에는 base 10.0 ns 만 두고 여기서 `+1 CK` 를 더한다.
+       *     8533 4:1 (tCK 937.5 ps) -> RU(10.0/0.9375)=11, +1 = **12 CK = 11.25 ns**
+       *     6400 4:1 (tCK 1250 ps)  -> RU(10.0/1.25)=8,   +1 =  **9 CK = 11.25 ns**
+       *   ⚠ 상수 10.94 ns 를 CSV 에 박는 것은 nRBTP 가 겪은 것과 **같은 종류의
+       *     speed-lock 오류**다 (tCK 를 값 안에 박제한다).
+       *   ⚠ 이전 이름은 `nCKE` 였고 값은 7 ns `[EST]` 였다. **LPDDR5 에는 CKE 핀이
+       *     없다** (스펙 전문 0 건) — CS 가 PDE/PDX 를 겸한다. 7 ns 는 실제값의 64 %
+       *     였고, 그만큼 PDE 직후 PDX 를 과대허용했다.
+       *********************************************************************/
+      m_timing_vals("nCSPD") =
+          (int)JEDEC_rounding(m_cspd_ns, tCK_ps) + 1;
 
 
 
@@ -2315,9 +2346,12 @@ class LPDDR5X : public IDRAM, public Implementation {
                          "RD16", "WR16", "RD16A", "WR16A",
                          "REFab", "REFpb", "RFMab", "RFMpb", "PDE", "SRE"},
            .latency = V("nXSR")},
-          // 최소 CKE-low 지속. 없으면 PDE 직후 PDX 가 가능해져 PD 민첩성을
-          //   과대평가한다. nCKE 는 **[EST]** 다 (params/timing_core.csv 참조).
-          {.level = "rank", .preceding = {"PDE"}, .following = {"PDX"}, .latency = V("nCKE")},
+          // power-down entry 최소 CS-low 지속 (**tCSPD**). 없으면 PDE 직후 PDX 가
+          //   가능해져 PD 민첩성을 과대평가한다.
+          //   ⚠ [A-10] 한때 이 자리에 `nCKE` 7 ns `[EST]` 가 있었다. **LPDDR5 에는
+          //     CKE 가 없다** — CS 가 PDE/PDX 를 겸한다. 실제 파라미터는 Table 245 의
+          //     `tCSPD = 10.0 ns + 1 tCK` 이고 `[DS]` 다. 7 ns 는 실제값의 64 % 였다.
+          {.level = "rank", .preceding = {"PDE"}, .following = {"PDX"}, .latency = V("nCSPD")},
           // self-refresh 최소 잔류. tSR = max(15ns, 2nCK) [DS]
           {.level = "rank", .preceding = {"SRE"}, .following = {"SRX"}, .latency = V("nSR")},
           // ⚠ refresh 직후 PD 진입은 tRFC 를 존중해야 한다 — 그러지 않으면 refresh 가
@@ -3781,7 +3815,13 @@ class LPDDR5X : public IDRAM, public Implementation {
        * [P4-15] IDD max -> typical 스케일.
        *
        * [REF] §0.2 가 경고하듯 데이터시트 IDD 는 **worst-case max** 다
-       * (IDD4RQ 제외). params/idd.csv 의 432 행이 전부 `is_max=true` 다.
+       * (IDD4RQ 제외).
+       * ⚠ 한때 이 주석이 *"params/idd.csv 의 432 행이 전부 `is_max=true` 다"* 라고
+       *   적었고 그것이 사실이었는데, **그 사실 자체가 결함이었다** (2026-08-23, X-08).
+       *   데이터시트 Note 4 는 IDD4RQ 를 *"reference only. **Typical value**"* 로 적으므로
+       *   IDD4R/VDDQ 는 처음부터 `is_max=false` 여야 했다 — 아래 스케일 로직이
+       *   `is_max=false` 를 "이미 typical 이므로 제외" 로 쓰기 때문에, `true` 인 동안은
+       *   `idd_scale=0.8` 이 그 값에 **이중 적용**됐다. 현재 528 행 중 11 행이 false 다.
        * "max IDD ~= 실제 typical 소비" 라는 상쇄가 우연히 맞은 것일 수 있으므로,
        * Grace 앵커 일치의 해석 전체가 이 계수에 걸려 있다.
        *
@@ -3800,9 +3840,9 @@ class LPDDR5X : public IDRAM, public Implementation {
        *
        * ## 무엇에 적용하는가
        *
-       * `is_max=true` 인 행에만 적용한다. 현재 432 행이 전부 그러므로 실질적으로
-       * 균일 스케일이다. typical 이 등재된 행이 생기면 그 행은 스케일하지 않는다 —
-       * 이미 typical 이기 때문이다.
+       * `is_max=true` 인 행에만 적용한다. **균일 스케일이 아니다** — IDD4R/VDDQ
+       * 11 행은 데이터시트가 typical 이라고 적으므로 제외된다 (위 참조).
+       * typical 이 등재된 행이 더 생기면 그 행도 스케일하지 않는다.
        * IDD6 도 함께 스케일한다 (같은 max 전제에서 온 값이다).
        *
        * ## 결과 라벨
