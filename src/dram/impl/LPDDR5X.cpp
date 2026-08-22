@@ -87,7 +87,16 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   column 주소 비트 = log2(1024) - log2(16) = 6 = C[5:0],  채널당 page = 64 x 32 B = 2048 B
     // 수리 전(prefetch 8 / channel_width 32)은 tx 는 우연히 32 B 로 맞았으나
     // 채널당 page 가 4096 B 로 모델링되어 row-hit 율이 왜곡되었다.
-    // const 를 뗀 이유: P2 의 8B mode 에서 32 로 바뀐다 (BL32, page 4096 B).
+    // ⚠ **비 const 인 이유가 무효다** (교차검증 DOC-11, 2026-08-22).
+    //   원래 사유: "const 를 뗀 이유: P2 의 8B mode 에서 32 로 바뀐다 (BL32, page 4096 B)."
+    //   그런데 **8B mode 는 LPDDR5X 에 존재하지 않고** (ERRATA E-2, JESD209-5C §2.2.3 /
+    //   MR3 NOTE 7) 모델은 그 preset 을 거부한다. 그리고 아래 I5 가
+    //   `m_internal_prefetch_size == native_BL(16)` 을 **init 에서 강제**하므로,
+    //   이 값이 16 이 아닌 상태는 도달할 수 없다. 실측으로도 이 파일 어디에서도
+    //   재대입되지 않는다 (선언 한 곳뿐).
+    //   ⚠ 그래도 `const` 를 붙이지 않는다: 기반 클래스 `IDRAM` 의 멤버를 재선언하는
+    //     형태이므로 여기서 한정자를 바꾸면 그 계약이 갈라진다. 대신 **왜 16 인지와
+    //     왜 바뀌지 않는지**를 여기 적고, I5 가 그것을 실행 시점에 강제한다.
     int m_internal_prefetch_size = 16;
 
     // native burst length. BL16 이 default 이고 BL32 는 RD32/WR32 로 커맨드 선택 가능하다
@@ -488,9 +497,20 @@ class LPDDR5X : public IDRAM, public Implementation {
     inline static constexpr ImplDef m_cmds_counted = {
       "ACT", "PRE", "RD", "WR", "REFab", "REFpb", "RFMab", "RFMpb",
       // [§5.1-10] per-bank refresh 가 **랭크가 IDLE 일 때** 발행된 횟수.
-      //   REFpb 는 랭크 상태를 바꾸지 않으므로 그 창의 배경은 계속 도는데,
-      //   그 요율이 ACTIVE 면 IDD3N, IDLE 이면 IDD2N 이다. 초과분(차분)의 기준선이
-      //   달라지므로 나눠 센다. 자세한 것은 process_rank_energy 참조.
+      //
+      // ⚠⚠ **에너지 식은 이 값을 쓰지 않는다** (교차검증 P4-F01 잔여 (2)).
+      //   원래 주석은 "그 요율이 ACTIVE 면 IDD3N, IDLE 이면 IDD2N 이다. 초과분(차분)의
+      //   기준선이 달라지므로 나눠 센다" 였는데, **그 상태별 분기는 P5 교차검증 R1 에서
+      //   폐기됐다.** 전하 보존 검산이 act 분기를 −36.20 % 로 깨뜨렸고, 지금
+      //   `process_rank_energy` 의 `d_refpb` 는 기준선을 **상태와 무관하게 IDD2N** 으로
+      //   쓴다 (IDD5PB 진폭 유도 자체가 IDD2N 기준이므로 IDD3N 재차감은 이중 감산이다).
+      //
+      //   즉 이 두 카운터는 **에너지에 대해 죽은 값**이다. 그래도 유지하는 이유:
+      //     - REFpb 가 어느 랭크 상태에서 발행됐는지는 **스케줄러 동작의 관측값**이고,
+      //       per-bank refresh 가 트래픽 사이에 끼어드는 정도를 보여준다
+      //     - 값이 0 이 아닌 것 자체가 "랭크가 IDLE 인 창이 존재한다" 는 증거다
+      //   ⚠ 주석과 코드가 갈라진 상태로 두면 다음 사람이 기준선을 다시 갈라놓는다 —
+      //     실제로 이 파일이 그 분기를 두 번 넣었다 뺐다 했다.
       "REFpb_idle", "RFMpb_idle"
     };
 
