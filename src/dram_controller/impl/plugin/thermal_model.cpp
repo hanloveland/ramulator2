@@ -231,8 +231,13 @@ class ThermalModel : public IControllerPlugin, public Implementation {
        *   그래서 장치는 배수만 받고(`notify("refresh_multiplier")`), 정책은 여기 있다.
        *   기본값 85 -> 2x 는 널리 인용되는 값이지만 **[EST]** 다.
        *
-       * ⚠ 배수는 MR4 집합 {0.125, 0.25, 0.5, 1, 2, 4, 8} 로 **제한**한다. 임의 실수를
-       *   허용하면 스펙에 없는 refresh 주기로 결론을 내게 된다.
+       * ⚠ 배수는 **MR4 사다리로 제한**한다 — 임의 실수를 허용하면 스펙에 없는 refresh
+       *   주기로 결론을 내게 된다. ⚠⚠ 이 표의 수는 **우리 rate 배수**(tREFI / m)이고
+       *   MR4 의 `RM` 은 **interval 배수**여서 방향이 반대다 (`m = 1/RM`).
+       *   허용값: `m ∈ {0.125, 0.167, 0.25, 0.303, 0.4, 0.5, 0.588, 0.769, 1.0,
+       *   **1.429**, 2, 4, 8}` — 85 °C 직상 첫 계단이 `RM 0.7x = m 1.429` 다.
+       *   기본값 `85:2` 는 스펙 용어로 **MR4 0.5x** 이고, 스펙 사다리의 첫 계단(0.7x)을
+       *   건너뛴다. 그것은 AMD PG456 이 구현하는 사다리(1x/0.5x/0.25x/0.125x)와 같다.
        *
        * ⚠ **되먹임의 부호는 듀티에 따라 다르다** (P7-00 / ERRATA E-11).
        *   memory-bound 에서는 배수를 올리면 평균전력이 **떨어져** 루프가 수렴한다.
@@ -590,7 +595,29 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     void parse_mr4_table(const std::string& spec) {
       m_mr4_thresholds_C.clear();
       m_mr4_multipliers.clear();
-      static const double MR4_SET[] = {0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0};
+      /* [WEB-21 / 감사 AUD-CN-05] **스펙 사다리 전체**를 MR4 규약으로 싣는다.
+       *
+       * ⚠ 한때 이 배열이 `{0.125, 0.25, 0.5, 1, 2, 4, 8}` 이었고 주석은 그것을
+       *   "MR4 OP[4:0] refresh-rate multipliers" 라고 불렀다. **두 군데가 틀렸다:**
+       *   (1) **규약**: 이 배열의 수는 **우리 rate 배수**(tREFI / m)이고, MR4 의 `RM`
+       *       필드는 **interval 배수**다 — 방향이 반대다. 오류 메시지가 사용자에게
+       *       MR4 규약이라고 말하면 부호를 거꾸로 잡게 만든다.
+       *   (2) **집합**: MR4 사다리에는 `0.7x` 와 `1.3x` 등이 있으므로 우리 규약에는
+       *       **1.4286 / 0.7692** 가 있어야 한다. 특히 `0.7x` 는 **85 °C 직상의 첫
+       *       계단**이다. 그것이 빠져 있어서, `params/module.yaml` 이 처방한
+       *       "스펙 코드 래더 sweep"(WEB-19)이 **코드 레벨에서 실행 불가**했다 —
+       *       1.429 를 주면 "스펙에 없는 주기" 라며 거부했다.
+       *
+       * 그래서 **RM 값을 그대로 싣고** 사용자 값 m 을 `1/RM` 과 대조한다. 그러면
+       * 배열이 스펙과 같은 어휘로 읽히고, 오류 메시지가 두 규약을 함께 보여줄 수 있다.
+       * 출처: [DS-SKX] Table 70 — MR4 definition, `Refresh Multiplier (RM)` OP[4:0]
+       *   8x / 6x / 4x / 3.3x / 2.5x / 2.0x / 1.7x / 1.3x / **1x(=85 °C)** /
+       *   **0.7x** / 0.5x / 0.25x(2 코드) / 0.125x(2 코드)
+       * ⚠ 0.25x / 0.125x 는 de-rating 유무로 코드가 둘씩이며, de-rating 판은
+       *   core timing 도 밀어야 한다 (미모델 — timing_refresh.csv 헤더 참조).
+       */
+      static const double MR4_RM[] = {8.0, 6.0, 4.0, 3.3, 2.5, 2.0, 1.7, 1.3,
+                                      1.0, 0.7, 0.5, 0.25, 0.125};
       size_t pos = 0;
       while (pos <= spec.size()) {
         const size_t comma = spec.find(',', pos);
@@ -617,14 +644,27 @@ class ThermalModel : public IControllerPlugin, public Implementation {
           throw ConfigurationError(
               "ThermalModel: mr4_table entry \"{}\" has a non-numeric field.", tok);
         }
+        // m 은 **rate 배수**다 (tREFI / m). MR4 의 RM 은 interval 배수이므로 `1/RM` 과 맞춘다.
+        //   1/3.3 = 0.30303... 처럼 유한소수가 아닌 값이 있어 **상대 허용오차**로 비교한다.
         bool ok = false;
-        for (double v : MR4_SET) if (m == v) ok = true;
+        double matched_rm = 0.0;
+        for (double rm : MR4_RM) {
+          const double want = 1.0 / rm;
+          if (std::abs(m - want) <= 1e-3 * want) { ok = true; matched_rm = rm; break; }
+        }
+        (void)matched_rm;
         if (!ok) {
           throw ConfigurationError(
-              "ThermalModel: mr4_table multiplier {} (entry \"{}\") is not one of the MR4 "
-              "OP[4:0] refresh-rate multipliers (0.125 / 0.25 / 0.5 / 1 / 2 / 4 / 8). An "
-              "arbitrary multiplier would put the model on a refresh period the spec does "
-              "not define.", m, tok);
+              "ThermalModel: mr4_table multiplier {} (entry \"{}\") does not correspond to "
+              "any MR4 OP[4:0] Refresh Multiplier code. NOTE THE TWO CONVENTIONS: this "
+              "table takes a RATE multiplier (tREFI_eff = tREFI / m), while the MR4 'RM' "
+              "field is an INTERVAL multiplier running the other way. Allowed values are "
+              "m = 1/RM for RM in {{8, 6, 4, 3.3, 2.5, 2.0, 1.7, 1.3, 1, 0.7, 0.5, 0.25, "
+              "0.125}}, i.e. m in {{0.125, 0.167, 0.25, 0.303, 0.4, 0.5, 0.588, 0.769, "
+              "1.0, 1.429, 2.0, 4.0, 8.0}}. The hot-side ladder above 85 C is RM 0.7x -> "
+              "0.5x -> 0.25x -> 0.125x, i.e. m = 1.429 -> 2 -> 4 -> 8 (m = 1.0 is exactly "
+              "85 C). An arbitrary multiplier would put the model on a refresh period the "
+              "spec does not define.", m, tok);
         }
         if (!m_mr4_thresholds_C.empty() && t <= m_mr4_thresholds_C.back()) {
           throw ConfigurationError(

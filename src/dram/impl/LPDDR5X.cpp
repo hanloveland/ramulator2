@@ -187,6 +187,10 @@ class LPDDR5X : public IDRAM, public Implementation {
     double s_bg_rate_idd2n = 0.0, s_bg_rate_idd2p = 0.0;
     double s_bg_rate_idd3n = 0.0, s_bg_rate_idd3p = 0.0;
     double s_refresh_rate_multiplier = 1.0;
+    // [WEB-23] IDD6 의 max-basis 비율과 그로부터 실제 적용된 스케일.
+    //   혼합 구간(65<T<85)에서 부분 스케일이 조용히 일어나는 것을 막는다.
+    double s_idd6_basis_max_fraction = 1.0;
+    double s_idd6_scale_applied = 1.0;
     int    m_dies_per_rank = 1;
     std::string m_org_preset_name;
     // 어느 (state,rail) 차분이 클램프됐는지 — 횟수만으로는 원인을 특정할 수 없다.
@@ -443,6 +447,13 @@ class LPDDR5X : public IDRAM, public Implementation {
       "rate", "wck_ck_ratio",
       "nBL_min", "nBL_max", "nCCD_S", "nCCD_L",
       "nCL", "nCWL", "nRC", "nRCab", "nRBTP", "nXSR", "nAAD",
+      // ⚠ [2026-08-23 / WEB-22] `nCSPD` 도 파생이다 — `RU(10.0ns/tCK) + 1` (가산형).
+      //   목록에 없던 동안 `-p ...timing.nCSPD=200` 이 **조용히 통과**했고, PD 잔류가
+      //   77 x 200 = 15,400 CK 로 선형 스케일됐다 (I3b 하한은 **아래쪽만** 막는다:
+      //   nCSPD=5 는 "4.690 ns < 10.000 ns" 로 잡히지만 위쪽은 무한히 열려 있었다).
+      //   `nRBTP` 와 같은 계열이므로 같은 취급을 받아야 한다. sweep 축도 아니다 —
+      //   `[DS]` 이고 sweep 범위가 비어 있으며, 저장소 어디에서도 이 축을 쓸지 않는다.
+      "nCSPD",
       "tWCK_ps", "tCK_ps"
     };
 
@@ -2025,7 +2036,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       /**********************************************************************
        * [A-10 / WEB-09] nCSPD 를 **파생**한다 — 스펙이 가산형이다.
        *   Table 245(LPDDR5X) / Table 216(LPDDR5): tCSPD Min = **10.0 ns + 1 tCK**.
-       *   두 리비전 동일. `max(ns, nCK_floor)` 스키마로는 표현할 수 없으므로
+       *   ⚠ **LPDDR5X 판만 확인했다** — LPDDR5 판(T216)과의 동일성은 미확인이다
+       *     (감사 AUD-TM-05). `max(ns, nCK_floor)` 스키마로는 표현할 수 없으므로
        *   CSV 에는 base 10.0 ns 만 두고 여기서 `+1 CK` 를 더한다.
        *     8533 4:1 (tCK 937.5 ps) -> RU(10.0/0.9375)=11, +1 = **12 CK = 11.25 ns**
        *     6400 4:1 (tCK 1250 ps)  -> RU(10.0/1.25)=8,   +1 =  **9 CK = 11.25 ns**
@@ -2127,18 +2139,53 @@ class LPDDR5X : public IDRAM, public Implementation {
        *
        * ⚠ **"85 °C 초과 시 2배" 는 스펙 조항이 아니다** (ERRATA E-7). [REF] 원문이
        *   그렇게 적었지만 명시적 조항을 찾지 못했고, 실제 기전은
-       *   **MR4 OP[4:0] refresh-rate multiplier** (8x ... 0.125x) 이며 2x 는 그중 한
-       *   설정이다. 그래서 임계값을 코드에 박지 않고 **배수를 파라미터로** 받는다.
-       *   온도->배수 매핑은 상위(P7 열 루프)가 정한다 — 장치는 배수를 받을 뿐이다.
+       *   **MR4 OP[4:0] Refresh Multiplier (RM)** 이다. 그래서 임계값을 코드에 박지 않고
+       *   **배수를 파라미터로** 받는다. 온도->배수 매핑은 상위(P7 열 루프)가 정한다 —
+       *   장치는 배수를 받을 뿐이다.
        *
        * refresh 주기가 배수만큼 짧아진다: tREFI_eff = tREFI / multiplier.
        * 배수 1.0 이면 종전과 동일하므로 기존 골든이 바뀌지 않는다.
+       *
+       * ⚠⚠ **[2026-08-23 / WEB-21] 규약이 스펙과 반대다 — 반드시 읽을 것.**
+       *   이 파라미터는 **rate 배수**다 (`tREFI / mult`): `2.0` 이면 refresh 가 **2배**.
+       *   그런데 MR4 의 `RM` 필드는 **interval 배수**다. Table 70 NOTE 1 축자:
+       *     "The refresh rate for each MR4-OP[4:0] setting applies to tREFI, tREFIpb, and
+       *      tREFW. ... Other values require either a **longer (1.3x, 8x) refresh interval
+       *      at lower temperatures**, or a **shorter (0.7x, 0.125x) refresh interval at
+       *      higher temperatures**."
+       *   즉 MR4 `8x` = 간격 8배 = refresh **1/8** (저온), `0.125x` = refresh **8배** (고온).
+       *   **두 "2x" 는 정반대다.** 한때 이 주석이 우리 파라미터의 값 범위를
+       *   "(8x ... 0.125x)" 라고 적었는데, 그것은 MR4 규약의 범위이므로 읽는 사람이
+       *   부호를 거꾸로 잡게 만든다 (`refresh_rate_multiplier=0.5` 를 "고온" 이라고
+       *   오해 -> 실제로는 refresh 를 절반으로 줄인다).
+       *
+       *   대응표 (MR4 `RM` -> 이 파라미터 = `1/RM`):
+       *     8x -> 0.125 | 4x -> 0.25 | 2.0x -> 0.5 | **1x -> 1.0 (= 85 C)**
+       *     **0.7x -> 1.429 (85 C 직상 첫 계단)** | 0.5x -> 2.0
+       *     0.25x -> 4.0 | 0.125x -> 8.0     (0.25x/0.125x 는 de-rating 변종이 따로 있다)
+       *   골든 `lp5x_mr4_2x` (이 파라미터 2.0) 는 스펙 용어로 **MR4 0.5x** 다.
+       *
+       *   ⚠ tREFW 도 스펙상 스케일 대상이지만 **미모델이 아니다** (감사 AUD-TM-06):
+       *     이 모델에 tREFW 를 직접 소비하는 경로가 없다 — tREFW 는 `tREFI = tREFW / R`
+       *     의 정의로만 존재하고 `R = 8192` 가 고정이므로 tREFI 스케일이 곧 tREFW
+       *     스케일과 **수학적으로 동일**하다. 한때 이 줄이 그것을 미모델로 등재했고,
+       *     그러면 아래의 **진짜** 미모델이 같은 무게로 희석된다.
+       *   ⚠ **진짜 미모델**: `01101B`(0.25x) / `01111B`(0.125x) 에서는 **AC derating 이 동반**된다
+       *     (tRCD/tRAS/tRPab/tRPpb +1.875 ns, tRC +3.75 ns; Table 406). core timing 을
+       *     밀지 않으므로 그 두 코드는 낙관적이다.
        ******************************************************************/
       const double refi_mult = m_refresh_rate_multiplier;
       if (refi_mult <= 0.0) {
         throw ConfigurationError(
-            "LPDDR5X: refresh_rate_multiplier must be > 0 (got {}). MR4 OP[4:0] defines "
-            "8x ... 0.125x; a non-positive multiplier has no physical meaning.",
+            "LPDDR5X: refresh_rate_multiplier must be > 0 (got {}). NOTE THE CONVENTION: "
+            "this parameter is a RATE multiplier (tREFI_eff = tREFI / mult), so 2.0 means "
+            "TWICE the refresh. The MR4 OP[4:0] 'Refresh Multiplier (RM)' field is an "
+            "INTERVAL multiplier running the OTHER WAY - MR4 8x means an 8x LONGER interval "
+            "(one eighth the refresh, at low temperature) and MR4 0.125x means 8x the "
+            "refresh (high temperature). Map MR4 RM to this parameter as 1/RM: "
+            "MR4 1x -> 1.0 (85 C), MR4 0.7x -> 1.429 (first step above 85 C), "
+            "MR4 0.5x -> 2.0, MR4 0.125x -> 8.0. A non-positive multiplier has no "
+            "physical meaning in either convention.",
             refi_mult);
       }
       m_timing_vals("nREFI")   = JEDEC_rounding(tREFI_ns   / refi_mult, tCK_ps);
@@ -3310,6 +3357,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(m_pair_size_stat).name("org_pair_size");
       // [P7] 배수를 stat 으로 낸다 — 결과가 어느 refresh 주기로 나왔는지 스스로 설명한다.
       register_stat(s_refresh_rate_multiplier).name("refresh_rate_multiplier");
+      // [WEB-23] IDD6 basis 비율과 실제 적용 스케일. 1.0/1.0 이면 종전과 동일.
+      //   0 < fraction < 1 이면 혼합 구간이고, 그 실행의 idd6_* 는 [EST] 다.
+      register_stat(s_idd6_basis_max_fraction).name("idd6_basis_max_fraction");
+      register_stat(s_idd6_scale_applied).name("idd6_scale_applied");
       // [P7-04] 되먹임이 배수를 **실제로** 바꿨는가. 0 이면 폐루프가 열려 있다 —
       //   되먹임을 켰다는 config 만으로 닫혔다고 믿지 못하게 한다.
       register_stat(s_refresh_mult_changes).name("refresh_mult_changes");
@@ -3788,11 +3839,79 @@ class LPDDR5X : public IDRAM, public Implementation {
         const std::string mode = (mit2 != idd6_interp.end()) ? mit2->second : "exp";
         m_current_vals(key) = interp_idd6(rit->second, m_temperature_C, rail, t6_set, mode);
       }
-      // IDD6 도 같은 데이터시트 max 전제에서 온 값이다 (P4-15 스케일 대상).
-      for (int i = 0; i < m_voltages.size(); i++) {
-        const std::string key = "IDD6_" + std::string(m_voltages(i));
-        m_current_is_max[m_currents(key)] = 1;
-        s_idd6_mA[i] = m_current_vals(key);
+      /**********************************************************************
+       * [WEB-23 / 감사 AUD-IT-03] IDD6 의 **basis 는 온도에 따라 다르다.**
+       *
+       * ⚠ 이 자리에 한때 다음이 있었다:
+       *     // IDD6 도 같은 데이터시트 max 전제에서 온 값이다 (P4-15 스케일 대상).
+       *     m_current_is_max[m_currents(key)] = 1;      // <- 온도 무조건 1
+       *   **그 주석은 T < 85 C 에서 거짓이다.** [DS-A] Table 18/21 Note 1 축자:
+       *     "IDD6 **25/45/65 C is the typical value** in the distribution with nominal
+       *      VDD and a **reference-only** value. IDD6 **85 C is the maximum** IDD
+       *      guaranteed value considering the worst-case conditions of process,
+       *      temperature, and voltage."
+       *   즉 T <= 65 의 IDD6 는 **이미 typical** 이다. 거기에 P4-15 의 max->typical
+       *   스케일(k)을 곱하면 **이중 할인**이다 — `IDD4RQ` 에서 고친 것과 **같은 결함**이
+       *   IDD6 에 남아 있었다. 실측으로 확인: `temperature_C=25, idd_scale=0.8` 에서
+       *   `idd6_mA_VDD2H` 가 0.42 -> **0.336** (데이터시트 typical 값의 0.8배).
+       *
+       *   ⚠ 골든이 구조적으로 못 잡았다: `lp5x_power_temp35` 는 `temperature_C: 35` 인데
+       *     `idd_scale` 이 없고, `lp5x_power_idd_scale08` 은 `idd_scale: 0.8` 인데
+       *     temperature 가 기본 85 다. **두 축을 동시에 켠 골든이 없었다.**
+       *     -> `lp5x_power_temp25_scale08` 신설 + 아래 stat 으로 노출한다.
+       *
+       * ## 어떻게 고치는가 — 비율 스케일
+       *
+       *   basis 경계는 **데이터**에서 온다 (`params/idd6_temp.csv` 의 `basis` 컬럼 ->
+       *   `idd6_basis[set] = {t_typ_hi, t_max_lo}`). max-basis 비율 f 를 정의한다:
+       *
+       *     T <= t_typ_hi            -> f = 0   (순수 typ. 스케일하지 않는다)
+       *     T >= t_max_lo            -> f = 1   (max. 전량 스케일)
+       *     t_typ_hi < T < t_max_lo  -> f = (T - t_typ_hi) / (t_max_lo - t_typ_hi)
+       *
+       *   마지막 구간은 **구간별 지수 보간이 그 두 점을 잇는 구간**이므로, 구간 진행률이
+       *   곧 log 공간 혼합 가중이다. 적용 스케일은 `1 + f*(k-1)` — f=0 이면 1(무스케일),
+       *   f=1 이면 k. 그래서 `m_current_is_max` 는 **0 으로 두고**(일반 루프가 건드리지
+       *   않게) 여기서 명시적으로 곱한다.
+       *
+       *   ⚠ f 를 stat 으로 낸다 (`idd6_basis_max_fraction`). 혼합 구간에서 조용히
+       *     부분 스케일하는 것이 가장 위험하다 — 그 사실이 결과 파일에 남아야 한다.
+       *   ⚠ basis 미확인 세트(`{-1,-1}`, 예: [DS-C] automotive)는 **보수적으로 f=1**
+       *     (종전 동작 = 전량 스케일)로 두고 stat 으로 구분한다. 데이터시트에서 basis 를
+       *     확인하면 CSV 에 적으면 된다.
+       *********************************************************************/
+      {
+        double f = 1.0;                     // 기본: basis 미확인 -> 종전 동작
+        auto bit = idd6_basis.find(t6_set);
+        if (bit != idd6_basis.end()) {
+          const int t_typ_hi = bit->second.first;
+          const int t_max_lo = bit->second.second;
+          if (t_max_lo < 0) {
+            f = 1.0;                        // max 점이 없다 -> 판정 불가, 보수적
+          } else if (t_typ_hi < 0) {
+            f = 1.0;                        // typ 점이 없다 -> 전부 max
+          } else if (m_temperature_C <= (double)t_typ_hi) {
+            f = 0.0;
+          } else if (m_temperature_C >= (double)t_max_lo) {
+            f = 1.0;
+          } else {
+            f = (m_temperature_C - (double)t_typ_hi)
+              / ((double)t_max_lo - (double)t_typ_hi);
+          }
+        }
+        // ⚠⚠ **여기서 스케일을 적용하면 안 된다.** 이 지점은 `set_powers()` 안이고
+        //   `m_idd_scale` 은 **아직 읽히지 않았다** (그 param 은 아래 P4-15 블록에서
+        //   읽는다). 처음에 여기서 곱했더니 `scale6` 이 항상 1.0 이었다 —
+        //   **이 저장소에서 네 번째로 나온 같은 계열의 순서 버그**다
+        //   (MR4 param / I7-PD 배치 / m_blocked 초기화 / 이것).
+        //   여기서는 **f 만 확정**하고, 실제 곱셈은 P4-15 블록에서 한다.
+        s_idd6_basis_max_fraction = f;
+        for (int i = 0; i < m_voltages.size(); i++) {
+          const std::string key = "IDD6_" + std::string(m_voltages(i));
+          // 일반 스케일 루프에서 **제외**한다 — P4-15 블록이 basis 가중으로 직접 적용한다.
+          m_current_is_max[m_currents(key)] = 0;
+          s_idd6_mA[i] = m_current_vals(key);
+        }
       }
 
       // [P7-09] 배경 요율 ΣV·IDD (단일 die, mW). 트립와이어가 요구한 분리 관측.
@@ -3862,7 +3981,33 @@ class LPDDR5X : public IDRAM, public Implementation {
           m_current_vals(i) *= m_idd_scale;
           m_n_scaled_currents++;
         }
-        for (int i = 0; i < m_voltages.size(); i++) s_idd6_mA[i] *= m_idd_scale;
+        // [WEB-23] IDD6 는 **basis 가중**으로 스케일한다 — 일반 루프는 위에서
+        //   `m_current_is_max[IDD6_*] = 0` 으로 제외했다. 이유와 유도는 set_powers()
+        //   안의 `idd6_basis` 블록 주석 참조 (감사 AUD-IT-03).
+        {
+          const double f6 = s_idd6_basis_max_fraction;
+          const double scale6 = 1.0 + f6 * (m_idd_scale - 1.0);
+          s_idd6_scale_applied = scale6;
+          for (int i = 0; i < m_voltages.size(); i++) {
+            const std::string key = "IDD6_" + std::string(m_voltages(i));
+            m_current_vals(key) *= scale6;
+            s_idd6_mA[i] = m_current_vals(key);
+          }
+          if (f6 > 0.0 && f6 < 1.0) {
+            m_logger->warn(
+                "{}: current.temperature_C = {:.1f} sits in the IDD6 basis-transition zone, "
+                "so the interpolated IDD6 BLENDS a typical-basis point with a "
+                "maximum-basis point ([DS-A] Table 18/21 Note 1: 25/45/65 C are typical "
+                "reference-only values, 85 C is the maximum guaranteed value). "
+                "current.idd_scale = {:.3f} is a max->typical conversion, so it is applied "
+                "with weight f = {:.3f} (effective IDD6 scale {:.4f}), not in full. Neither "
+                "zero nor full weight is exactly right here - label idd6_* from this run "
+                "[EST], and prefer a temperature outside the transition zone when the "
+                "scale sweep is what you are reporting. Before 2026-08-23 this run applied "
+                "the FULL scale to a typical-basis value, i.e. a double discount.",
+                get_name(), m_temperature_C, m_idd_scale, f6, scale6);
+          }
+        }
         m_logger->warn(
             "{}: current.idd_scale = {:.3f} applied to {} datasheet-max IDD values "
             "(preset '{}'). Absolute power and pJ/bit from this run are [EST] and are NOT "

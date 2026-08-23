@@ -41,7 +41,7 @@ inline static const std::map<std::string, Organization> org_presets = {
   {"LPDDR5X_16Gb_x16",                     { 16384, 16, { 1,  1,  4,  4,  65536,   1024}}},  // [DS] DS-C / T6 — R[15:0]
   // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
   // LPDDR5X_24Gb_x16
-  {"LPDDR5X_32Gb_x16",                     { 32768, 16, { 1,  1,  4,  4, 131072,   1024}}},  // [DS] JESD209-5C T6 / Micron 2026-03-03 — R[16:0]. ⚠ **채널당 32 Gb** — 대응 출하 부품 없음. 'monolithic 32Gb 2026-03 샘플 출하' 라고 적혀 있었는데 그 부품은 32 Gb/**package** (= 8 Gb/channel
+  {"LPDDR5X_32Gb_x16",                     { 32768, 16, { 1,  1,  4,  4, 131072,   1024}}},  // [DS] JESD209-5C T6 / Micron 2026-03-03 — R[16:0]. ⚠ **채널당 32 Gb** — 대응 출하 부품 없음. 'monolithic 32Gb 2026-03 샘플 출하' 라고 적혀 있었는데 그 부품은 32 Gb/**package** (= 8 Gb/channel,  아래 LPDDR5X_pkg_x64_4ch_1r_8Gb) 다. 패키지 용량을 채널 밀도로 오귀속한 것 (A-11/WEB-07). 실제 monolithic 32 Gb die 데이터시트는 비공개 (X-04)
   // === die 단위 : 16B mode (1 x 16 bank
   {"LPDDR5X_8Gb_x16_16B",                  {  8192, 16, { 1,  1,  1, 16,  32768,   1024}}},  // [DS] JESD209-5C T6/T10 — 16B mode 는 tCCD 단일 (Any Bank to Bank)
   {"LPDDR5X_16Gb_x16_16B",                 { 16384, 16, { 1,  1,  1, 16,  65536,   1024}}},  // [DS] JESD209-5C T6/T10
@@ -153,12 +153,12 @@ inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
   {"nWTRS",    {  6.25f, 4}},         // [DS] JESD209-5C T381
   {"nWTRL",    { 12.00f, 4}},         // [DS] JESD209-5C T381
   {"nRD2PRE",  {  7.50f, 0}},         // [DS] JESD209-5C T381/T221 — RD 커맨드 기준 PRE 하한. nRBTP 는 RU(7.5ns/tCK)-nBL_min 으로 **파생**한다 — 이전에는 5.00ns 상수로 박혀 있었고 그것은 7.5-2x1.25 로 tCK=1250ps 와 ratio=4 가 박제된 값이었다. JEDEC nRBTP 표 5개 bin(5500->4 6000->4 6400->4 7500->6 8533->6)과 2:1 두 행(=2)을 모두 역산 재현
-  {"nRCDW",    {  8.00f, 2}},         // [DS?] JESD209-5C T396 NOTE 1 (LPDDR5X ACT-2 -> WR) — **ACT-2 기준**. RD 경로는 ACT-1 기준 nRCD(18ns) 유지. T396 NOTE 1/2 원문을 외부 독립 검증하지 못해 [DS?] 로 강등 — sweep 8~18ns 이며 18 로 두면 이전(보수적) 해석이 복원된다
+  {"nRCDW",    {  8.00f, 2}},         // [DS] [DS-SKX] SK hynix H58G56CK8BX146 Rev 1.0 2024-03 (Jedec C 재수록) 9.3 core AC NOTE 1 — ACT-2 -> WR — **ACT-2 기준**. RD 경로는 ACT-1 기준 nRCD(18ns) 유지. ★ **2026-08-23 라벨 승격 [DS?] -> [DS]** — 한때 note 가 T396 NOTE 1/2 원문을 외부 독립 검증하지 못해 [DS?] 로 강등" 이라고 적었는데,  그 두 NOTE 를 원문에서 축자 확인했다: NOTE 1 = "max(8ns,  2nCK) applies **from ACT-2 command to Write command**." / NOTE 2 = "max(18ns,  2nCK) applies **from ACT-2 command to Read and Masked Write command** and also to other instances in which tRCD is used to describe a timing constraint." 즉 WR 경로만 8 ns 이고 RD/MWR 는 18 ns 라는 우리 해석이 정확하다. sweep 8~18 은 더 이상 필요 없다 (보수적 해석 복원이 필요하면 8 -> 18 로 두면 되지만 그것은 스펙과 다르다). ⚠ 같은 표에서 우리 core AC 전 항목을 축자 대조했다 — tRCD 18 / tRPab 21 / tRPpb 18 / tRAS 42 / tWR 34 / tRRD 3.75 / tFAW 15 / tWTR_S 6.25 / tWTR_L 12 / tPPD 2nCK / tRBTP max(7.5ns, 2nCK)-2nCK@4:1 **전부 일치**."
   {"nPPD",     {  0.00f, 2}},         // [DS] JESD209-5C T381 tPPD = 2 nCK — ns 하한 없음
-  {"nXP",      {  7.00f, 3}},         // [DS] LPDDR5X spec Table 245 / LPDDR5 Table 216 — tXP Min Max(7ns, 3nCK) — power-down exit. P4 의 IDD2P/IDD3P 상태에 필요. ★ 2026-08-23 원문 직접 확인 — 두 리비전(LPDDR5 T216 / LPDDR5X T245) 동일. X-01 에서 제외 가능
+  {"nXP",      {  7.00f, 3}},         // [DS] [DS-SKX] SK hynix H58G56CK8BX146 Rev 1.0 2024-03 (Jedec C 재수록) T245 — tXP Min Max(7ns, 3nCK). ⚠ LPDDR5 판 표 번호/동일성은 미확인 (AUD-TM-05) — power-down exit. P4 의 IDD2P/IDD3P 상태에 필요. ★ 2026-08-23 원문 직접 확인 — LPDDR5X 판 확인. ⚠ LPDDR5 판과의 동일성은 미확인 (AUD-TM-05). X-01 에서 제외 가능
   {"nSR",      { 15.00f, 2}},         // [DS] JESD209-5C max(15ns 2nCK) — self-refresh entry. P4 의 IDD6 에 필요
-  {"nCS",      {  0.00f, 2}},         // [DS?] LPDDR5X spec 8.7 Table 376-380 (informative) — ⚠ **2026-08-23 전면 개정 (A-9 / WEB-08). 이전 note 는 두 군데가 틀렸다.** (1) ''JEDEC 파라미터가 아니다'' 는 부정확 — 스펙이 **명시적으로 수식화**한다: LPDDR5X 스펙 8.7 (LPDDR5 판은 8.6) Rank to Rank Command Timing Constraints Table 376~380 이 서로 다른 rank 의 READ->READ 를 **BL/n_min + 1 + RU((tRPST+tRPRE-0.5*tWCK)/tCK)** 로 준다. 같은 rank 는 BL/n_min (= nCCD_S = 2 @4:1 BL16) 이므로 **증분 nCS = 1 + RU(...)** 다. 정확한 표현은 규범적 AC 파라미터는 아니지만 스펙이 수식화한 제약 이다 (Table 376 NOTE 6: for LPDDR5 users design and consideration only = informative). (2) tWCK2CK_rank2rank(0-650ps) 는 **파라미터 혼동**이다. Table 338 실측 확인: tWCK2CK_rank2rank = 0~100 ps (6400) / 0~**90 ps** (7500·8533) 이고, **650 ps 는 tWCK2DQO_rank2rank 의 Low Freq Mode max** 다. 별개 파라미터다. | **값 유도**: MR20 OP[1:0] 기본값이 01B: RDQS_t enabled(Table 105 축자 (default)) 이므로 tRPRE/tRPST 가 살아 있고, tRPST=2.5 nWCK (Figure 48/84 등) + tRPRE~2 nWCK -> (2.5+2-0.5)=4 nWCK, tCK=4 tWCK -> RU=1 -> **nCS = 2 CK**. 즉 floor 2 는 약간 과대 가 아니라 **스펙 수식과 일치**한다. ns=0.00 은 물리적으로 불가(최소 1 CK) 이므로 floor 가 실질 값이다. | **sweep 1~4 의 의미**: 1 = RDQS 완전 disable (MR20=00B -> NOTE 7 로 tRPRE=tRPST=0 -> RU(-0.125)=0 -> nCS=1) / 2 = 기본 / 3~4 = 2:1 비율·최대 프리·포스트앰블. ⚠ **NT-ODT ON 은 별개 영역**이다 — Table 358/380 이 지배해 총 제약 7~9 CK(BL16), 증분 5~7 로 뛴다. NT-ODT 기본값은 MR11 OP[3] disabled 이므로 baseline 에는 없다. NT-ODT / RDQS / MR10 프리·포스트앰블을 module.yaml 에 명시 config 로 노출할 것. | ⚠ **단위 예외**: 이 파라미터는 스펙 자체가 CK/tWCK 도메인으로 정의한다 (BL/n_min + RU(...) + ODTL 차) — 이 CSV 의 ns 로 보관 대전제의 예외다. | ⚠ LPDDR5 에 **tRTRS 는 존재하지 않는다** (스펙 전문 0 건). tRTRRD 는 rank 전환이 아니라 array READ <-> READ DQ Calibration 지연이므로 혼동하지 말 것. | 잔여 미확보: tRPRE/tRPST 의 **수치**는 스펙 7.4.2 가 **TBD** 다 (X-01). 그래서 라벨이 [DS] 가 아니라 [DS?] — 구조는 스펙, 수치는 도면 유도다.
-  {"nCSPD",    { 10.00f, 0}},         // [DS] LPDDR5X spec Table 245 / LPDDR5 Table 216 — ⚠ **2026-08-23 개명 + 값 정정 (A-10 / WEB-09). 이전 이름 `nCKE` 는 존재하지 않는 핀의 이름이었다.** **LPDDR5/LPDDR5X 에는 CKE 핀도 tCKE 파라미터도 없다** — SK hynix LPDDR5X 스펙 619 쪽 전문과 [DS-A] Y52Q 양쪽에서 CKE 0 건 / tCKE 0 건 (직접 grep 확인). LPDDR4 에는 있었다. LPDDR5 는 **CS 가 power-down entry/exit 를 겸한다**. 대응 파라미터는 Table 245(LPDDR5X) / Table 216(LPDDR5) Power Down AC Timing 의 **tCSPD = Min 10.0 ns + 1 tCK** (두 리비전 동일). | **값**: 이전 7 ns 는 8533 실제값 10.94 ns 의 **64 %** — PDE 직후 PDX 를 과대허용했다. 이전 note 의 우려(power-down 민첩성을 과대평가한다)가 맞았고 방향도 맞았다. | ⚠ **스키마 예외 — 가산형이다.** 스펙은 `10.0 ns + 1 tCK` 이고 이 CSV 는 `max(ns, nCK)` 다. 상수 10.94 를 넣으면 nRD2PRE/nRBTP 에서 이미 고친 것과 **같은 종류의 speed-lock 오류**를 새로 심는다. 그래서 여기에는 **base 10.00 ns 만** 두고, `+1 tCK` 는 LPDDR5X.cpp 가 nRBTP 와 동일한 방식으로 **파생**한다: nCSPD = RU(10.0ns/tCK) + 1. | **PD 왕복은 단일 파라미터가 아니다**: tCMDPD(3 nCK) + tCSPD(10 ns + 1 tCK) + tCSH(3 ns) + tXP(max(7 ns, 3 nCK)). 우리는 tCSPD 와 tXP 만 모델링한다 — tCMDPD/tCSH 는 미모델.
+  {"nCS",      {  0.00f, 2}},         // [DS?] [DS-SKX] SK hynix H58G56CK8BX146 Rev 1.0 2024-03 (Jedec C 재수록) 8.7 T376-380 (informative) — ⚠ **2026-08-23 전면 개정 (A-9 / WEB-08). 이전 note 는 두 군데가 틀렸다.** (1) ''JEDEC 파라미터가 아니다'' 는 부정확 — 스펙이 **명시적으로 수식화**한다: LPDDR5X 스펙 8.7 (LPDDR5 판은 8.6) Rank to Rank Command Timing Constraints Table 376~380 이 서로 다른 rank 의 READ->READ 를 **BL/n_min + 1 + RU((tRPST+tRPRE-0.5*tWCK)/tCK)** 로 준다. 같은 rank 는 BL/n_min (= nCCD_S = 2 @4:1 BL16) 이므로 **증분 nCS = 1 + RU(...)** 다. 정확한 표현은 규범적 AC 파라미터는 아니지만 스펙이 수식화한 제약 이다 (Table 376 NOTE 6: for LPDDR5 users design and consideration only = informative). (2) tWCK2CK_rank2rank(0-650ps) 는 **파라미터 혼동**이다. Table 338 실측 확인: tWCK2CK_rank2rank = 0~100 ps (6400) / 0~**90 ps** (7500·8533) 이고, **650 ps 는 tWCK2DQO_rank2rank 의 Low Freq Mode max** 다. 별개 파라미터다. | **값 유도**: MR20 OP[1:0] 기본값이 01B: RDQS_t enabled(Table 105 축자 (default)) 이므로 tRPRE/tRPST 가 살아 있고, tRPST=2.5 nWCK (Figure 48/84 등) + tRPRE~2 nWCK -> (2.5+2-0.5)=4 nWCK, tCK=4 tWCK -> RU=1 -> **nCS = 2 CK**. 즉 floor 2 는 약간 과대 가 아니라 **스펙 수식과 일치**한다. ns=0.00 은 물리적으로 불가(최소 1 CK) 이므로 floor 가 실질 값이다. | **sweep 1~4 의 의미**: 1 = RDQS 완전 disable (MR20=00B -> NOTE 7 로 tRPRE=tRPST=0 -> RU(-0.125)=0 -> nCS=1) / 2 = 기본 / 3~4 = 2:1 비율·최대 프리·포스트앰블. ⚠ **NT-ODT ON 은 별개 영역**이다 — Table 358/380 이 지배해 총 제약 7~9 CK(BL16), 증분 5~7 로 뛴다. NT-ODT 기본값은 MR11 OP[3] disabled 이므로 baseline 에는 없다. NT-ODT / RDQS / MR10 프리·포스트앰블을 module.yaml 에 명시 config 로 노출할 것. | ⚠ **단위 예외**: 이 파라미터는 스펙 자체가 CK/tWCK 도메인으로 정의한다 (BL/n_min + RU(...) + ODTL 차) — 이 CSV 의 ns 로 보관 대전제의 예외다. | ⚠ LPDDR5 에 **tRTRS 는 존재하지 않는다** (스펙 전문 0 건). tRTRRD 는 rank 전환이 아니라 array READ <-> READ DQ Calibration 지연이므로 혼동하지 말 것. | 잔여 미확보: tRPRE/tRPST 의 **수치**는 스펙 7.4.2 가 **TBD** 다 (X-01). 그래서 라벨이 [DS] 가 아니라 [DS?] — 구조는 스펙, 수치는 도면 유도다.
+  {"nCSPD",    { 10.00f, 0}},         // [DS] [DS-SKX] SK hynix H58G56CK8BX146 Rev 1.0 2024-03 (Jedec C 재수록) T245 — tCSPD. ⚠ LPDDR5 판 표 번호/동일성은 미확인 (AUD-TM-05) — ⚠ **2026-08-23 개명 + 값 정정 (A-10 / WEB-09). 이전 이름 `nCKE` 는 존재하지 않는 핀의 이름이었다.** **LPDDR5/LPDDR5X 에는 CKE 핀도 tCKE 파라미터도 없다** — SK hynix LPDDR5X 스펙 619 쪽 전문과 [DS-A] Y52Q 양쪽에서 CKE 0 건 / tCKE 0 건 (직접 grep 확인). LPDDR4 에는 있었다. LPDDR5 는 **CS 가 power-down entry/exit 를 겸한다**. 대응 파라미터는 [DS-SKX] Table 245 (LPDDR5X 판) Power Down AC Timing 의 **tCSPD = Min 10.0 ns + 1 tCK**. ⚠ **LPDDR5 판 표 번호(T216)와 두 판의 동일성은 확인하지 못했다** (감사 AUD-TM-05) — 확보한 문서는 LPDDR5X 판뿐이고 그 문서의 T216 은 다른 표다. | **값**: 이전 7 ns 는 8533 **아날로그 최소 10.94 ns 의 64 %** (CK 양자화 후 12 CK = 11.25 ns) — PDE 직후 PDX 를 과대허용했다. 이전 note 의 우려(power-down 민첩성을 과대평가한다)가 맞았고 방향도 맞았다. | ⚠ **스키마 예외 — 가산형이다.** 스펙은 `10.0 ns + 1 tCK` 이고 이 CSV 는 `max(ns, nCK)` 다. 상수 10.94 를 넣으면 nRD2PRE/nRBTP 에서 이미 고친 것과 **같은 종류의 speed-lock 오류**를 새로 심는다. 그래서 여기에는 **base 10.00 ns 만** 두고, `+1 tCK` 는 LPDDR5X.cpp 가 nRBTP 와 동일한 방식으로 **파생**한다: nCSPD = RU(10.0ns/tCK) + 1. | **PD 왕복은 단일 파라미터가 아니다**: tCMDPD(3 nCK) + tCSPD(10 ns + 1 tCK) + tCSH(3 ns) + tXP(max(7 ns, 3 nCK)). 우리는 tCSPD 와 tXP 만 모델링한다 — tCMDPD/tCSH 는 미모델.
 };
 
 // --- RL/WL speed bin (CK 주파수 색인) — params/timing_speedbin.csv -------
@@ -240,8 +240,43 @@ inline static const std::vector<SpeedBin> speed_bins = {
 // ⚠ 이 postpone/pull-in 한도는 **1x 배수 한정**이다 (Table 239: 8x->1
 // 2.0x->4
 // MR4 배수 sweep 에서 이 한도를 고정으로 두면 저배수 구간이 틀린다 (A-14).
-// E-DVFSC 활성 시 별도 표: tRFCab 230/300/300/410/410
-// tPBR2PBR 100  -> P4 의 DVFSC 시나리오에서 사용
+// E-DVFSC 활성 시 별도 표 (Table 240 의 NOTE 5 행들
+// tRFCab 230/300/300/410/410 · tRFCpb 130/150/150/205/205 · tPBR2PBR 100
+// ⚠ **2026-08-23 누락 보완 (A-14)**: tRFM 행도 E-DVFSC 판이 **실재한다** —
+// tRFMab **230/300/300/410/410** · tRFMpb **170/190/190/260/260**.
+// 이 헤더가 그 두 행을 적지 않아 E-DVFSC 시나리오의 RFM 비용이 정상 표
+// 값(210/280/280/380/380 · 170/190/190/260/260)으로 계산될 수 있었다.
+// ★ Table 240 원문 직접 확인 (NOTE 5 = "Applied when Enhanced DVFSC is Enabled").
+// -> P4 의 DVFSC 시나리오에서 사용
+//
+// ★ **Table 240 의 제목이 범위를 규정한다** (2026-08-23 원문 확인):
+// "Table 240 — Refresh Requirement Parameters **for BG Mode or 16Bank Mode**"
+// 8B mode 는 **별 표(Table 241)** 다 (2~32 Gb 전 밀도 커버). 우리 모델은 BG/16B 만
+// 쓰므로(ERRATA E-2) 이 표가 맞지만
+//
+// ⚠⚠ **MR4 배수의 방향** (2026-08-23
+// 는 **간격(interval) 배수**다. Table 70 NOTE 1 축자:
+// "The refresh rate for each MR4-OP[4:0] setting applies to tREFI
+// **tREFW**. ... Other values require either a **longer (1.3x
+// at lower temperatures
+// temperatures. If OP[4:0] is from 01010B to 11111B
+// greater than 85 C."
+// 그런데 우리 파라미터 `refresh_rate_multiplier` 는 **rate 배수**다 (tREFI / mult).
+// **두 "2x" 는 정반대다.** 대응은 `우리 값 = 1/RM`:
+// MR4 8x -> 0.125 | 4x -> 0.25 | 2.0x -> 0.5 | **1x -> 1.0 (= 85 C)**
+// **0.7x -> 1.429 (85 C 직상 첫 계단)** | 0.5x -> 2.0 | 0.25x -> 4.0 | 0.125x -> 8.0
+// 골든 `lp5x_mr4_2x` (우리 값 2.0) 는 스펙 용어로 **MR4 0.5x** 다.
+// ⚠ **미모델은 1건이다** (2026-08-23 감사 AUD-TM-06 로 정정). 한때 두 건이라 적었는데
+// 첫째는 미모델이 아니었다: 배수가 tREFW 에도 적용되는 것은 맞지만
+// **tREFW 를 직접 소비하는 경로가 없다** — tREFW 는 `tREFI = tREFW / R` 의 정의로만
+// 존재하고 `R = 8192` 가 고정이므로 **tREFI 스케일이 곧 tREFW 스케일과 수학적으로
+// 동일**하다. 소비자가 없는 항을 "미모델" 로 등재하면 (i) 모델의 실제 노출을 과대
+// 보고하고 (ii) 아래 진짜 미모델의 중요도를 희석한다.
+// ⚠ **진짜 미모델**: 코드 `01101B`(0.25x) / `01111B`(0.125x)
+// 에서는 **AC derating 이 동반**된다 (tRCD/tRAS/tRPab/tRPpb +1.875 ns
+// Table 406) — core timing 을 밀지 않으므로 그 두 코드는 낙관적이다.
+// 방향은 `test_cross_derivation.py::family_mr4_direction` 이 관계식으로 고정한다
+// (변이 T1 의 검출력이 골든 1개뿐이었다 -> 독립 실패 6건으로 올렸다).
 // ---------------------------------------------------------------------------
 inline static const std::map<int, RefreshSpec> refresh_by_density = {
   //  density_Mb   tRFCab tRFCpb tPBR2PBR  tRFMab tRFMpb
@@ -253,7 +288,7 @@ inline static const std::map<int, RefreshSpec> refresh_by_density = {
   { 12288, { 280,  140,  90,  280,  190}},  // [DS] JESD209-5C T240 / DS-B — [REF] §2 와 일치
   { 16384, { 280,  140,  90,  280,  190}},  // [DS] JESD209-5C T240 / DS-C
   { 24576, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240
-  { 32768, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240 (via [DS-D2] SK hynix Jedec-C 재수록) — ⚠ **채널당 32 Gb** 행이다 — 이 행에 대응하는 출하 부품은 아직 없다. 한때 note 가 'monolithic 32Gb 는 Micron 2026-03-03 샘플 출하' 였는데 그 부품은 **32 Gb/package** 이고 채널당은 8 Gb 다 (org.csv:46 LPDDR5X_pkg_x64_4ch_1r_8Gb). 실물 대조: [DS-A] Y52Q 512M64 = 32 Gb/package -> Table 4 'Density per channel 8Gb' -> Table 5 tRFCab **210**. [DS-D] Y5BP 768M32 = 24 Gb/package -> die 12 Gb -> tRFCab **280**. 그 note 를 신뢰하면 refresh 비용을 380/210 = **1.81배** 과대계상한다 (A-11 / WEB-07). 채널 구성(x16 1ch vs x32 2ch)이 380 vs 280 을 가르는 것은 ERRATA E-5 가 이미 [EST] 로 남겼다
+  { 32768, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240 (via [DS-SKX] SK hynix H58G56CK8BX146 Rev 1.0 2024-03 (Jedec C 재수록)) — ⚠ **채널당 32 Gb** 행이다 — 이 행에 대응하는 출하 부품은 아직 없다. 한때 note 가 'monolithic 32Gb 는 Micron 2026-03-03 샘플 출하' 였는데 그 부품은 **32 Gb/package** 이고 채널당은 8 Gb 다 (org.csv:46 LPDDR5X_pkg_x64_4ch_1r_8Gb). 실물 대조: [DS-A] Y52Q 512M64 = 32 Gb/package -> Table 4 'Density per channel 8Gb' -> Table 5 tRFCab **210**. [DS-D] Y5BP 768M32 = 24 Gb/package -> die 12 Gb -> tRFCab **280**. 그 note 를 신뢰하면 refresh 비용을 380/210 = **1.81배** 과대계상한다 (A-11 / WEB-07). 채널 구성(x16 1ch vs x32 2ch)이 380 vs 280 을 가르는 것은 ERRATA E-5 가 이미 [EST] 로 남겼다
 };
 
 // --- 데이터율 x WCK:CK 조합 — params/timing_speedpoint.csv ---------------
@@ -517,4 +552,15 @@ inline static const std::map<std::pair<std::string, std::string>,
   {{"DSA_8Gb_WT", "VDDQ"}, "step"},
   {{"DSC_16Gb_AUT", "VDD1"}, "exp"},
   {{"DSC_16Gb_AUT", "VDD2H"}, "exp"},
+};
+
+// --- IDD6 basis 경계 — params/idd6_temp.csv `basis` 컬럼 --------------------
+// set_id -> {t_typ_hi_C, t_max_lo_C}.  데이터시트가 IDD6 를 두 basis 로 섞어 싣는다
+//   ([DS-A] T18/T21 Note 1: 25/45/65 C = typical(reference-only), 85 C = maximum).
+//   P4-15 의 max->typical 스케일을 typ 값에 적용하면 **이중 할인**이므로,
+//   로더는 T 에 따른 max-basis 비율 f 로 스케일을 가중한다 (감사 AUD-IT-03).
+//   t_typ_hi_C = -1 : typ 점이 없다 / t_max_lo_C = -1 : max 점이 없다(=basis 미확인)
+inline static const std::map<std::string, std::pair<int, int>> idd6_basis = {
+  {"DSA_8Gb_WT", {65, 85}},
+  {"DSC_16Gb_AUT", {-1, -1}},
 };
