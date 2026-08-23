@@ -47,30 +47,83 @@ namespace Ramulator {
 // `tREFIe <= RFMTH` 면 **RFM 자체가 불필요**하다 — refresh 주기 안에 RAAIMT 개의
 // ACT 를 물리적으로 넣을 수 없기 때문이다.
 //
-// ⚠⚠ **RFMTH 식에 banks_per_counter 가 빠져 있었다** (P5 교차검증 CRITICAL).
-// 카운터 1개가 bank 2개를 덮으므로(E-3) 충전율은 1/tRC 가 아니라 2/tRC 다 —
-// 두 bank 를 번갈아 activate 하면 tRC 하나에 카운터가 2 오를 수 있다.
+// 🔴🔴 **[ERRATA E-14
+// 삭제한 내용: *"RFMTH 식에 banks_per_counter 가 빠져 있었다 (P5 CRITICAL) …
+// RFMTH = RAAIMT x tRC / banks_per_counter … 우리 식에서는 다섯 die 가 전부 RFM 이
+// 필요하다 … 분기점 RAAIMT ~= 128 … 논문에서는 양쪽을 밴드로 보고할 것
+// (둘 다 기본 false = 종전 동작)"*.
+// **그 서술은 (i) 식이 틀렸고 (ii) 결론이 틀렸고 (iii) 기본값 서술이 코드와
+// 정면 충돌했다** (`raa_manager.cpp` 는 둘 다 `default_val(true)` 다).
 //
-// RFMTH = RAAIMT x tRC / banks_per_counter
+// 스펙 축자는 제수가 없다: `RFMTH = RAAIMT * tRC absolute min`.
+// 워크드 예제가 제수를 직접 반증한다 —
+// Table 319 (p.463) `RFMSB(OP[3:2])=00b` -> `RFMSBC` Default `00b`
+// = 1 카운터 / **2** bank : RFMTH **9600 ns** = `(160*60 ns)`
+// Table 320 (p.464) `RFMSB/RFMSBC = 01b/01b`
+// = 1 카운터 / **1** bank : RFMTH **9600 ns** — 동일
+// -> RFMTH 는 카운터 granularity 에 **불변**이다.
+// 그리고 tRC 는 speed-bin 반올림(60.97 ns)이 아니라 **absolute min 60 ns** 다.
 //
-// tRC = 61.0 ns (8533)
-// RAAIMT  40 -> 1.219 us -> RFM 필요
-// RAAIMT  48 -> 1.463 us -> RFM 필요
-// RAAIMT 112 -> 3.414 us -> **RFM 필요**   <- 보정 전에는 6.83 us 로 "불필요" 였다
+// ⚠ Table 320 의 regime 은 **아래 다섯 die 전부 도달 불가**다 — 전부
+// `MR27 OP[3:2] = 00b: Single Bank Mode not supported` 이고 Table 182 NOTE 1 이
+// `OP[3:2]=00B` 일 때 `OP[5:4]=01B` 설정을 금지한다. 즉 Table 320 은
+// **식의 형태에 대한 증거**이고 우리 부품의 동작점이 아니다.
+// -> 따라서 `banks_per_counter` 는 이 부품들에서 사실상 2 로 고정이다
+// (컨트롤러 선택이라는 E-12(9) 의 지적은 일반 명제로는 맞다).
 //
-// **다섯 die 가 전부 RFM 이 필요하다.** 한때 이 표가 "2022 세대는 RFM 불필요" 라고
-// 적었고 그것이 T3-4 의 헤드라인이었는데
-// 분기점은 RAAIMT ~= 128 이고 어떤 die 도 거기 미치지 않는다.
+// ⚠ "스펙 예제가 2/tRC 충전율 논거를 반증한다" 고 쓰면 **과잉주장**이다.
+// 반증되는 것은 RFMTH **식에 제수가 들어간다**는 것뿐이다. 물리 논거는 여전히
+// 참이다 — LPDDR5X `tRRD = max(3.75 ns
+// Table 381 의 5.00 ns 로 다르다) << `tRC = 60 ns` 이므로 pair 내 두 bank 는
+// 각각 독립적으로 tRC 당 1 ACT 를 낼 수 있다. 스펙은 RFMTH 를 **per-bank 물리
+// 상한**으로 정의하고 회계 granularity 를 보정하지 **않기로 한** 것이다.
+//
+// 정정된 실측 (`lp5x_raa`
+// die (RAAIMT)  RFMTH      gate     n_RFMab  억제      cycles
+// Y5BP  (40)    2.400 us   필요        206      0      429
+// Y52N  (40)    2.400 us   필요        206      0      429
+// Y52Q  (48)    2.880 us   필요        206      0      429
+// Y4BM (112)    6.720 us   **면제**      0   55
+// Y42M (112)    6.720 us   **면제**      0   55
+// 반사실(`honor_rfmth_exemption: false`)과 대조하면 면제가
+// **실행시간 2.98 % (376
+//
+// 분기점: `RAAIMT >= 3.90625/0.060 = 65.104` (**65.1 로 반올림하지 말 것** —
+// 반올림값은 RM 상한을 느슨하게 만든다). RAAIMT 은 8 의 배수이므로
+// 실질 **64 필수 / 72 면제**.
+// 온도 축: `tREFIe = 3.906 us x RM` (RM = MR4 **interval** 배수) 이므로
+// 면제 조건은 `RM <= RAAIMT / 65.104`.
+// ⚠ 방향 주의 — **뜨거우면 면제가 쉬워진다** (tREFIe 가 짧아지므로).
+// RFM 이 가장 아픈 곳은 **차가운 쪽**(`1.7x`~`8x`)이다.
+//
+// ⚠ `tRC absolute min = 60 ns` 는 **하한**이며 "속도 무관" 이 아니다:
+// - 저주파: Table 396 의 CK 열에 67 MHz 가 있고 그 지점 `3nCK = 44.8 ns > 42`
+// -> `tRC min = 74.6 ns`. **`max()` 형태를 유지하는 이유가 이것이다.**
+// - 온도 디레이트: Table 406 (p.536) `tRC Min tRC + 3.75 ns` -> 63.75 ns
+// (85~105 C
+// - Enhanced DVFSC: Table 404 (p.535) `tRPpb Min max(20ns
+// 셋 다 RFMTH 를 **키우므로** 면제가 쉬워지고 60 ns 기준이 **보수적**이다.
+//
+// ⚠ 파라미터 기본값: `rfmth_spec_formula` / `honor_rfmth_exemption` 은
+// **둘 다 기본 `true` = 스펙 동작**이다. `false` 는 종전(틀린) 결과 재현 ·
+// 변이시험 · 민감도 대조용이다. 반대쪽 끝점은
+// `validation/configs/lp5x_raa_counterfactual.yaml` 이 담당한다.
 //
 // ⚠⚠ **2026-08-23 (교차검증 A-6 / WEB-13) — 이 게이트의 근거 등급을 낮춘다.**
 // 세 가지를 정직하게 적는다:
-// (1) **`/ banks_per_counter` 를 적는 공개 출처가 없다.** 확인된 원 출처는
-// Micron 특허 US2020/0043545 (`RFMTH = RAAIMT x tRC`) 와 공개 노트
-// (`RFMTH = RAAIMT x tRC absolute min`) 이며 **둘 다 제수가 없다.**
+// (1) **`/ banks_per_counter` 를 적는 출처가 없다 — 이제 스펙 원문으로 확정됐다.**
+// ★ [DS-SKX] §7.7.5.1 축자: **"RFMTH = RAAIMT * tRC absolute min"** —
+// 제수가 없다 (2026-08-23
+// "Maximum interval between two REFab without RFM requirement is defined with
+// following formula 'tREFIe <= RFMTH'" — 우리 서술과 일치한다.
+// 앞서 확인한 P2/P3 출처(Micron 특허 US2020/0043545
 // 물리 논거(카운터 1개가 bank 2개를 덮으므로 충전율이 2/tRC)는 타당하지만
-// **우리 유도**다. -> 라벨을 `[DS]` 가 아니라 **`[DERIVED]`** 로 읽어야 하고
-// "CRITICAL 정정" 이라는 단정적 표현은 과하다. 민감도 축으로 둘 것
-// (제수 1 vs 2 -> RFMTH 가 2배 갈리고 112 die 의 판정이 뒤집힌다).
+// **우리 유도**다.
+// 🔴 **[E-14
+// 민감도 축" 에서 멈췄는데
+// (Table 319/320 이 두 granularity 양쪽에서 RFMTH 9600 ns). -> **강등이 아니라
+// 폐기**다. 제수를 제거하고 `tRC` 도 abs min 으로 정정했다. `false` 경로는
+// 민감도가 아니라 **종전(틀린) 결과 재현용**으로만 남긴다.
 // (2) **`RFMTH` 는 JESD79-5(DDR5) 원문에 단 한 번도 등장하지 않는다** (grep 0 건).
 // LPDDR5 전용 용어이고 그 원문은 유료라 **이 게이트의 P1 근거는 없다**
 // (P2 특허 + P3 공개 노트뿐). 논문 헤드라인 논거로 쓰지 말 것.
@@ -88,19 +141,32 @@ namespace Ramulator {
 // bankgroup 에 치우친 워크로드에서 RFM 빈도가 달라진다.
 // -> 짝 구성은 sweep 축이어야 한다. 현재는 인접 묶음 고정 [EST].
 //
-// ⚠ **2022 세대 die 의 `banks_per_counter` / `counters_per_rank` 는 [EST] 다**
+// ⚠ **112 계열 die 의 `banks_per_counter` / `counters_per_rank` 는 [EST] 다**
 // (2026-08-23
+// 현행이었고 Y5BP Rev A(40) 는 2023-07 에 이미 있었다 (E-14 (5)).
+// Y4BM(Rev D 2022-08) 과 Y42M(**Rev F 2024-05**; 종전 `Rev B 2022-11` 은 Rev B=04/2022 와
+// Rev D=11/2022 를 합성한 라벨이었다) 의 MR57 에는
 // **OP[5:4] 필드가 아예 인쇄되어 있지 않다.** 그 두 행의 `2` / `8` 은 2025 세대에서
 // **역상속한 추정**이며
 // 확인되지 않는다. 2025 세대(Y52Q/Y5BP)는 축자 확인됨:
 // `OP[5:4] = 00b: One RAA counter per two banks (1 of 8)`.
 //
-// ⚠ **RAA counter 는 전 밀도 공통으로 2 bank 당 1개이고 lock 되어 있다** (E-3 부수 정정).
+// ⚠ **RAA counter 는 전 밀도 공통으로 2 bank 당 1개다** (E-3 부수 정정).
+// ⚠ "lock" 은 부정확하다 — `MR57 OP[5:4] RFMSBC` 는 **Write-only(컨트롤러 선택)** 이고
+// read-only `OP[3:2] RFMSB` 가 상한만 정한다 (E-12(9)). **그러나 이 표의 다섯 die 는
+// 전부 `RFMSB = 00b`(Single Bank Mode 미지원)** 이므로 Table 182 NOTE 1 에 의해
+// `RFMSBC = 01b` 설정이 불법이고 → **이 부품들에서는 사실상 2 로 고정**이다.
+// ⚠ 그리고 이 값은 **RFMTH 에 영향을 주지 않는다** (E-14).
 // [REF] 는 8 Gb 만 "2 bank 당 1개" 로 적고 12/16 Gb 는 "미명시" 라 했으나
 // MR57 OP[5:4]=00b 가 기본값이고 OP[3:2]=00b 라 1-of-16 설정이 금지된다.
 // -> counters_per_rank = 16 bank / 2 = 8
 //
 // `RAADEC_mult` = RAADEC / RAAIMT.
+// ★ **스펙 규범으로 확정** (2026-08-23
+// "The decrease in RAA count for an RFM command is determined by the RAAIMT multiplier
+// value **RAADEC**
+// 그리고 REF 는 **RAAIMT 만큼** 감산한다 (E-12 (1)) — 우리 구현
+// (`dec = is_rfm ? m_RAADEC : m_RAAIMT`) 이 이미 맞았다.
 // ⚠ **2026-08-23 정정 (교차검증 A-7 / WEB-12).** 초판은 *"[REF] 는 2 로 적는다.
 // **JEDEC 통상은 1** 이므로 P5-09 에서 양안 sweep 한다"* 였다. 그 "통상 1" 은
 // **DDR5 의 사실**이고 (JESD79-5 는 RFM 의 RAA 감산을 RAAIMT 고정으로 둔다)
@@ -132,7 +198,7 @@ inline const std::map<std::string, RfmSpec> rfm_presets = {
   {"Y5BP", {  40, 4, 2, 8, 2,  12288, true, "Rev G 2025-05"}},
   {"Y52N", {  40, 4, 2, 8, 2,  16384, true, "Rev G 2025-05"}},
   {"Y4BM", { 112, 4, 2, 8, 2,  12288, false, "Rev D 2022-08"}},
-  {"Y42M", { 112, 4, 2, 8, 2,  16384, true, "Rev B 2022-11"}},
+  {"Y42M", { 112, 4, 2, 8, 2,  16384, true, "Rev F 2024-05"}},
 };
 
 }  // namespace Ramulator

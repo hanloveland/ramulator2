@@ -1792,11 +1792,26 @@ class LPDDR5X : public IDRAM, public Implementation {
             get_name(), m_die_arrangement);
       }
       if (m_dies_per_rank > 1 && m_die_arrangement == "byte_slice") {
+        // [ERRATA E-15] 이 경고문은 한때 "no x8-slice IDD table is published" 라고
+        //   **전칭으로 단언**했다. 그것이 거짓이다 — Y5BP Rev G (Table 11/12) ·
+        //   Y4BM Rev D · Y52N Rev G (Table 12~14) 가 x8 컬럼을 준다. 참인 것은
+        //   "이 preset(Y52Q 8 Gb)에는 없다" 뿐이었고, 그 전칭 단언이 **가진 데이터를
+        //   못 쓰게 막았다.** 실측은 access 도 x1 이 아니라고 말한다.
         m_logger->warn(
             "{}: dies_per_rank = {} with die_arrangement = byte_slice. Background and refresh "
-            "energy scale x{}, but access energy (IDD0/IDD4R/IDD4W) does NOT - the x16 IDD "
-            "table already covers the full bus that the {} x8 slices share. This split is [EST]: "
-            "no x8-slice IDD table is published, so per-die core-vs-IO attribution is inferred. "
+            "energy scale x{}, but access energy (IDD0/IDD4R/IDD4W) is currently NOT scaled - "
+            "the model treats the x16 IDD table as already covering the full bus that the {} "
+            "x8 slices share. ** THAT SPLIT IS WRONG (ERRATA E-15) ** and is kept only until "
+            "R-02 lands: three datasheets DO publish x8 IDD columns (Micron Y5BP Rev G "
+            "Table 11/12, Y4BM Rev D, Y52N Rev G Table 12-14) and they show 2 x x8 draws MORE "
+            "than 1 x x16 on every rail except VDDQ read: IDD4R2H x1.244-1.349, IDD4W2H "
+            "x1.286-1.439, IDD4R1/4W1 x1.600-1.909, IDD4RQ x1.000-1.008 (per-pin). Under "
+            "E-DVFSC the width-dependent rail MOVES from VDD2H to VDD2L (IDD4R-DVFSC2L "
+            "x1.217-1.229 while IDD4R-DVFSC2H goes width-independent at x1.879-1.905). So the "
+            "current x1 UNDERSTATES byte-slice access power by roughly 25-44 % on VDD2H and "
+            "60-91 % on VDD1. Note the die used here matters: Y52Q (8 Gb) publishes no x8 "
+            "split, so for THIS preset the numbers above are transplanted from another die - "
+            "label any byte_slice access-power figure [EST] and cite E-15. "
             "Set org.die_arrangement explicitly to record a different reading.",
             get_name(), m_dies_per_rank, m_dies_per_rank, m_dies_per_rank);
       }

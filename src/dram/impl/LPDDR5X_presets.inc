@@ -236,10 +236,19 @@ inline static const std::vector<SpeedBin> speed_bins = {
 // tREFI **3.906 us** (스펙 인쇄값) — CSV 의 3906.25 는 32 ms/8192 파생값이다.
 // "스펙에 3906.25 라고 적혀 있다" 고 쓰지 말 것 (A-15). tREFIpb 488 ns
 // (= tREFI/8
-// postpone 최대 8 / pull-in 최대 8 / REFab 간 최대 9 x tREFI
-// ⚠ 이 postpone/pull-in 한도는 **1x 배수 한정**이다 (Table 239: 8x->1
-// 2.0x->4
-// MR4 배수 sweep 에서 이 한도를 고정으로 두면 저배수 구간이 틀린다 (A-14).
+// ⚠⚠ **2026-08-23 정정 (ERRATA E-12 (5)
+// "postpone 최대 8 / pull-in 최대 8" 이라 적었다 — **둘을 따로 세는 것이 아니다.**
+// 원문 컬럼 제목이 **"Max. No. of pulled-in *or* postponed REFab"** 이다.
+// **하나의 합산 한도**이고 배수마다 다르다:
+// 8x/6x -> 1 · 4x/3.3x -> 2 · 2.5x -> 3 · 2.0x -> 4 · 1.7x -> 5 · 1.3x -> 6
+// 1x 및 그 이하(0.7x/0.5x/0.25x/0.125x) -> **8**
+// REFab 간 최대 간격 = (한도+1) x **tREFIe** (tREFI 가 아니다 — tREFIe = tREFI x RM):
+// 1x 에서 **9 x tREFIe**
+// **Max Number of REFab in a 'burst' = 16** (전 배수 공통) — 우리 문서에 없던 항목.
+// 'burst' 구간 정의: 8x~1x 는 `2 x tREFI`
+// ★ **Per-bank Refresh = 1/8 of REFab** (전 배수 공통) — 이것이 `tREFIpb = tREFI/8` 과
+// **bank 쌍**(16 bank / 8 = 2)의 **규범 근거**다. 그동안 [REF] 해석과 488 ns 역산으로만
+// 뒷받침됐다 (P5-11 / B-1 에서 크게 고생한 지점). ERRATA E-12 (6).
 // E-DVFSC 활성 시 별도 표 (Table 240 의 NOTE 5 행들
 // tRFCab 230/300/300/410/410 · tRFCpb 130/150/150/205/205 · tPBR2PBR 100
 // ⚠ **2026-08-23 누락 보완 (A-14)**: tRFM 행도 E-DVFSC 판이 **실재한다** —

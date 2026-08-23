@@ -61,19 +61,79 @@ namespace Ramulator {
  *
  * 실제 논거는 이것이다:
  *
- *     RFMTH = RAAIMT x tRC(abs min) / banks_per_counter
+ *     RFMTH = RAAIMT x tRC(absolute min)          <- **제수 없음**
  *     tREFIe <= RFMTH  ->  **RFM 자체가 불필요**
  *
  * refresh 주기 안에 RAAIMT 개의 ACT 를 물리적으로 넣을 수 없기 때문이다.
- * ⚠⚠ **`/ banks_per_counter` 를 빼뜨리면 임계가 2배가 되어 판정이 뒤집힌다**
- *   (P5 교차검증 CRITICAL). RAA 카운터 하나가 bank 2 개를 덮으므로 그 bank 들의 tRC 는
- *   **병렬로** 흐른다. 2022 세대(RAAIMT 112): 잘못된 식 6.829 us > tREFI 3.907 us 로
- *   "불필요", 올바른 식 **3.414 us < 3.907 us** 로 **필요**.
- *   이 헤더는 정정 전 식을 계속 적고 있었다 (교차검증 NUM-07/NUM-12).
- * ⚠ 그래서 분기점도 다시 계산해야 한다: 위 식으로 RAAIMT ~= 130 (tRC 60 ns,
- *   tREFI 3.906 us, banks_per_counter 2). **실측 5 die 는 전부 그 아래이므로
- *   전부 "RFM 필요" 다** — 원문이 말한 "off <-> on 의 질적 차이" 는 관측되지 않는다
- *   (results/T3-4_rfm_gate.md §2). 이 플러그인은 그 판정을 `raa_rfmth_us` 로 낸다.
+ *
+ * ## 🔴 [ERRATA E-14] 이 헤더는 두 번 틀렸다 — 둘 다 정정했다
+ *
+ * **(1) `/ banks_per_counter` 제수는 없다.** 종전 헤더는 "빼뜨리면 판정이 뒤집힌다"
+ *   고 경고했지만, **스펙의 워크드 예제가 그 제수를 직접 반증한다**:
+ *     Table 319 (`RFMSB(OP[3:2]) = 00b` = Single-bank 모드 미지원 -> `RFMSBC(OP[5:4])`
+ *       는 Default `00b` = 1 카운터 / **2** bank, 우리 구성): RFMTH = 9600 ns,
+ *       원문이 `(160*60 ns)` 라고 괄호로 명시 -> 제수 없음.
+ *       ⚠ 초판 주석은 이것을 "RFMSB = 00b = 1 카운터/2 bank" 로 적었는데 **두 필드를
+ *         겹쳐 읽은 것**이다. Table 319 에는 RFMSBC 열이 아예 없다.
+ *     Table 320 (`RFMSB/RFMSBC = 01b/01b` = 1 카운터 / **1** bank): RFMTH = **9600 ns**.
+ *       ⚠ 이 regime 은 `rfm.csv` 의 다섯 die **전부 도달 불가**다 — 전부
+ *         `MR27 OP[3:2] = 00b: Single Bank Mode not supported` 이고 Table 182 NOTE 1 이
+ *         `OP[3:2]=00B` 일 때 `OP[5:4]=01B` 를 금지한다. 즉 **식의 형태에 대한 증거**다.
+ *   -> **RFMTH 는 카운터 granularity 에 불변이다.**
+ *   ⚠⚠ **범위 주의 — 과잉주장 금지.** 반증되는 것은 RFMTH **식에 제수가 들어간다**는
+ *     것뿐이다. 물리 논거("2-bank 카운터의 충전율 상한이 2/tRC")는 **여전히 참이다** —
+ *     LPDDR5X `tRRD = max(3.75 ns, 2nCK)` (Table 396 p.532; LPDDR5 는 Table 381 의
+ *     5.00 ns 로 다르다) << `tRC = 60 ns` 이므로 pair 내 두 bank 는 각각 독립적으로
+ *     tRC 당 1 ACT 를 낼 수 있다. 스펙은 RFMTH 를 **per-bank 물리 상한**으로 정의하고
+ *     회계 granularity 를 **보정하지 않기로 한** 것이다. 남는 한계: 회계가 coarse 할 때
+ *     스펙의 면제는 회계 관점에서 보수적이 아니다 — 그것은 스펙의 선택이다.
+ *
+ * **(2) `tRC` 는 speed-bin 반올림값이 아니라 `absolute min` 이다.** 스펙 축자가
+ *   "tRC **absolute min**" 이고, Table 319 가 `160*60 ns` 로 **60 ns 고정**을 쓴다.
+ *   `tRAS min = max(42 ns, 3 nCK)`, `tRPpb min = max(18 ns, 2 nCK)` 이고 우리 세 speed
+ *   bin 에서 ns 항이 지배하므로 **tRC abs min = 60 ns** 다.
+ *   ⚠⚠ **"속도 무관" 이 아니라 하한이다** (2026-08-24 정정). 세 경우에 올라간다:
+ *     저주파  : Table 396 (p.532) CK 열에 67 MHz -> 3nCK = 44.8 > 42 -> **74.6 ns**
+ *     온도    : Table 406 (p.536) `tRC Min = tRC + 3.75 ns` (85~105 C, MR4 01101/01111)
+ *               -> **63.75 ns**
+ *     E-DVFSC : Table 404 (p.535) `tRPpb Min = max(20 ns, 2nCK)` (<=3200) -> **62 ns**
+ *   셋 다 RFMTH 를 **키우므로** 면제가 쉬워지고 60 ns 기준은 **보수적**이다.
+ *   -> 그래서 아래 구현은 상수 60 이 아니라 `max(...)` 형태를 유지한다.
+ *   종전 구현은 `(nRAS + nRPpb) x tCK` 를 써서 60.23 / 60.50 / 60.47 ns
+ *   (7500 / 8533 / 9600) 로 **속도에 따라 변했다** — 종류가 틀린 오류다.
+ *
+ * ## 결론이 바뀐다 (RFMTH = RAAIMT x 60 ns, tREFIe(1x) = 3.906 us)
+ *
+ *   Y5BP 40 -> 2.40 us  | Y52N 40 -> 2.40 us | Y52Q 48 -> 2.88 us  => RFM **필요**
+ *   Y4BM 112 -> 6.72 us | Y42M 112 -> 6.72 us                      => **면제**
+ *
+ * -> E-3 의 "실측 5 die 전부 RFM 필요" 는 **틀렸다**. 정정된 서술:
+ *    **`Y4BM/Y42M` 계열(RAAIMT 112)은 1x 에서 RFMTH 면제를 받는다. `Y5BP/Y52N/Y52Q`
+ *    계열은 RAAIMT 가 40~48 로 2.3~2.8x 낮아 RFMTH 가 tREFI 아래로 내려가 RFM 이
+ *    실제로 발행된다.**
+ *    ⚠ **"달력 세대" 로 쓰지 말 것** — Y42M Rev F(112) 는 2024-05 까지 현행이었고
+ *      Y5BP Rev A(40) 는 2023-07 에 이미 있었다. 시기가 겹친다. 다만 MPN 이 겹쳐
+ *      (Y42M ∩ Y52N = MT62F1G32D2 / 2G32D4 / 4G32D8) **같은 품번·같은 밀도에서
+ *      RAAIMT 가 112 -> 40** 으로 내려간 것은 확인된다 -> "die 계열" 로 쓸 것.
+ *    ⚠ **"RFM 은 원래 필요한 것이 아니었다" 고 쓰지 말 것.** 다섯 die 전부
+ *      `MR27 OP[0] = 1b: RFM is required` 다. 바뀌는 것은 **주어진 refresh rate 에서
+ *      RFMTH 면제가 적용되는지**뿐이다.
+ *
+ * 온도 축까지 넣으면 닫힌 식이 나온다. `tREFIe = 3.906 us x RM` (RM = MR4 **interval**
+ * 배수 — E-7(3b)) 이므로 면제 조건은
+ *
+ *     RM <= RAAIMT / 65.104        (= 3.90625 / 0.060; **65.1 로 반올림 금지**)
+ *
+ *   RAAIMT  40 -> RM <= 0.614 : `0.5x` 이하 (85 C 초과) 에서만 면제
+ *   RAAIMT  48 -> RM <= 0.737 : `0.7x`, `0.5x`
+ *   RAAIMT 112 -> RM <= 1.720 : `1x` `1.3x` `1.7x` — 정상 범위 대부분
+ *
+ * ⚠ `112 / 1.7x` 는 `1.7 x 3.90625 = 6.6406 <= 6.720` 으로 여유
+ *   **1.19 % (RFMTH 분모) / 1.20 % (tREFIe 분모)** 뿐이다.
+ * ⚠ 방향 주의: **뜨거우면 면제가 쉬워진다** (tREFIe 가 짧아지므로). RFM 이 가장 아픈
+ *   곳은 **차가운 쪽**(`1.7x`~`8x`) 이다 — 직관과 반대다.
+ *
+ * 이 플러그인은 그 판정을 `raa_rfmth_us` / `raa_rfm_required_by_gate` 로 낸다.
  *
  * ## ⚠ hard block 의 한계 (정직하게)
  *
@@ -99,6 +159,10 @@ class RAAManager : public IControllerPlugin, public Implementation {
     int m_num_ranks = -1, m_banks_per_rank = -1;
 
     int m_RAAIMT = -1, m_RAAMMT = -1, m_RAADEC = -1;
+    bool m_honor_rfmth = false;         // [E-12 (10)] RFMTH 면제 강제 여부
+    bool m_rfmth_spec_formula = false;  // [E-12 (7)] 제수 없는 스펙 식을 쓸지
+    int  s_rfm_suppressed_by_gate = 0;  // 면제로 억제한 발행 횟수 (은폐 금지)
+    int  s_rfmth_divisor = 0;           // [E-12 (7)] 실제로 쓴 제수 (1 = 스펙 식)
     int m_banks_per_counter = 2, m_counters_per_rank = 8;
     std::string m_die;
     bool m_per_bank_rfm = false;
@@ -190,6 +254,38 @@ class RAAManager : public IControllerPlugin, public Implementation {
       /** [P5-07] RAAMMT 에서 ACT 를 **실제로** 막는다. JEDEC 요구사항이므로 기본 켬.
        *  끄면 이전 동작(초과를 세기만 함)으로 돌아간다 — 그 대조가 P5-07 의 측정이다. */
       m_hard_block = param<bool>("hard_block").default_val(true);
+      /* [ERRATA E-12 (10) / E-14] RFMTH 면제를 준수할지. **기본 true = 규범 준수.**
+       *   스펙은 이 면제를 **절대**로 규정한다 ([DS-SKX] 7.7.5.1 축자):
+       *     "Operation at the tREFIe indicated by RFMTH, or operation at any higher
+       *      refresh rate (i.e. shorter tREFIe) is **exempt from RFM requirements
+       *      regardless of any RAA count value**."
+       *   즉 `tREFIe <= RFMTH` 면 RAA 가 RAAMMT 에 닿아도 RFM 요구가 없다.
+       *   ⚠ 우리는 그 게이트를 stat/경고로만 노출하고 **계속 발행**해 왔다 —
+       *     "RFM 이 얼마나 비싼가" 를 재려는 의도된 선택이었고 경고문에 적어 두었지만,
+       *     **규범 준수 모드가 없었다.** 이 파라미터가 그것을 메운다.
+       *   ⚠ [E-14] 한때 기본값을 **false** 로 두었다. 이유는 "true 로 하면 2022 세대
+       *     골든의 RFM 이 0 이 되어 T3-4 의 RFM 비용 측정이 사라진다" 였다. 그것은
+       *     **결과를 보고 규범 준수를 끈 것**이다 — 순서가 거꾸로였다. 스펙이 "regardless
+       *     of any RAA count value" 라고 절대적으로 규정하므로 **기본은 준수**다.
+       *     RFM 비용 측정은 `honor_rfmth_exemption: false` 를 명시한 **반사실 config**
+       *     로 계속 낸다 (그쪽이 라벨을 달아야 하는 쪽이다). */
+      m_honor_rfmth = param<bool>("honor_rfmth_exemption").default_val(true);
+      /* [ERRATA E-12 (7) -> **E-14**] RFMTH 를 스펙 식으로 계산할지.
+       *   **기본 true = 스펙 식.** false 는 "종전(틀린) 제수" 재현용이다.
+       *
+       *   스펙 축자: `RFMTH = RAAIMT * tRC absolute min` — **제수가 없다.**
+       *   E-12(7) 은 `/ banks_per_counter` 를 "방어 가능한 우리 유도" 로 남겨 두고
+       *   기본값을 false(제수 적용)로 했다. **그 판단이 틀렸다** — Table 320 이
+       *   `RFMSB/RFMSBC = 01b/01b`(1 카운터/1 bank) 에서도 RFMTH 를 **똑같이 9600 ns**
+       *   로 주므로, RFMTH 는 **카운터 granularity 에 불변**이고 우리 물리 논거
+       *   ("카운터가 bank 2 개를 덮으니 충전율 2/tRC")는 스펙 예제가 직접 반증한다.
+       *
+       *   그러므로 이것은 "밴드로 보고할 두 해석" 이 아니라 **맞는 식 하나와 틀린 식
+       *   하나**다. false 는 종전 결과 재현 · 변이시험 · 민감도 대조용으로만 남긴다.
+       *   ⚠ false 로 두면 `rfm.csv` 의 어떤 die 도 면제되지 않아
+       *     `honor_rfmth_exemption` 이 **구조적으로 도달 불가**해진다 — 이 저장소가
+       *     반복해 겪은 "켤 수는 있지만 아무 일도 안 일어나는 축" 이다. */
+      m_rfmth_spec_formula = param<bool>("rfmth_spec_formula").default_val(true);
     };
 
     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
@@ -272,6 +368,17 @@ class RAAManager : public IControllerPlugin, public Implementation {
       register_stat(m_trigger).name("raa_trigger_threshold");
       register_stat(s_dec_applied).name("raa_decrement_applied");
       register_stat(s_rfm_required_by_gate).name("raa_rfm_required_by_gate");
+      // [E-12 (10)] 면제로 억제한 **트리거 도달 횟수**. ⚠ "억제된 RFM 개수" 가 아니다 —
+      //   RFM 을 내지 않으므로 `m_pending` 이 서지 않고, 트리거를 넘은 **모든 ACT** 가
+      //   이 카운터를 올린다. 실측: Y4BM + 스펙 식에서 RFM 46 -> 0 이 되면서 억제
+      //   55,473 이 나온다 (= 면제 없으면 RFM 을 요구했을 ACT 이벤트 수).
+      //   그래서 이 값은 "면제된 RFM 압력의 크기" 로 읽어야 하고 RFM 수와 비교하지 말 것.
+      //   ⚠ `honor_rfmth_exemption` 이 꺼져 있으면 0 이다 — 0 이 "면제가 안 걸렸다" 를
+      //   뜻하지 않는다. `raa_rfm_required_by_gate` 와 파라미터를 함께 볼 것.
+      register_stat(s_rfm_suppressed_by_gate).name("raa_rfm_suppressed_by_gate");
+      // [E-12 (7)] RFMTH 에 실제로 쓴 제수. **1 이면 스펙 식**, 2 면 우리 유도다.
+      //   이 값이 결과 파일에 없으면 어느 식으로 얻은 RFM 수치인지 알 수 없다.
+      register_stat(s_rfmth_divisor).name("raa_rfmth_divisor");
       register_stat(s_rfmth_us).name("raa_rfmth_us");
     };
 
@@ -286,8 +393,28 @@ class RAAManager : public IControllerPlugin, public Implementation {
       if (!request_found) return;
 
       // --- REF 도 RAA 를 감산한다 (CRITICAL #2) ---
-      //   JEDEC RAA 는 ACT 로 누적되고 **REF 와 RFM 양쪽에서** 감산된다.
-      //   REF 가 그 row 집합을 새로 고치면 교란 누적이 그만큼 해소되기 때문이다.
+      //   ★★ **2026-08-23: 이것이 규범 조항으로 확인됐다** (ERRATA E-12 (1)).
+      //     이 줄은 원래 "JEDEC RAA 는 REF 와 RFM 양쪽에서 감산될 것" 이라는 **추론**으로
+      //     들어갔다 (P5 교차검증 CRITICAL #2). [DS-SKX] SK hynix H58G56CK8BX146
+      //     Rev 1.0 2024-03 (Jedec C 재수록) §7.7.5.1 축자:
+      //       "Issuing a REF command allows the RAA counter to be decremented by
+      //        **RAAIMT** for the bank or banks being refreshed. ... This would nominally
+      //        occur once every tREFIe. Issuing a **REFab** command allows the RAA count
+      //        in **all banks** to be decremented. Issuing a **REFpb** command with a bank
+      //        address allows the RAA count **only with that bank address** to be
+      //        decremented."
+      //     그리고 RFM 쪽: "decremented by **RAAIMT * RAADEC**".
+      //     -> 아래 `dec = is_rfm ? m_RAADEC : m_RAAIMT` 와 감산 범위(ab=전 bank /
+      //        pb=지정 bank)가 **정확히 규범과 일치한다.** 추론이 맞았다.
+      //   ⚠ 0 클램프도 규범이다: "can only be decremented to a minimum RAA value of 0.
+      //     No negative RAA value, or **'pull-in' of RFM commands, is allowed**."
+      //     -> `std::max(0, ...)` 가 맞고, **RFM pull-in 을 넣으면 규범 위반**이다.
+      //     ⚠⚠ REF pull-in 은 별개이며 Table 239 가 허용한다 (합산 한도, 1x 에서 8).
+      //        P5-10 의 "pull-in 미구현" 은 그쪽이므로 여전히 실재하는 공백이다.
+      //   ⚠ self-refresh 진입/이탈로는 **감산하지 않는다** (E-12 (8)) —
+      //     "No decrement ... for entering/exiting Self Refresh." SR 이 착지하면 지킬 것.
+      //   원래의 물리적 설명도 유효하다: REF 가 그 row 집합을 새로 고치면 교란 누적이
+      //   그만큼 해소된다.
       //   REF 감산이 없으면 RAA 가 refresh 창을 넘어 무한 누적되고, RFM 이
       //   실제보다 훨씬 자주 발행된다.
       //   ⚠ **감산은 커맨드가 실제로 발행되는 이 지점 한 곳에서만** 한다.
@@ -387,6 +514,16 @@ class RAAManager : public IControllerPlugin, public Implementation {
       //   옮겼으므로 큐에 들어간 RFM 이 아직 안 나갔으면 카운터가 계속 높다 —
       //   플래그가 없으면 매 ACT 마다 RFM 을 중복 발행한다.
       if (raa < m_trigger || m_pending[idx]) return;
+
+      // [ERRATA E-12 (10)] RFMTH 면제 — 켜져 있으면 **RAA 값과 무관하게** 발행하지 않는다.
+      //   ⚠ 이 지점이어야 한다: `m_trigger` 를 통과한 뒤여야 "면제 때문에 안 냈다" 를
+      //     셀 수 있다. 앞에서 return 하면 억제 횟수가 트리거 미달과 섞인다.
+      //   ⚠ hard block 은 **그대로 둔다** — RAAMMT 에서 ACT 를 막는 것은 별개 규범이고
+      //     (E-12 (4)) 면제 대상이 아니다. 면제되는 것은 **RFM 발행 요구**뿐이다.
+      if (m_honor_rfmth && !s_rfm_required_by_gate) {
+        s_rfm_suppressed_by_gate++;
+        return;
+      }
 
       // RFM 을 우선순위로 넣는다. 다음 사이클부터 이 bank 의 ACT 가 밀린다.
       //
@@ -542,39 +679,67 @@ class RAAManager : public IControllerPlugin, public Implementation {
 
       // --- RFMTH 게이트 (E-3). T3-4 의 실제 내용이다. ---
       const double tCK_ns = m_dram->m_timing_vals("tCK_ps") / 1000.0;
-      const double tRC_ns = (m_dram->m_timing_vals("nRAS")
-                           + m_dram->m_timing_vals("nRPpb")) * tCK_ns;
-      // ⚠ **카운터 1개가 bank 를 여러 개 덮는다** (LPDDR5X 는 2개, MR57 lock — E-3).
-      //   그러면 그 카운터의 충전율은 1/tRC 가 아니라 banks_per_counter/tRC 다 —
-      //   두 bank 를 번갈아 activate 하면 tRC 하나에 2 증가할 수 있기 때문이다.
-      //   한때 이 계수를 빼먹고 RFMTH = RAAIMT x tRC 로 계산했고, 그 결과
-      //   2022 세대(RAAIMT 112)가 "RFM 불필요" 로 판정돼 T3-4 의 헤드라인이 됐다.
-      //   보정하면 3.416 us < tREFI 3.906 us 라 **그 세대도 RFM 이 필요**하다 —
-      //   결론이 뒤집힌다 (P5 교차검증 CRITICAL).
-      s_rfmth_us = m_RAAIMT * tRC_ns / m_banks_per_counter / 1000.0;
+      // [ERRATA E-14 (2)] 스펙은 `tRC **absolute min**` 을 쓴다 — speed-bin 반올림값이
+      //   아니다. Table 319 가 `160*60 ns` 로 **60 ns 고정**을 쓴다.
+      //     tRAS min  = max(42 ns, 3 nCK)   tRPpb min = max(18 ns, 2 nCK)
+      //   우리 세 speed bin 에서 ns 항이 지배하므로 60 ns 다. ⚠ **"속도 무관" 이 아니라
+      //   하한**이다 (저주파 67 MHz -> 74.6 / 온도 디레이트 -> 63.75 / E-DVFSC -> 62;
+      //   전부 RFMTH 를 키우므로 60 ns 기준은 보수적) — 그래서 max() 형태를 유지한다.
+      //   ⚠ 종전 구현 `(nRAS + nRPpb) x tCK` 는 60.23 / 60.50 / 60.47 ns
+      //     (7500 / 8533 / 9600) 로 **속도에 따라 변했다** — 종류가 틀린 오류다.
+      //   max(...) 형태를 유지하는 이유: 극단적으로 느린 tCK 에서도 스펙 식과 같게.
+      const double tRC_absmin_ns = std::max(42.0, 3.0 * tCK_ns)
+                                 + std::max(18.0, 2.0 * tCK_ns);
+      const double tRC_rounded_ns = (m_dram->m_timing_vals("nRAS")
+                                   + m_dram->m_timing_vals("nRPpb")) * tCK_ns;
+      const double tRC_ns = m_rfmth_spec_formula ? tRC_absmin_ns : tRC_rounded_ns;
+      // 🔴 [ERRATA E-14] 이 자리의 주석은 **거꾸로 경고하고 있었다.**
+      //   종전: "카운터 1개가 bank 2개를 덮으니 충전율이 2/tRC 다. 제수를 빼면
+      //   2022 세대가 오판된다." -> **스펙의 워크드 예제가 그것을 반증한다**:
+      //     Table 319 (RFMSB=00b, 1카운터/2bank = 우리 구성): RFMTH 9600 ns
+      //       — 원문이 `(160*60 ns)` 라고 괄호로 명시 -> 제수 없음
+      //     Table 320 (RFMSB/RFMSBC=01b/01b, 1카운터/1bank): RFMTH **9600 ns** — 동일
+      //   -> RFMTH 는 카운터 granularity 에 **불변**이다.
+      //   우리 논거대로면 01b/01b(제수 1)에서 9600, 00b(제수 2)에서 4800 이 나와야
+      //   한다. 스펙은 **양쪽 모두 9600** 을 준다. 즉 제수는 "스펙에 없는 우리 유도"
+      //   가 아니라 **스펙이 두 granularity 양쪽에서 반증하는 값**이다.
+      // 기본 = 스펙 식(제수 1). false 는 종전(틀린) 결과 재현·변이시험·대조용이다.
+      const int rfmth_div = m_rfmth_spec_formula ? 1 : m_banks_per_counter;
+      s_rfmth_us = m_RAAIMT * tRC_ns / rfmth_div / 1000.0;
+      s_rfmth_divisor = rfmth_div;
       const double tREFI_us = m_dram->m_timing_vals("nREFI") * tCK_ns / 1000.0;
       s_rfm_required_by_gate = (tREFI_us > s_rfmth_us) ? 1 : 0;
 
       m_logger->info(
           "die {} : RAAIMT {} / RAAMMT {} / RAADEC {} (mult {}) / {} counters x {} banks. "
           "policy {} (trigger at RAA >= {}). "
-          "RFMTH = RAAIMT x tRC / banks_per_counter = {} x {:.1f} ns / {} = {:.3f} us  "
+          "RFMTH = RAAIMT x tRC(abs min) / divisor = {} x {:.1f} ns / {} = {:.3f} us  "
           "vs  tREFI {:.3f} us  ->  "
           "RFM {}.",
           m_die, m_RAAIMT, m_RAAMMT, m_RAADEC, mult, m_counters_per_rank,
           m_banks_per_counter, m_lazy ? "lazy" : "eager", m_trigger,
-          m_RAAIMT, tRC_ns, m_banks_per_counter, s_rfmth_us, tREFI_us,
+          // [E-14] 종전엔 `m_banks_per_counter` 를 찍었다 -> 스펙 식(rfmth_div=1)에서
+          //   "112 x 60.0 ns / 2 = 6.720 us" 처럼 **산수가 어긋난 로그**를 냈다.
+          m_RAAIMT, tRC_ns, rfmth_div, s_rfmth_us, tREFI_us,
           s_rfm_required_by_gate ? "REQUIRED" : "**NOT REQUIRED** (E-3 gate)");
 
       if (!s_rfm_required_by_gate) {
         m_logger->warn(
-            "die {}: tREFI ({:.3f} us) <= RFMTH ({:.3f} us), so RFM is **not required** - "
-            "the refresh window physically cannot hold {} activates. This plugin will "
-            "still count and issue, which is useful for measuring what RFM would cost, "
-            "but a real part with this die revision would not need it. That off/on "
-            "distinction - not a '2.3x frequency' difference - is what separates the "
-            "2022 and 2025 die generations (ERRATA E-3).",
-            m_die, tREFI_us, s_rfmth_us, m_RAAIMT);
+            "die {}: tREFI ({:.3f} us) <= RFMTH ({:.3f} us), so RFM is NOT REQUIRED - "
+            "the refresh window physically cannot hold {} activates. The spec makes this "
+            "exemption ABSOLUTE ([DS-SKX] section 7.7.5.1, verbatim): \"Operation at the "
+            "tREFIe indicated by RFMTH, or operation at any higher refresh rate (i.e. "
+            "shorter tREFIe) is exempt from RFM requirements REGARDLESS OF ANY RAA COUNT "
+            "VALUE.\" This run has honor_rfmth_exemption = {}, so RFM is {}. With the "
+            "exemption OFF the RFM figures from this run are a COUNTERFACTUAL (what RFM "
+            "would cost if the part needed it), not what a real part of this die revision "
+            "would do - label them accordingly. That off/on distinction - not a '2.3x "
+            "frequency' difference - is what separates the 2022 and 2025 die generations "
+            "(ERRATA E-3, E-12 (10)).",
+            m_die, tREFI_us, s_rfmth_us, m_RAAIMT,
+            m_honor_rfmth ? "true" : "false",
+            m_honor_rfmth ? "SUPPRESSED (spec-conformant)"
+                          : "still counted and issued (counterfactual)");
       }
     }
 };
