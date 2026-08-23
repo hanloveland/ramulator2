@@ -312,7 +312,7 @@ inline static const std::map<std::string, VoltageSpec> voltage_presets = {
   {"VDD1", {1.70, 1.80, 1.95}},   // [DS] 전 문서 공통 Features
   {"VDD2H", {1.01, 1.05, 1.12}},   // [DS] 전 문서 공통 Features
   {"VDD2L", {0.87, 0.90, 0.97}},   // [DS] 전 문서 공통 Features
-  {"VDDQ", {0.50, 0.50, 0.50}},   // [DS] 전 문서 공통 Features
+  {"VDDQ", {0.47, 0.50, 0.57}},   // [DS] [DS-A] Y52Q Rev G Table 16/19 Note 5 (전 문서 공통 Features 도 typ 0.50)
 };
 
 // --- IDD (mA) — params/idd.csv ------------------------------------------

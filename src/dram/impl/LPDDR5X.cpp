@@ -216,6 +216,9 @@ class LPDDR5X : public IDRAM, public Implementation {
     bool   m_voltage_overridden = false;
     bool   m_operating_point_mismatch = false;
     int    m_idd_set_edvfsc = 0;
+    // [감사 AUD-CODE-05] E-DVFSC + refresh 조합의 명시적 탈출구.
+    //   기본 false — 켜면 그 실행의 refresh 수치는 전부 [EST] 다.
+    bool   m_allow_edvfsc_refresh = false;
     std::string m_idd_set_grade = "?";
     bool   s_refpb_warned = false;
     // [§5.1-4] per-bank refresh 에너지 항이 이 실행에서 활성화됐는가.
@@ -449,8 +452,14 @@ class LPDDR5X : public IDRAM, public Implementation {
       "nCL", "nCWL", "nRC", "nRCab", "nRBTP", "nXSR", "nAAD",
       // ⚠ [2026-08-23 / WEB-22] `nCSPD` 도 파생이다 — `RU(10.0ns/tCK) + 1` (가산형).
       //   목록에 없던 동안 `-p ...timing.nCSPD=200` 이 **조용히 통과**했고, PD 잔류가
-      //   77 x 200 = 15,400 CK 로 선형 스케일됐다 (I3b 하한은 **아래쪽만** 막는다:
-      //   nCSPD=5 는 "4.690 ns < 10.000 ns" 로 잡히지만 위쪽은 무한히 열려 있었다).
+      //   77 x 200 = 15,400 CK 로 선형 스케일됐다 (I3b 절대시간 하한이 `nCSPD=5` 는
+      //   "4.690 ns < 10.000 ns" 로 잡았지만 위쪽은 무한히 열려 있었다).
+      //   ⚠ [감사 AUD-CODE-06] **"아래쪽은 막혀 있다" 로 읽지 말 것.** I3b 가 막는 것은
+      //     `-p` 오버라이드 경로뿐이고(이제 그 경로는 이 목록이 막는다),
+      //     `params/timing_core.csv` 의 `ns` 를 10.00 -> 5.00 으로 **데이터에서** 낮추면
+      //     I3b 의 기준값도 같은 CSV 에서 오므로 **어떤 게이트도 잡지 못한다**(순환).
+      //     외부 기준(스펙 축자 10.0 ns)을 박은 검사가 없다 — 잘못된 안심을 주는 주석은
+      //     다음 사람이 그 검사를 추가하지 않게 만든다.
       //   `nRBTP` 와 같은 계열이므로 같은 취급을 받아야 한다. sweep 축도 아니다 —
       //   `[DS]` 이고 sweep 범위가 비어 있으며, 저장소 어디에서도 이 축을 쓸지 않는다.
       "nCSPD",
@@ -730,7 +739,8 @@ class LPDDR5X : public IDRAM, public Implementation {
             "{}: clamped {} negative (IDD - IDD3N) differentials to zero [{}]. A rail would "
             "otherwise INCREASE as utilization drops. Total power stays monotone because "
             "VDD2H/VDD2L dominate; only the per-rail breakdown is affected, which is exactly "
-            "what T4-3 measures. TWO DISTINCT CAUSES produce this - check which one applies: "
+            "what T4-3 measures (case (a)) or the rail breakdown of the IT-preset run "
+            "(case (b)). TWO DISTINCT CAUSES produce this - check which one applies: "
             "(a) the IDD set has NO measured background currents (the E-DVFSC tables publish "
             "no IDD0/IDD2N/IDD3N, so params/idd.csv carries [EST] values derived from the "
             "refresh-consistency relation); or (b) the datasheet itself prints a value below "
@@ -891,6 +901,50 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   -> `RankPowerDown` 의 SR 진입은 기본 꺼짐이고, 켜면 경고하고, 잔류가 생기면
        *      여기서 거부한다. 세 겹이다.
        ******************************************************************/
+      /********************************************************************
+       * ⚠⚠ [감사 AUD-CODE-05] **E-DVFSC 는 refresh 타이밍도 다른데 그 값이 데이터에 없다.**
+       *
+       * [DS-SKX] Table 240 의 NOTE 5 행들이 E-DVFSC 판을 따로 준다:
+       *     tRFCab   230 / 300 / 300 / 410 / 410 ns   (8/12/16/24/32 Gb)
+       *     tRFCpb   130 / 150 / 150 / 205 / 205 ns
+       *     tPBR2PBR 100 ns (전 밀도)
+       *     tRFMab   230 / 300 / 300 / 410 / 410 ns
+       *     tRFMpb   170 / 190 / 190 / 260 / 260 ns
+       * `params/timing_refresh.csv` 는 이것을 **헤더 주석으로만** 갖고 행으로는 없다.
+       * 그래서 refresh 를 켠 E-DVFSC 실행은 정상 표를 써서 tRFCab 을 210/230 = **91.3 %**,
+       * tRFCpb 를 92.3 %, tPBR2PBR 을 90 % 로 **낙관 계상**한다.
+       *
+       * ⚠ **init 에서는 판정할 수 없다.** 처음에 `nREFI > 0` 으로 거부했는데 그것은
+       *   **정책이 아니라 타이밍 값**이라 `RefreshManager: NoRefresh` 에서도 참이고,
+       *   기존 골든 `lp5x_power_edvfsc` 가 즉시 깨졌다. 장치는 컨트롤러의 정책을 볼 수
+       *   없다 — **실제 발행 횟수**를 보는 이 지점이 유일한 판정 위치다
+       *   (P4-H4 self-refresh 트립와이어와 같은 형태).
+       *
+       * ⚠ 조용히 틀리게 두지 않는다. `lp5x_power_edvfsc` 가 `NoRefresh` 인 것은 결함이
+       *   없다는 뜻이 아니라 **골든이 그 조합에 닿지 않는다**는 뜻이다 (오늘 IDD6 basis
+       *   에서 겪은 것과 같은 형태). 데이터를 넣으려면 `timing_refresh.csv` 에
+       *   `variant` 컬럼(voltage.csv 와 같은 방식)을 추가하고 위 값을 행으로 실을 것.
+       *******************************************************************/
+      // 술어는 **실제 refresh 구간이 생겼는가** 다 (`refreshing_cycles`). 횟수 카운터는
+      //   `PowerStats` 에 없고, 어차피 "구간이 생겼다" 가 정확히 우리가 막으려는 조건이다.
+      if (m_idd_set_edvfsc && !m_allow_edvfsc_refresh && ps.refreshing_cycles > 0) {
+        throw ConfigurationError(
+            "{} [AUD-CODE-05]: rank {} spent {} cycles in refresh while using the "
+            "Enhanced DVFSC IDD preset. E-DVFSC has its OWN refresh timings and they are "
+            "NOT in params/timing_refresh.csv - only in its header comment. This run used "
+            "the non-E-DVFSC table and therefore understates refresh cost by 8.7 % "
+            "(tRFCab 210 vs 230 ns), 7.7 % (tRFCpb 120 vs 130) and 10 % (tPBR2PBR 90 vs "
+            "100). The E-DVFSC values are tRFCab 230/300/300/410/410, tRFCpb "
+            "130/150/150/205/205, tPBR2PBR 100, tRFMab 230/300/300/410/410, tRFMpb "
+            "170/190/190/260/260 ns for 8/12/16/24/32 Gb ([DS-SKX] Table 240 NOTE 5 rows). "
+            "Either use RefreshManager: NoRefresh (what the lp5x_power_edvfsc golden does), "
+            "or add a variant column to timing_refresh.csv and load those rows. "
+            "current.allow_edvfsc_refresh_mismatch: true overrides this and makes every "
+            "refresh figure from the run [EST].",
+            get_name(), ps.rank_id,
+            (long long)ps.refreshing_cycles);
+      }
+
       if (ps.self_refresh_cycles) {
         throw ConfigurationError(
             "{} [P4-H4/P7-09]: rank {} spent {} cycles in self-refresh. The PD terms "
@@ -2159,10 +2213,14 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   부호를 거꾸로 잡게 만든다 (`refresh_rate_multiplier=0.5` 를 "고온" 이라고
        *   오해 -> 실제로는 refresh 를 절반으로 줄인다).
        *
-       *   대응표 (MR4 `RM` -> 이 파라미터 = `1/RM`):
-       *     8x -> 0.125 | 4x -> 0.25 | 2.0x -> 0.5 | **1x -> 1.0 (= 85 C)**
-       *     **0.7x -> 1.429 (85 C 직상 첫 계단)** | 0.5x -> 2.0
-       *     0.25x -> 4.0 | 0.125x -> 8.0     (0.25x/0.125x 는 de-rating 변종이 따로 있다)
+       *   대응표 (MR4 `RM` -> 이 파라미터 = `1/RM`). ⚠ [감사 AUD-CODE-10] **13 코드 전수**다 —
+       *   한때 8 개만 적었고 `|` 로 이은 형태여서 전수로 읽혔다. 저온 계단 5 개가 빠져
+       *   있었으므로 P7 열 루프가 이 표로 온도->배수 매핑을 만들면 저온 해상도를 잃는다:
+       *     8x -> 0.125 | **6x -> 0.1667** | 4x -> 0.25 | **3.3x -> 0.303**
+       *     **2.5x -> 0.4** | 2.0x -> 0.5 | **1.7x -> 0.588** | **1.3x -> 0.769**
+       *     **1x -> 1.0 (= 85 C)** | **0.7x -> 1.429 (85 C 직상 첫 계단)**
+       *     0.5x -> 2.0 | 0.25x -> 4.0 | 0.125x -> 8.0
+       *   (0.25x / 0.125x 는 de-rating 유무로 코드가 둘씩이므로 OP 코드는 15 개, 배수는 13 개)
        *   골든 `lp5x_mr4_2x` (이 파라미터 2.0) 는 스펙 용어로 **MR4 0.5x** 다.
        *
        *   ⚠ tREFW 도 스펙상 스케일 대상이지만 **미모델이 아니다** (감사 AUD-TM-06):
@@ -3969,6 +4027,8 @@ class LPDDR5X : public IDRAM, public Implementation {
        * k != 1 인 실행의 절대값은 **[EST]** 다. `idd_scale_applied` stat 으로
        * 노출해 결과 파일만 보고 판정할 수 있게 한다 (V-06 (b)).
        *******************************************************************/
+      m_allow_edvfsc_refresh = param_group("current")
+          .param<bool>("allow_edvfsc_refresh_mismatch").default_val(false);
       m_idd_scale = param_group("current").param<double>("idd_scale").default_val(1.0);
       if (m_idd_scale <= 0.0) {
         throw ConfigurationError(
