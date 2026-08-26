@@ -52,8 +52,13 @@ class LPDDR5X : public IDRAM, public Implementation {
     struct IddEntry   { double current_mA; IddWindow window; bool is_max; };
     struct VoltageSpec{ double v_min, v_typ, v_max; };
     // [M5] IDD 표가 **어느 동작점에서 측정된 값인지**. config 와 대조한다.
+    // [R-02] `bus_width` = 그 IDD 표가 측정된 **die 당 DQ 폭** (8 또는 16).
+    //   rate / bank_mode / density 와 **같은 성질의 동작점 축**이다 — 이것이 없으면
+    //   x8 표를 x16 config 에 물려도 경고 하나 없이 그럴듯한 mW 가 나온다.
+    //   ⚠ config 쪽 대응값은 `org.dq` 가 아니라 **`org.dq / dies_per_rank`** 다:
+    //     byte_slice 에서 org.dq 는 **채널** 폭이고 die 폭은 그것을 die 수로 나눈 값이다.
     struct IddSetMeta { int rate; const char* bank_mode; int density_Mb;
-                        const char* temp_grade; bool edvfsc; };
+                        const char* temp_grade; bool edvfsc; int bus_width; };
 
     // [P2-03] org_presets 는 params/org.csv 에서 생성된다.
     //   재생성: python3 scripts/gen_presets.py   /  동기화 검사: --check (V-06)
@@ -206,6 +211,11 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   기본은 byte_slice — SOCAMM 프리셋이 dies_per_rank=2 로 shipped 되는 유일한 경우다.
     double m_k_bg  = 1.0;    // 배경 + refresh 항
     double m_k_cmd = 1.0;    // ACT/PRE/RD/WR 접근 항
+    // [R-02] `m_k_cmd` 가 IDD preset 의 폭을 보고 확정됐는가.
+    //   byte_slice 는 preset 폭에 따라 갈리므로 set_organization() 시점에 정할 수 없다.
+    //   false 인 채로 에너지 적분에 들어가면 던진다 (조용히 틀린 값을 쓰지 않는다).
+    bool   m_k_cmd_resolved = true;
+    int    m_idd_bus_width = 16;   // 실제로 쓴 IDD 세트의 die 폭 (stat 으로 노출)
     std::string m_die_arrangement = "byte_slice";
     bool   m_power_anchor_valid = true;
     bool   m_temperature_C_explicit = false;
@@ -1134,6 +1144,20 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   구동하므로 x16 IDD 표의 IDD4R/IDD4W 가 이미 버스 전체를 덮는다.
         //   해석은 코드가 아니라 `params/org.csv` 의 `die_arrangement` 가 정한다.
         //   배경·REFab·REFpb 는 k_bg, 접근(ACT/PRE/RD/WR)은 k_cmd.
+        // [R-02] `k_cmd` 가 IDD preset 의 폭을 보고 확정됐는지 확인한다.
+        //   byte_slice 는 preset 폭에 따라 갈리므로 set_organization() 시점의 값은
+        //   **preset 을 보지 않은 값**이다. 확정 없이 여기 오면 조용히 틀린 에너지가
+        //   나오고, 그것은 이 저장소가 다섯 번 겪은 읽기-순서 버그의 결과와 같다.
+        if (!m_k_cmd_resolved) {
+          throw ConfigurationError(
+              "{} [R-02]: k_cmd was never resolved against the IDD preset's bus width. "
+              "die_arrangement = byte_slice decides the access-energy coefficient from "
+              "whether the IDD table is an x8 (per-die) or x16 (whole-bus) table, and that "
+              "is only known after load_currents(). Reaching the energy integral with "
+              "k_cmd unresolved means set_organization() ran but load_currents() did not - "
+              "check the init() order (set_organization -> set_powers -> load_currents).",
+              get_name());
+        }
         const double e_bg  = V * (bg + refab + c_refpb) * m_k_bg  * tCK_ns / 1e3;   // nJ
         const double e_cmd = V *  cmd                   * m_k_cmd * tCK_ns / 1e3;
         if (accumulate) s_rail_energy[i] += e_bg + e_cmd;
@@ -1742,6 +1766,7 @@ class LPDDR5X : public IDRAM, public Implementation {
               "(byte_slice | separate_channel).", get_name(), m_dies_per_rank);
         }
         m_k_bg = m_k_cmd = 1.0;
+        m_k_cmd_resolved = true;   // 폭과 무관 (R-02)
       } else if (m_die_arrangement == "byte_slice") {
         if (m_dies_per_rank == 1) {
           throw ConfigurationError(
@@ -1750,14 +1775,25 @@ class LPDDR5X : public IDRAM, public Implementation {
               "interpretation with the largest energy effect is never a silent default.",
               get_name());
         }
-        // x8 die 2개가 하나의 x16 채널을 나눠 구동한다. 배경·refresh 는 die 마다
-        // 독립이지만 IDD4R/IDD4W/IDD0 은 x16 표가 이미 버스 전체를 덮는다.
+        // x8 die 여러 개가 하나의 x16 채널을 나눠 구동한다. 배경·refresh 는 die 마다
+        // 독립이므로 k_bg = dies 다. 그것은 IDD 표의 폭과 무관하게 성립한다.
         m_k_bg  = (double)m_dies_per_rank;
+        // 🔴 [R-02] **`k_cmd` 는 여기서 정할 수 없다.** IDD preset 의 폭(x8 / x16)에
+        //   따라 갈리는데, 그 preset 은 `load_currents()` 에서 읽히고 그것은
+        //   `set_organization()`(여기) **뒤**다 (init: set_organization -> set_powers ->
+        //   load_currents). 여기서 정하면 preset 을 보지 않은 값이 굳는다.
+        //   ⚠ 이 저장소가 같은 읽기-순서 버그를 **다섯 번** 겪었다 (MR4 파라미터,
+        //     I7-PD 배치, m_blocked 초기화, IDD6 basis, 그리고 이 자리).
+        //   -> 임시로 1.0 을 두고 `load_currents()` 에서 **폭을 보고 확정**한다.
+        //      확정 여부는 `m_k_cmd_resolved` 가 지킨다 (미확정으로 에너지 적분에
+        //      들어가면 던진다).
         m_k_cmd = 1.0;
+        m_k_cmd_resolved = false;
       } else if (m_die_arrangement == "separate_channel") {
         // die 마다 독립 채널 — Ramulator 의 channel 축이 이미 표현한다.
         m_k_bg  = 1.0;
         m_k_cmd = 1.0;
+        m_k_cmd_resolved = true;   // 폭과 무관 (R-02)
       } else if (m_die_arrangement == "lockstep") {
         // 두 die 가 x16 씩 **병렬 구동**하는 배치. 모든 항이 die 수에 비례한다.
         //
@@ -1783,6 +1819,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         }
         m_k_bg  = (double)m_dies_per_rank;
         m_k_cmd = (double)m_dies_per_rank;
+        m_k_cmd_resolved = true;   // dies>1 은 위에서 거부되므로 항상 1.0 (R-02)
       } else {
         throw ConfigurationError(
             "{}: unknown org.die_arrangement \"{}\". Expected monolithic | byte_slice | "
@@ -1809,9 +1846,21 @@ class LPDDR5X : public IDRAM, public Implementation {
             "E-DVFSC the width-dependent rail MOVES from VDD2H to VDD2L (IDD4R-DVFSC2L "
             "x1.217-1.229 while IDD4R-DVFSC2H goes width-independent at x1.879-1.905). So the "
             "current x1 UNDERSTATES byte-slice access power by roughly 25-44 % on VDD2H and "
-            "60-91 % on VDD1. Note the die used here matters: Y52Q (8 Gb) publishes no x8 "
-            "split, so for THIS preset the numbers above are transplanted from another die - "
-            "label any byte_slice access-power figure [EST] and cite E-15. "
+            "60-91 % on VDD1 - measured end to end at **29.1 % on channel power** in a "
+            "controlled comparison (same die/density/org/trace, DSE_16Gb_IT: x16 table + "
+            "k_cmd=1 gives 505.75 mW/ch, x8 table + k_cmd=2 gives 713.34). "
+            "** THE FIX EXISTS (R-02): use an x8 IDD preset. ** Then no scalar correction is "
+            "needed at all - an x8 table is a per-die current, so k_bg = k_cmd = "
+            "dies_per_rank and the datasheet value doubled IS the answer. Available x8 "
+            "presets: DSD_12Gb_{{UT,IT}}_x8_8533_BG, DSB_12Gb_{{WT,IT}}_x8_8533_BG, "
+            "DSE_16Gb_IT_x8_8533_BG. See validation/configs/"
+            "lp5x_power_dies2_byteslice_x8.yaml. You are seeing this warning because this "
+            "run uses an x16 table under byte_slice, which the width check rejects unless "
+            "current.allow_operating_point_mismatch is set - so it was set deliberately, "
+            "and this configuration is kept only as the CONTROL arm. "
+            "Note the die matters: Y52Q (8 Gb) publishes no x8 split (E-15 (1)), so for "
+            "8 Gb there is no x8 preset and this arm is the only option - label any "
+            "byte_slice access-power figure [EST] and cite E-15/R-02. "
             "Set org.die_arrangement explicitly to record a different reading.",
             get_name(), m_dies_per_rank, m_dies_per_rank, m_dies_per_rank);
       }
@@ -3661,6 +3710,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [H3] 어느 die 계수가 실제로 적용됐는지 — 84% 차이를 내는 선택이므로 노출한다.
       register_stat(m_dies_per_rank).name("dies_per_rank_applied");
       register_stat(m_k_bg).name("die_scale_background");
+      // [R-02] 실제로 쓴 IDD 세트의 die 폭. 결과 파일에 남아야 한다 —
+      //   x8 세트와 x16 세트는 access 전력이 24~33 % 다르고, 어느 쪽을 썼는지
+      //   모르면 그 차이가 "그냥 다른 숫자" 로 읽힌다.
+      register_stat(m_idd_bus_width).name("idd_bus_width");
       register_stat(m_k_cmd).name("die_scale_access");
       // [H4] 온도가 IDD6 에 어떻게 반영됐는지. 에너지 항은 도달 불가지만 보간
       //   자체는 이 stat 으로 게이트할 수 있다 (P4-10 DoD).
@@ -3798,6 +3851,40 @@ class LPDDR5X : public IDRAM, public Implementation {
         if (meta.density_Mb != cfg_density)
           bad.push_back(fmt::format("density {} Mb vs config {} Mb",
                                     meta.density_Mb, cfg_density));
+
+        // ─── [R-02 / ERRATA E-15] 버스 폭 대조 + k_cmd 확정 ─────────────────
+        //   ⚠ config 쪽 대응값은 `org.dq` 가 **아니다**. byte_slice 에서 `org.dq` 는
+        //     **채널** 폭이고 die 폭은 그것을 die 수로 나눈 값이다. 그 구별을 놓치면
+        //     x8 세트를 dies=2 구성에 물릴 때 "16 vs 8 불일치" 로 오판한다.
+        const int cfg_die_width = (m_die_arrangement == "byte_slice")
+                                ? m_organization.dq / m_dies_per_rank
+                                : m_organization.dq;
+        if (meta.bus_width != cfg_die_width)
+          bad.push_back(fmt::format(
+              "IDD table bus width x{} vs config die width x{} "
+              "(org.dq {} / dies_per_rank {} under arrangement '{}')",
+              meta.bus_width, cfg_die_width, m_organization.dq, m_dies_per_rank,
+              m_die_arrangement));
+        m_idd_bus_width = meta.bus_width;
+
+        // `k_cmd` 를 **여기서** 확정한다 — set_organization() 시점에는 preset 을
+        //   모르므로 정할 수 없다 (읽기-순서 버그를 다섯 번 겪은 자리).
+        if (m_die_arrangement == "byte_slice" && !m_k_cmd_resolved) {
+          if (meta.bus_width == 8) {
+            // ★ x8 세트는 **die 1 개**의 전류다. die 가 채널을 나눠 덮으므로 배경도
+            //   접근도 **똑같이** die 수만큼 곱한다 — 스칼라 보정이 불필요해진다.
+            //   이것이 R-02 의 요점이다: 종전엔 x16 표에 `k_cmd = 1` 을 두어
+            //   VDD2H 를 24~33 %, VDD1 을 60~89 % 과소평가했다 (E-15 (2)).
+            m_k_cmd = (double)m_dies_per_rank;
+          } else {
+            // x16 세트 + byte_slice = **폭 불일치**다. 위 `bad` 에 이미 들어갔으므로
+            //   `allow_operating_point_mismatch` 없이는 여기 도달하지 않는다.
+            //   도달했다면 사용자가 명시적으로 허용한 것이므로 종전 해석(k_cmd=1)을
+            //   유지하되, 그 값이 **틀렸다는 것**을 경고문이 말한다.
+            m_k_cmd = 1.0;
+          }
+          m_k_cmd_resolved = true;
+        }
         // [F6] `edvfsc` / `temp_grade` 는 저장만 하고 아무도 대조하지 않았다.
         //   config 에 대응 필드가 없으므로 자동 대조는 불가하지만, **어떤 세트를
         //   썼는지는 결과 파일에 남아야 한다** — E-DVFSC 세트는 전혀 다른 DVFS
