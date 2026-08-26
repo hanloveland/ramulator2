@@ -1629,6 +1629,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       return snap.total_energy;
     }
 
+    // [P5-10] Table 239 조회 키. **rate 배수**를 낸다 (MR4 의 interval 배수가 아니다).
+    double query_refresh_rate_multiplier() override { return m_refresh_rate_multiplier; }
+
     int query_bank_state(const AddrVec_t& addr_vec) override {
       const int ch = addr_vec[m_levels["channel"]], ra = addr_vec[m_levels["rank"]];
       const int bg = addr_vec[m_levels["bankgroup"]], bk = addr_vec[m_levels["bank"]];

@@ -143,6 +143,28 @@ class IDRAM : public Clocked<IDRAM> {
     virtual int query_bank_state(const AddrVec_t& addr_vec) { return -1; };
 
     /**
+     * @brief    현재 MR4 refresh **rate** 배수. 미지원 구현은 **-1.0**.
+     * @details
+     * [P5-10] Table 239 의 postpone/pull-in 한도는 **MR4 배수로 색인**된다. MR4 는 소자
+     * 레지스터이고 열 되먹임이 그것을 바꾸므로, 그 값은 **장치 소유**다 — 컨트롤러가
+     * 추측하면 안 된다.
+     *
+     * ⚠ **규약 주의**: 반환값은 우리 `refresh_rate_multiplier` 규약, 즉 **rate** 배수다
+     *   (`nREFI = nREFI_base / this`). MR4 스펙의 `Refresh Multiplier` 는 **interval**
+     *   배수이고 **이것의 역수**다 (ERRATA E-7 (3b)). `params/refresh_budget.csv` 가 두
+     *   규약을 한 행에 나란히 담아 변환을 한 자리에 고정한다.
+     *
+     * ⚠ **-1.0 을 1.0 으로 대체하지 말 것.** Table 239 의 1x 행은 한도가 **가장 느슨**
+     *   하므로(N=8), 미지원 장치를 1x 로 취급하면 위반을 위반으로 보고하지 못한다.
+     *   호출부는 -1.0 을 "이 장치에는 Table 239 회계가 성립하지 않는다" 로 다뤄야 한다
+     *   (예산 기구를 **끄고** 그 사실을 stat 으로 낸다).
+     *
+     * ⚠⚠ virtual 추가는 **vtable 레이아웃을 바꾼다** — `query_bank_state` 의 경고 참조.
+     *   `scripts/build.sh` 가 이 헤더 해시를 스탬프로 남겨 변경 시 전체 재빌드한다.
+     */
+    virtual double query_refresh_rate_multiplier() { return -1.0; };
+
+    /**
      * @brief   지금까지 누적된 랭크 에너지를 **비파괴로** 표본한다 (nJ).
      * @return  에너지 [nJ], 또는 지원하지 않거나 전력 모델이 꺼져 있으면 **-1**.
      *

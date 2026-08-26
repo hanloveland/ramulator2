@@ -2,7 +2,12 @@
 
 #include "base/base.h"
 #include "dram_controller/controller.h"
+#include <optional>
+
 #include "dram_controller/refresh.h"
+
+// [P5-10] Table 239 사다리 (params/refresh_budget.csv 에서 생성).
+#include "REFRESH_BUDGET_presets.inc"
 #include "dram_controller/impl/bank_pair_closer.h"
 
 namespace Ramulator {
@@ -92,6 +97,9 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
     //     재시도가 들어간 뒤로 그 문장은 **낡았지만**, max_postpone 이 게이트가 아니라는
     //     결론 자체는 여전히 유효하다.
     int  m_max_postpone = 0;
+    std::optional<int> m_max_postpone_param;   // 명시 지정값 (없으면 Table 239)
+    const RefreshBudget* m_budget = nullptr;
+    int s_refpb_budget = 0;                    // 실제로 쓴 한도 (= Table 239 N 또는 지정값)
     std::vector<int> m_debt;     // 랭크별 밀린 refresh 수 (pull-in 미구현이라 항상 >= 0)
 
     // [PBR-2] 쌍 선행 precharge — 구현과 근거는 bank_pair_closer.h 참조.
@@ -110,10 +118,18 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
   public:
     void init() override {
       m_ctrl = cast_parent<IDRAMController>();
-      // [DS] LPDDR5 는 REF 를 최대 8회 postpone / pull-in 할 수 있다.
-      //   ⚠ **이 구현은 postpone 의 회계만 한다** (PBR-3). pull-in 도, 밀린 것을
-      //     앞당겨 갚는 것도 없다. P5-10 은 미완이다.
-      m_max_postpone = param<int>("max_postpone").default_val(0);
+      /*** [P5-10] postpone 한도를 **Table 239 에서** 가져온다 ***************
+       * 🔴 종전에는 `max_postpone` 이 **자유 파라미터**(기본 **0**)였다. 그 값은
+       *   어떤 MR4 배수에서도 스펙 값이 아니고, 게이트도 아니어서 **stat 분류기**에
+       *   불과했다 (PBR-A3). 즉 스윕하면 전부 같은 값이 나왔고, 그것을 "한도가 성능에
+       *   영향 없음" 으로 읽으면 **측정 불가를 0 으로 오독**하는 것이었다.
+       *
+       * 이제 기본값은 **Table 239 의 배수별 한도**다 (8x/6x -> 1 … 1x 이하 -> 8).
+       * 명시적으로 주면 그 값이 이기지만, **스펙 한도를 넘으면 거부**한다 —
+       * 넘는 값은 소자가 허용하지 않는 동작점이므로 그것으로 낸 결과는 무의미하다.
+       * ⚠ 배수 조회는 `setup()` 에서 한다 (장치 포인터가 여기서는 아직 없다).
+       **********************************************************************/
+      m_max_postpone_param = param<int>("max_postpone").optional();
     };
 
     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
@@ -179,6 +195,42 @@ class PerBankRefresh : public IRefreshManager, public Implementation {
 
       m_target.assign(m_num_ranks, 0);
       m_debt.assign(m_num_ranks, 0);
+
+      /*** [P5-10] Table 239 한도 확정 **************************************
+       * ⚠ 이 매니저는 LPDDR5X 전용이 아니다(등록 이름 "PerBank")므로, 배수를 노출하지
+       *   않는 장치(-1)에서는 **종전 동작으로 되돌아간다**. 그때는 명시 지정값이
+       *   없으면 0 을 쓴다 — 스펙 표가 그 장치에 적용되지 않으므로 8 로 키우면
+       *   **한도가 느슨해지는 방향**이고, 위반을 가려 버린다.
+       *********************************************************************/
+      {
+        const double rate = m_dram->query_refresh_rate_multiplier();
+        m_budget = (rate >= 0.0) ? find_refresh_budget(rate) : nullptr;
+        if (rate >= 0.0 && !m_budget) {
+          throw ConfigurationError(
+              "PerBankRefresh [P5-10]: refresh_rate_multiplier = {} has no row in "
+              "Table 239 (params/refresh_budget.csv). Refusing to fall back to the 1x row: "
+              "that row has the loosest budget (N=8), so a silent fallback would hide "
+              "spec violations. Our convention is the RATE multiplier = 1 / MR4 interval "
+              "multiplier (ERRATA E-7 (3b)).", rate);
+        }
+        const int spec_N = m_budget ? m_budget->max_pulled_or_postponed : 0;
+        if (m_max_postpone_param) {
+          m_max_postpone = *m_max_postpone_param;
+          if (m_budget && m_max_postpone > spec_N) {
+            throw ConfigurationError(
+                "PerBankRefresh [P5-10]: max_postpone = {} exceeds the Table 239 budget "
+                "for this refresh multiplier (MR4 {} -> N = {}). The device does not allow "
+                "postponing that far, so results from this configuration would describe an "
+                "operating point no real part has. Lower max_postpone, or use a slower "
+                "refresh rate multiplier whose row allows more (1x and below allow 8).",
+                m_max_postpone, m_budget->mr4_code, spec_N);
+          }
+        } else {
+          m_max_postpone = spec_N;
+        }
+        s_refpb_budget = m_max_postpone;
+      }
+      register_stat(s_refpb_budget).name("refpb_budget_N");
       m_closing.assign(m_num_ranks, 0);
       m_next = m_nrefi_pb;
       m_seen_timing_gen = m_dram->m_timing_generation;
