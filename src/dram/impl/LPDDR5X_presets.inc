@@ -48,13 +48,21 @@ inline static const std::map<std::string, Organization> org_presets = {
   {"LPDDR5X_32Gb_x16_16B",                 { 32768, 16, { 1,  1,  1, 16, 131072,   1024}}},  // [DS] JESD209-5C T6/T10
   // === 패키지 단위 (rank <= 4
   // [REF] 1.3 은 rank <= 2 라 했으나 그것은 Micron **컴포넌트 패키지**가 CS0/CS1 만
-  // 노출하는 속성이다. JESD328-J0-RCA 는 "x32 LPDDR5/5X DRAM up to 4 Rank" 를 규정한다.
-  // ⚠⚠ **[2026-08-27] 이 인용은 `(검색 색인 경유
-  // `jedec.org/.../jesd328-j0-rca` 는 HTTP **403** 이고 (재확인 완료) 이 문장은
-  // 검색 엔진 색인의 초록에서 왔다. 두 독립 검색에서 재현되므로 지어낸 문장은
-  // 아니지만
-  // ⚠ 이 한 문장이 아래 `rank <= 4` 상한의 유일한 근거이므로
-  // 쓸 때 이 사실을 각주로 밝힐 것. → ERRATA **E-5**.
+  // 노출하는 속성이다.
+  // ★ **[2026-08-27] P2 -> P1. 원문을 열었다** — `CAMM_DOC/CAMM Spec/JESD328-J0-RCA_v1.0.pdf`
+  // 표준 Page 1 §1 Scope 축자 (추출본 line 349):
+  // "This standard
+  // (SOCAMM2) Raw Card A Annex
+  // **up to 4 Rank** LPDDR5/5X SOCAMM2."
+  // 종전 주석은 `(검색 색인 경유
+  // 403 은 사실이었으나 **무관해졌다**: 사용자가 원문을 보유하고 있었다. -> E-5 CLOSED.
+  // ⚠ 정확히 하자면 이 문장은 **적용범위 서술**이고 `shall` 규범문이 아니다. 그리고 "up to
+  // 4 Rank" 는 문법적으로 **모듈**을 수식한다 (명사구 머리가 `SOCAMM2`). 규범적 상한의
+  // 더 강한 근거는 **핀 수**다 — JESD328 축자 "CS[3:0]  Input  VDD2H  Chip Select: ...
+  // CS provides for external Rank selection on systems with multiple Ranks." 와
+  // 315-ball NOTE 1 "RFU pins in red text are CS signals for 4ranks support
+  // J4 = CS3_A
+  // **주소지정 자체가 불가능**하다. rank<=4 는 이 셋으로 3 중 확증된다.
   {"LPDDR5X_pkg_x32_2ch_1r_8Gb",           {  8192, 16, { 2,  1,  4,  4,  32768,   1024}}},  // [DS] DS-A 512M32 D1 — 16 Gb 패키지
   {"LPDDR5X_pkg_x64_4ch_1r_8Gb",           {  8192, 16, { 4,  1,  4,  4,  32768,   1024}}},  // [DS] DS-A 512M64 D2 — 32 Gb 패키지
   {"LPDDR5X_pkg_x64_4ch_1r_16Gb",          { 16384, 16, { 4,  1,  4,  4,  65536,   1024}}},  // [DS] DS-C 1G64 D4 — 64 Gb 패키지
@@ -81,12 +89,47 @@ inline static const std::map<std::string, Organization> org_presets = {
   // 192 GB : 4R x 2 die x 24 Gb = 192 Gb/ch x 8 ch
   // 256 GB : 4R x 2 die x 32 Gb = 256 Gb/ch x 8 ch
   // 대역폭 : 8 ch x 19.2 GB/s @9600 = 153.6 GB/s  (벤더 공개값과 일치)
-  // 주의: 패키지 내부 die->rank 매핑은 미공개다. "4 rank x byte-slice 2" 와
-  // "8 rank x x16 1" 이 모두 64 die 를 준다 -> [EST]. P6 의 sensitivity 축.
-  {"LPDDR5X_socamm2_16Gbdie",              { 16384, 16, { 8,  4,  4,  4,  65536,   1024}}},  // [EST] SK hynix/NVIDIA/Micron 공개값 — 8ch x 4rank x 16Gb. die->rank 매핑 미공개 -> sweep 축: dies_per_rank 1(8R x x16 die 1개) vs 2(4R x x8 byte-slice die 2개). 둘 다 모듈당 64 die 를 준다
+  //
+  // ⚠⚠ **[2026-08-27] 위 153.6 GB/s(=PC5-9600) 는 이 블록의 rank=4 구성과 함께 성립하지 않는다.**
+  // `rank=4` + `dies_per_rank=2 (x8)` = **16DP** 이고
+  // Speeds (표준 Page 2
+  // Speed                          PC5-6400  PC5-7500  PC5-8533  PC5-9600
+  // LPDDR5/5x 4DP
+  // LPDDR5/5x 8DP
+  // LPDDR5/5x 16DP
+  // 빈칸은 조판이 아니다 — bbox 로 확인했다 (16DP 행에 x∈[415
+  // 432.4/501.3 에 글리프를 놓는다). 그리고 표에 `X` 마크가 **0 개**이므로 NOTE 1 의
+  // "approved from previous ballots" 로 빈칸을 읽을 수 없다.
+  // 기전도 스펙이 말한다 — Table 12 NOTE 1 축자: "CS2 and CS3 are used with 4-rank packages.
+  // **Bus speed will be lower than 1-rank or 2-rank packages.**"
+  // -> **A0 상 4-rank 상한 = 8 ch x 7500 MT/s x 2 B = 120.0 GB/s** (153.6 대비 -21.875 %).
+  // ⚠ 범위: 이 제약은 **등록 reference raw card A0 (v1.00)** 의 발라팅 기록이다. JESD328
+  // 본문에는 속도 등급 표가 없고(`7500`/`8533`/`9600` 전문 0 회) annex 에 `shall` 이 0 개다.
+  // JESD328 §1 축자: "Reference design examples are included ... Modifications to these
+  // reference designs may be required ...". 벤더 자체 raw card 는 구속되지 않으므로 벤더의
+  // 153.6 GB/s 공개값과 **모순이 아니다** — 두 값은 rank 구성이 다르고 둘 다 맞다.
+  //
+  // ★ **[2026-08-27] die->rank 매핑은 미공개가 아니다 — 스펙이 공표한다 (P1).**
+  // 근거 두 개를 **함께** 인용해야 한다:
+  // (1) JESD328-J0-RCA_v1.0 **Figure 2** (표준 Page 4) 축자:
+  // "Figure 2 — LPDDR5/5X SOCAMM2
+  // per Package"   -> 모듈 = 패키지 4 x 서브채널 2 = 8 채널
+  // (2) 같은 문서 §4 축자 "LPDDR5/5x 16DP
+  // 산술 폐합: 16 die / 2 서브채널 = 8 die/채널; 8 / 4 rank = **채널·rank 당 x8 die 2 개 = x16**
+  // (= §1 의 x32 패키지 = 2 x x16 ✓). 4DP -> 1 die x16 ✓ / 8DP -> 2 die x8 ✓.
+  // 독립 확증: JESD328 Table 1 `LP5 SDRAMs supported` 의 `16Gb: ... 128Gb (8x8)
+  // 가 RCA §4 의 `4->x16 / 8->x8 / 16->x8` 짝과 완전 일치한다.
+  // -> 대안 후보 `8 rank x x16 die 1 개` 는 **죽는다** (CS[3:0] 4 핀 · §1 up to 4 Rank ·
+  // byte 234 최대 4 package rank · Table 1 사다리에 `8x16` 항목 부재).
+  // ⚠⚠ **`SPD byte 234` 를 단독 근거로 쓰지 말 것.** 그 바이트는 DP 를 인코딩하지 **않는다** —
+  // `4DP – 2 package rank` 와 `8DP – 2 package rank` 가 **둘 다 0x08** 이다 (원문 확인).
+  // 비트 필드 D[5:3] 는 rank 수만 담고 die 수는 별개 바이트(6/12/16)에 있다. 매핑은 그 표의
+  // **자유서술 Description 컬럼**에 있을 뿐이다. 종전 라운드가 "byte 234 가 매핑을 열거한다"
+  // 고 적었는데 그 **기전 주장은 거짓**이다 (사실 자체는 맞다).
+  {"LPDDR5X_socamm2_16Gbdie",              { 16384, 16, { 8,  4,  4,  4,  65536,   1024}}},  // [EST] JESD328 Table 1 (x128/x16/8ch/16Gb 사다리 16x8) + JESD328-J0-RCA_v1.0 §4 (16DP x8 4-rank) + Figure 2 (4 패키지 x 2 서브채널) — 8ch x 4rank x 16Gb (= 16DP). ★ dies_per_rank=2 (x8 byte_slice) 는 [DS] 로 확정 — **sweep 축이 아니다**. 종전 note 는 die->rank 매핑이 미공개라며 `dies_per_rank 1 (8R x x16 die 1개)` 을 대안 가지로 적었는데 그 구성은 **스펙상 존재하지 않는다** (Table 1 사다리에 8x16 부재 · CS[3:0] 4 핀 · byte 234 최대 4 rank). ⚠ label 이 [EST] 로 남는 이유는 die->rank 가 아니라 **출하 SKU 가 DP 사다리의 어느 칸인가**가 미해결이기 때문이다 (E-5 의 Y63N 8DP vs 16DP). ⚠⚠ 이 행 자체를 [DS] 로 승격하지 말 것 — 값 컬럼 13 개 중 JESD328 Table 1 이 뒷받침하는 것은 density_Mb/dq/channel **3 개뿐**이고, [EST] 였던 rank=4 와 dies_per_rank=2 는 Table 1 에 **없다**(RCA 근거다). 행 단위 단일 라벨로는 컬럼별 등급을 표현할 수 없다 — check_labels (f) 와 같은 실패 유형. ⚠ 4-rank(16DP) 는 PC5-7500 상한 -> 120.0 GB/s. 위 블록 주석 참조
   // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
   // LPDDR5X_socamm2_24Gbdie
-  {"LPDDR5X_socamm2_32Gbdie",              { 32768, 16, { 8,  4,  4,  4, 131072,   1024}}},  // [EST] 동상 — 8ch x 4rank x 32Gb (2026-03 샘플). sweep 축 2개: dies_per_rank 1 vs 2, 그리고 32Gb die 의 채널 구성 x16 1ch(tRFCab 380) vs x32 2ch(280) -> 후자는 -p org.preset=LPDDR5X_16Gb_x16 -p org.channel=16 으로 표현
+  {"LPDDR5X_socamm2_32Gbdie",              { 32768, 16, { 8,  4,  4,  4, 131072,   1024}}},  // [EST] 동상 — 8ch x 4rank x 32Gb (2026-03 샘플) (= 16DP). ★ dies_per_rank 는 **sweep 축이 아니다** — dies_per_rank=2 (x8) 가 [DS] 로 확정 (JESD328-J0-RCA §4 + Figure 2). 유효한 sweep 축은 하나뿐: 32Gb die 의 채널 구성 x16 1ch(tRFCab 380) vs x32 2ch(280) -> 후자는 -p org.preset=LPDDR5X_16Gb_x16 -p org.channel=16 으로 표현. ⚠ 4-rank(16DP) 는 PC5-7500 상한 -> 120.0 GB/s (153.6 은 2-rank 한정). ⚠ 32Gb x 16DP = 512 Gb/패키지 -> 모듈 256 GB 로 JESD328 Table 1 상한 칸이다
 };
 
 // [ORG-01] dies_per_rank — **회계 전용**. 주소 매퍼/I5 에 반영 금지 (D5 재발).
@@ -207,15 +250,15 @@ inline static const std::vector<SpeedBin> speed_bins = {
   { 4,   6000,   6400,  17,   9, true , "[DS] JESD209-5C T225/T229 — 6400 은 이 행이다. 상속 preset 은 아래 행(20/11)을 잘못 읽었다"},
   { 4,   6400,   7500,  20,  11, true , "[DS] JESD209-5C T225/T229 — "},
   { 4,   7500,   8533,  23,  12, true , "[DS] JESD209-5C T225/T229 — MR2 인코딩은 여기서 끝난다"},
-  { 4,   8533,   9600,  26,  14, false, "[EST] extrapolated (RL/WL ~constant in ns above 600MHz) — 9600 은 JEDEC 빈이 아니라 Micron 스피드그레이드 -020. RL 21.4ns/1200MHz=25.7->26 / WL 11.5ns->13.8->14. sweep: RL 25-27 WL 13-15"},
+  { 4,   8533,   9600,  26,  14, false, "[EST] extrapolated (RL/WL ~constant in ns above 600MHz) — 9600 은 JEDEC **DRAM RL/WL 빈**이 아니다 (JESD209-5C T225/T229 는 8533 에서 끝 — MR2 인코딩 상한). DRAM 등급은 Micron -020. ★ **[2026-08-27] 그러나 모듈 등급명 `PC5-9600` 은 JEDEC 에 실재한다** — JESD328-J0-RCA_v1.0 §4 (표준 Page 2) 열 헤더이고 NOTE 2 가 그것을 'speed grades' 라 칭한다. 즉 '-020 으로만 확인된다' 는 틀렸다. 단 그 표는 등급을 **정의하지 않고** RC-A0 의 지원 여부만 준다 (데이터율·타이밍·전기규격 정의는 확보 문서에 없다) -> RL/WL 은 여전히 [EST] 외삽이다. ⚠ 그 표에서 PC5-9600 은 **2-rank 행만** Y 이고 16DP/4-rank 행은 공백이다. RL 21.4ns/1200MHz=25.7->26 / WL 11.5ns->13.8->14. sweep: RL 25-27 WL 13-15"},
   { 2,     40,    533,   6,   4, true , "[DS] JESD209-5C T225/T229 — "},
   { 2,    533,   1067,   8,   4, true , "[DS] JESD209-5C T225/T229 — "},
   { 2,   1067,   1600,  10,   6, true , "[DS] JESD209-5C T225/T229 — 16B + DVFSC 상한 (MR3 NOTE 5)"},
   { 2,   1600,   2133,  12,   8, true , "[DS] JESD209-5C T225/T229 — "},
   { 2,   2133,   2750,  16,   8, true , "[DS] JESD209-5C T225/T229 — "},
   { 2,   2750,   3200,  18,  10, true , "[DS] JESD209-5C T225/T229 — **3200@2:1 = 18/10.** 이전 판은 CK 800MHz 색인으로 4:1 의 17/9 를 먹였다. 웹 독립 확인됨"},
-  { 2,   3200,   3733,  20,  11, false, "[MU] Micron 315b_y52q Rev.G Table 8 — extended 16B. link ECC off / DVFSC off / FSP 필수"},
-  { 2,   3733,   4267,  23,  12, false, "[MU] Micron 315b_y52q Rev.G Table 8 — extended 16B 상한 4267"},
+  { 2,   3200,   3733,  20,  11, false, "[MU] Micron 315b_y52q Rev.G Table 9 (16-Bank Operation @ 4.3 Gb/s) — RL Set 1 / WL Set A — extended 16B. link ECC off / DVFSC off / FSP 필수. ★ **2026-08-27 출처 정정 (S4)**: 종전엔 `Table 8` 이라 적었으나 Y52Q Rev G 의 Table 8 은 축자 'DQ; DMI; Parity and DBI Rx Mask and Single Input Pulse Specifications' 즉 **SI 마스크 표**다. RL/WL 이 실제로 있는 표는 `Table 9: 16-Bank Operation @ 4.3 Gb/s` 이고 `RL Set 1/2/3 = 20/22/24` (MR2[3:0]=1100) · `WL Set A/B = 11/19` (MR1[7:4]=1100) 를 준다 — 우리 20/11 은 **Set 1 / Set A** 다 (Set 을 명시해야 재현 가능하다). ⚠ 같은 저장소의 `org.csv:19` 는 같은 기능에 이미 `Table 9` 를 옳게 인용하고 있었다 — 두 params 파일이 같은 문서의 같은 표를 서로 다른 번호로 불렀다"},
+  { 2,   3733,   4267,  23,  12, false, "[MU] Micron 315b_y52q Rev.G Table 9 (16-Bank Operation @ 4.3 Gb/s) — RL Set 1 / WL Set A — extended 16B 상한 4267. 출처 정정은 위 행 참조 (Table 8 -> Table 9). 이 행의 23/12 는 4267 열의 `RL Set 1 = 23` (MR2[3:0]=1101) / `WL Set A = 12` (MR1[7:4]=1101) 다"},
 };
 
 // --- 밀도별 refresh / RFM — params/timing_refresh.csv --------------------
@@ -319,15 +362,15 @@ inline static const std::map<std::string, SpeedPoint> timing_presets = {
   {"LPDDR5X_6400_4to1",      {6400, 4}},  // [DS] JEDEC speed bin
   {"LPDDR5X_7500_4to1",      {7500, 4}},  // [DS] JEDEC speed bin
   {"LPDDR5X_8533_4to1",      {8533, 4}},  // [DS] JEDEC speed bin — JESD209-5C 최대
-  {"LPDDR5X_9600_4to1",      {9600, 4}},  // [EST] Micron 스피드그레이드 -020 — JEDEC 빈이 아니다. RL/WL 외삽 -> sweep 대상
+  {"LPDDR5X_9600_4to1",      {9600, 4}},  // [EST] Micron 스피드그레이드 -020 — JEDEC **DRAM RL/WL 빈**이 아니다 (모듈 등급명 `PC5-9600` 은 JESD328-J0-RCA_v1.0 §4 에 실재하며 NOTE 2 가 "speed grades" 라 칭한다 — 2-rank 구성 한정). RL/WL 외삽 -> sweep 대상
 };
 
 // --- 전압 (V) — params/voltage.csv --------------------------------------
 inline static const std::map<std::string, VoltageSpec> voltage_presets = {
   {"VDD1", {1.70, 1.80, 1.95}},   // [DS] 전 문서 공통 Features
   {"VDD2H", {1.01, 1.05, 1.12}},   // [DS] 전 문서 공통 Features
-  {"VDD2L", {0.87, 0.90, 0.97}},   // [DS] 전 문서 공통 Features
-  {"VDDQ", {0.47, 0.50, 0.57}},   // [DS] [DS-A] Y52Q Rev G Table 16/19 Note 5 (전 문서 공통 Features 도 typ 0.50)
+  {"VDD2L", {0.87, 0.90, 0.97}},   // [DS] [DS-A] Y52Q Rev G Features / Table 16 (WT) Note 5
+  {"VDDQ", {0.47, 0.50, 0.57}},   // [DS] [DS-A] Y52Q Rev G Table 16 (WT) Note 5 (전 문서 공통 Features 도 typ 0.50)
 };
 
 // --- IDD (mA) — params/idd.csv ------------------------------------------
@@ -701,5 +744,5 @@ inline static const std::map<std::pair<std::string, std::string>,
 //   t_typ_hi_C = -1 : typ 점이 없다 / t_max_lo_C = -1 : max 점이 없다(=basis 미확인)
 inline static const std::map<std::string, std::pair<int, int>> idd6_basis = {
   {"DSA_8Gb_WT", {65, 85}},
-  {"DSC_16Gb_AUT", {-1, -1}},
+  {"DSC_16Gb_AUT", {25, 95}},
 };

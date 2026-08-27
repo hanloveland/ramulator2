@@ -105,6 +105,42 @@ namespace Ramulator {
 // #   ⚠ 근거 등급이 **P3(기술 보도)** 이므로 "확인됨" 이 아니라 "업계 보도 수준" 으로
 // #     표기할 것. 실제 냉각 경계 확인은 X-05 로 남긴다.
 // #
+// #
+// # ★★ **[2026-08-27 / CAMM-XCHECK S2] SOCAMM2 Raw Card A0 이 허용하는 DRAM 패키지는
+// #   이 표의 어느 행도 아니다 — 원문 §3 SDRAM Configuration 축자:**
+// #
+// #     Raw Card | Supported DRAM Outline (Width x Length) Max. (mm) | # of Bank groups/Banks
+// #              | SDRAM Package Type | Package Type | MO-338 Pattern
+// #     ---------+---------------------------------------------------+------------------------
+// #       A0     | 12.5 x 15.1  | BG Mode : 4/4 · 16B Mode: 16/1 · 8B Mode: 8/1
+// #              | **315 Ball FBGA** | 2-Die / 4-Die / 8-Die / **16-Die** Dual Channel | A
+// #
+// #   그리고 §6 General Layout 축자: **"x128 (8x16) SOCAMM2
+// #   315-ball SDRAMs"** · Figure 2 축자: **"Figure 2 — LPDDR5/5X SOCAMM2
+// #   Four Packages
+// #
+// #   -> 정합 실장은 **4 패키지 x 2 서브채널 = x128**
+// #      패키지 타입은 **2/4/8/16-Die Dual Channel** 중 하나다.
+// #
+// #   따라서 이 표의 행들에 대해:
+// #     · `441ball_EK` (14.0 x 14.0) — **아웃라인 초과**. RC-A0 DRAM 패키지가 아니다.
+// #       ⚠ 그런데 **[REF] §4.1 의 T3-5 앵커가 바로 이 부품**이고 그것은 `441-Ball
+// #         Quad-Channel`(x64) 이다. 그래서 이 행은 **대조군/앵커 전용**으로 남긴다.
+// #         제거하면 검증된 앵커(490.6 mW x 4 = 1.96 W
+// #     · `315ball_DS` (dies=1) — §3 의 Package Type 열거에 **1-Die 항목이 없다**
+// #       (2/4/8/16-Die Dual Channel 뿐). 단일 die 컴포넌트이지 SOCAMM2 패키지가 아니다.
+// #     · `socamm2_16high_stack` — 이것이 정합 행(16-Die Dual Channel)이나 θ 가 **영구
+// #       TBD** 다 (E-20
+// #       `12.5 x 15.1` (max) 을 준다. `size_mm` 을 채웠다.
+// #
+// #   ⚠⚠ **폭 불변식**: 정합 실장은 `packages x channels_per_package x 16 = 128` 을
+// #     만족한다 (4 x 2 x 16). `module.yaml` 의 `thermal_loop.fixed` 는 `4 x 4` = **x256**
+// #     이고
+// #     내적 정합이지만 **SOCAMM2 모듈은 아니다.** `ThermalModel` 이 이 곱을 검사해
+// #     경고를 낸다 (던지지 않는다 — 앵커가 죽으므로).
+// #   ⚠ **모듈 높이 14.0 mm 와 441-ball 의 14.0 mm 를 혼동하지 말 것.** 전자는 SPD
+// #     byte 230 축자 `SOCAMM2 module height (14.0 mm)` 이고 후자는 패키지 폭이다.
+// #     같은 숫자이지만 무관하다.
 // # `dies` = 패키지 안의 die 수. **주의**: 이것은 `org.csv` 의 `dies_per_rank` 와
 // #   다른 축이다 — 여기서는 열원의 개수
 // #   패키지 전력은 그 패키지에 속한 **채널**의 전력 합으로 구한다.

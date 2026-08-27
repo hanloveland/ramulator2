@@ -196,6 +196,12 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   혼합 구간(65<T<85)에서 부분 스케일이 조용히 일어나는 것을 막는다.
     double s_idd6_basis_max_fraction = 1.0;
     double s_idd6_scale_applied = 1.0;
+    // basis 사다리를 **경고문에 인용**하기 위해 보관한다. 종전 판은 [DS-A] 의 온도를
+    // 하드코딩해서 DSC 실행에 틀린 사실을 인쇄했다. stat 으로 등록하지 않는다 —
+    // 골든 텍스트에 이미 경고문으로 들어가므로 이중 노출이다.
+    int s_idd6_basis_t_typ = -1;
+    int s_idd6_basis_t_max = -1;
+    std::string s_idd6_basis_set;
     int    m_dies_per_rank = 1;
     std::string m_org_preset_name;
     // 어느 (state,rail) 차분이 클램프됐는지 — 횟수만으로는 원인을 특정할 수 없다.
@@ -3989,7 +3995,14 @@ class LPDDR5X : public IDRAM, public Implementation {
         auto rit = t6->second.find(rail);
         if (rit == t6->second.end()) {
           // 표에 그 레일의 온도 계열이 없으면 IDD2N 플로어를 쓴다. 두 경우가 있다:
-          //   (a) [DS-C] automotive 표에 VDD2L/VDDQ 가 아예 없다.
+          //   (a) [DS-C] automotive 표는 그 두 레일의 **온도 계열을 주지 않는다.**
+          //       ⚠ **[2026-08-27 정정]** 종전 주석은 "표에 **아예 없다**" 였고 그것은
+          //       거짓이다: Table 9 는 25 C 행에서만 `(See Note 4)` 로 비우고
+          //       **95/105/125 C 행에는 `IDD62L VDD2L = 0.20` / `IDD6Q VDDQ = 0.60` 을
+          //       인쇄한다.** 그런데 같은 표의 Note 4 는 축자로 "VDD2L and VDDQ power
+          //       rails are not used during power-down self refresh." 다 — **데이터시트가
+          //       자기모순**이다. 25 C 점이 없어 곡선을 세울 수 없고 스펙이 "안 쓴다" 고
+          //       적으므로 **플로어를 쓰는 동작은 그대로 옳다** — 사유만 정정한다.
           //   (b) [M4] VDD2L/VDDQ 는 **의도적으로 제외**했다 — 0.01/0.03 은 데이터시트
           //       표기 하한이고 85C 의 0.2/0.6 은 IDD2N 과 같은 플로어라, 그 둘을
           //       지수로 이으면 B=0.1498/C 가 나와 125C 에서 VDDQ 240 mA(플로어의
@@ -4069,6 +4082,13 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   (MR4 param / I7-PD 배치 / m_blocked 초기화 / 이것).
         //   여기서는 **f 만 확정**하고, 실제 곱셈은 P4-15 블록에서 한다.
         s_idd6_basis_max_fraction = f;
+        // ⚠ **아래 basis 경고문이 온도를 인용한다.** 종전 판은 `[DS-A] Table 18/21 Note 1:
+        //   25/45/65 C are typical ..., 85 C is the maximum` 을 **하드코딩**했다. 그래서
+        //   `idd6_preset=DSC_16Gb_AUT` (basis {25, 95}) 로 돌리면 경고가 **틀린 사실을
+        //   말했다** — DS-A 의 온도를 DSC 실행에 인쇄했다. 실제 사다리를 넘겨 준다.
+        s_idd6_basis_t_typ = (bit != idd6_basis.end()) ? bit->second.first  : -1;
+        s_idd6_basis_t_max = (bit != idd6_basis.end()) ? bit->second.second : -1;
+        s_idd6_basis_set   = t6_set;
         for (int i = 0; i < m_voltages.size(); i++) {
           const std::string key = "IDD6_" + std::string(m_voltages(i));
           // 일반 스케일 루프에서 **제외**한다 — P4-15 블록이 basis 가중으로 직접 적용한다.
@@ -4160,17 +4180,18 @@ class LPDDR5X : public IDRAM, public Implementation {
           }
           if (f6 > 0.0 && f6 < 1.0) {
             m_logger->warn(
-                "{}: current.temperature_C = {:.1f} sits in the IDD6 basis-transition zone, "
-                "so the interpolated IDD6 BLENDS a typical-basis point with a "
-                "maximum-basis point ([DS-A] Table 18/21 Note 1: 25/45/65 C are typical "
-                "reference-only values, 85 C is the maximum guaranteed value). "
+                "{}: current.temperature_C = {:.1f} sits in the IDD6 basis-transition zone "
+                "of idd6_preset '{}', whose datasheet basis ladder is: <= {} C typical "
+                "(reference-only), >= {} C maximum guaranteed. The interpolated IDD6 "
+                "therefore BLENDS a typical-basis point with a maximum-basis point. "
                 "current.idd_scale = {:.3f} is a max->typical conversion, so it is applied "
                 "with weight f = {:.3f} (effective IDD6 scale {:.4f}), not in full. Neither "
                 "zero nor full weight is exactly right here - label idd6_* from this run "
                 "[EST], and prefer a temperature outside the transition zone when the "
                 "scale sweep is what you are reporting. Before 2026-08-23 this run applied "
                 "the FULL scale to a typical-basis value, i.e. a double discount.",
-                get_name(), m_temperature_C, m_idd_scale, f6, scale6);
+                get_name(), m_temperature_C, s_idd6_basis_set,
+                s_idd6_basis_t_typ, s_idd6_basis_t_max, m_idd_scale, f6, scale6);
           }
         }
         m_logger->warn(
