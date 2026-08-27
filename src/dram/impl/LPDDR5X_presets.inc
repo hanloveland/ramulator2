@@ -64,7 +64,7 @@ inline static const std::map<std::string, Organization> org_presets = {
   // J4 = CS3_A
   // **주소지정 자체가 불가능**하다. rank<=4 는 이 셋으로 3 중 확증된다.
   {"LPDDR5X_pkg_x32_2ch_1r_8Gb",           {  8192, 16, { 2,  1,  4,  4,  32768,   1024}}},  // [DS] DS-A 512M32 D1 — 16 Gb 패키지
-  {"LPDDR5X_pkg_x64_4ch_1r_8Gb",           {  8192, 16, { 4,  1,  4,  4,  32768,   1024}}},  // [DS] DS-A 512M64 D2 — 32 Gb 패키지
+  {"LPDDR5X_pkg_x64_4ch_1r_8Gb",           {  8192, 16, { 4,  1,  4,  4,  32768,   1024}}},  // [DS] DS-A 512M64 D2 — 32 Gb 패키지. ⚠⚠ **[2026-08-28 / D6] 이것은 SOCAMM2 부품이 아니다.** `ch=4` 즉 **quad-channel (x64)** 이고, `JESD328-J0-RCA_v1.0` §3 이 Raw Card A0 의 SDRAM Package Type 으로 허용하는 것은 **315 Ball FBGA · 2/4/8/16-Die Dual Channel (x32)** 뿐이다. 이 preset 은 **컴포넌트 레벨 대조군**이다 — [REF] §4.1 의 T3-5 앵커가 이 부품(441-ball EK)이므로 제거하면 검증된 앵커가 죽는다. ⚠ 모듈 레벨 결론에 인용 금지. `thermal.csv` 의 §3 블록 참조
   {"LPDDR5X_pkg_x64_4ch_1r_16Gb",          { 16384, 16, { 4,  1,  4,  4,  65536,   1024}}},  // [DS] DS-C 1G64 D4 — 64 Gb 패키지
   {"LPDDR5X_pkg_x64_4ch_2r_16Gb",          { 16384, 16, { 4,  2,  4,  4,  65536,   1024}}},  // [DS] DS-C 2G64 D8 — 128 Gb 패키지
   // [ORG-02] 비활성 — row 가 2의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라낸다
@@ -117,8 +117,38 @@ inline static const std::map<std::string, Organization> org_presets = {
   // (2) 같은 문서 §4 축자 "LPDDR5/5x 16DP
   // 산술 폐합: 16 die / 2 서브채널 = 8 die/채널; 8 / 4 rank = **채널·rank 당 x8 die 2 개 = x16**
   // (= §1 의 x32 패키지 = 2 x x16 ✓). 4DP -> 1 die x16 ✓ / 8DP -> 2 die x8 ✓.
-  // 독립 확증: JESD328 Table 1 `LP5 SDRAMs supported` 의 `16Gb: ... 128Gb (8x8)
+  // 독립 확증 (1): JESD328 Table 1 `LP5 SDRAMs supported` 의 `16Gb: ... 128Gb (8x8)
   // 가 RCA §4 의 `4->x16 / 8->x8 / 16->x8` 짝과 완전 일치한다.
+  // ★ 독립 확증 (2) — **[2026-08-28 / D8] 같은 315-ball 계열의 자매 raw card 가 조직을 표로 준다.**
+  // `JESD318-F0-RCE_v2.0` §1 Scope 축자: `defines the design detail of eight x16 subchannels
+  // from four 315-ball dual channel` — **RCA A0 와 동일 토폴로지**(4 패키지 x 2 채널 = 8 서브채널).
+  // 같은 문서 `Table 2 — CAMM2 Module Configuration` 축자 (관련 열만):
+  // Package Density(Gb) | Die/Pkg | Ch/Pkg | I/O per Die | **CS Per Channel** | Ch Org
+  // 32          |    2    |   2    |     16      |        1           |  8x16
+  // 64          |    4    |   2    |     16      |        2           |  8x16
+  // 128          |    8    |   2    |    **8**    |        2           | **8x(2x8)**
+  // 256          |   16    |   2    |    **8**    |      **4**         | **8x(2x8)**
+  // -> `CS Per Channel` = **채널당 rank 수**이고
+  // 구성**됨을 뜻한다. 즉 우리 `rank=4
+  // **1 차 문서로 확증**되고 `8 rank x x16 1` 대안은 다시 배제된다.
+  // ⚠ 그러나 그 표는 **CAMM2** 모듈이다 (`Package Per CAMM2`
+  // MO-357`; SOCAMM2 는 MO-338A). 패키지 계열은 같고 모듈은 다르다 -> **보강 출처**로만 쓴다.
+  // ⚠⚠ **[2026-08-28 / D6] 그리고 그 보강은 16DP 에 대해 한 단계 더 약하다 — CAMM2 계열
+  // **내부에서** 상한이 어긋난다.** `JESD318B` (CAMM2 **Common** Standard) Table 1 축자:
+  // `LP5 SDRAMs supported          32 Gb (2x16)
+  // -> **`256 Gb (16x8)` 행이 없다.** 그런데 위에 인용한 `JESD318-F0-RCE_v2.0` (raw card E
+  // **부속서**) Table 2 에는 `256 Gb / 16 die` 행이 **있다.** 즉 **부속서가 공통 표준의
+  // 사다리를 초과한다.**
+  // -> 따라서 RCE Table 2 의 `CS Per Channel = 4` 행은 **CAMM2 공통 표준이 열거하지 않는
+  // 구성**이다. `CS Per Channel = rank` 라는 **매핑 논리**는 4 행 전체에서 일관되므로
+  // 그 논리의 보강으로는 유효하지만
+  // 쓸 수 없다.**
+  // ⚠ 반대 방향으로는 흥미롭다: SOCAMM2 (`JESD328` Table 1) 는 `256Gb(16x8)` 과
+  // `512Gb(16x8)` 을 **싣는다** — 즉 **16DP 는 LP5 모듈 계열에서 SOCAMM2 쪽이 더 넓다.**
+  // ⚠ 16 Gb die 에서는 두 스펙이 정확히 일치한다: 패키지 256 Gb · 모듈 **128 GB** · `16x8`.
+  // ⚠⚠ 같은 표의 `Signal Loading` 열(CK / C-A / CS / DQ-DQS)은 **전사하지 않았다** — `-layout`
+  // 추출에서 헤더가 뭉개져 열 대응이 모호하고
+  // **bbox 로 확인하지 않은 표 값은 전사하지 않는다.**
   // -> 대안 후보 `8 rank x x16 die 1 개` 는 **죽는다** (CS[3:0] 4 핀 · §1 up to 4 Rank ·
   // byte 234 최대 4 package rank · Table 1 사다리에 `8x16` 항목 부재).
   // ⚠⚠ **`SPD byte 234` 를 단독 근거로 쓰지 말 것.** 그 바이트는 DP 를 인코딩하지 **않는다** —
@@ -178,6 +208,23 @@ inline static const std::map<std::string, std::string> die_arrangement_presets =
 };
 
 // --- 코어 AC 타이밍 (ns 기준) — params/timing_core.csv -------------------
+// ⚠⚠ **[2026-08-28 / D6] 우리 모델은 `8B Mode` 를 다루지 않는다 — 스펙은 그것을 A0 구성에 포함한다.**
+// `JESD328-J0-RCA_v1.0` §3 SDRAM Configuration 의 `# of Bank groups/Banks in a Group` 열 축자:
+// `BG Mode : 4/4` · `16B Mode: 16/1` · **`8B Mode: 8/1`**
+// 우리 `params/org.csv` 의 `bank_mode` 는 **`BG` 11 행 + `16B` 3 행**이고 `8B` 는 **0 행**이다.
+// -> Raw Card A0 이 지원한다고 열거한 세 모드 중 **하나를 한 번도 돌리지 않는다.**
+//
+// ⚠ 그리고 8B mode 는 타이밍이 다르다 — 이 파일 자신이 두 곳에서 그것을 적고 있다:
+// `nRRD` note 축자 `LPDDR5 는 5.00ns / **8B mode 는 10.00ns**`
+// `nFAW` note 축자 `LPDDR5 는 20.00ns`
+// 그리고 `timing_refresh.csv` 헤더가 `tPBR2ACT 7.5 ns (BG/16B 한정
+// -> 즉 **8B 값 일부는 이미 알고 있으면서 축을 만들지 않았다.**
+//
+// ⚠⚠ **왜 지금 넣지 않는가**: 8B mode 는 `bank=8
+// 바뀌고 (`nRRD`/`nFAW`/`tPBR2ACT` 가 함께 움직인다)
+// 재검토해야 한다. **파라미터 한 줄이 아니라 모델 확장**이다.
+// -> 별 태스크로 남긴다. 그때까지 **"A0 지원 모드 전체를 평가했다" 고 쓰지 말 것** —
+// 우리가 평가한 것은 `BG` 와 `16B` 두 모드다.
 // ---------------------------------------------------------------------------
 // P3-01/05 : LPDDR5X 코어 AC 타이밍 (ns 기준)
 //
@@ -262,6 +309,27 @@ inline static const std::vector<SpeedBin> speed_bins = {
 };
 
 // --- 밀도별 refresh / RFM — params/timing_refresh.csv --------------------
+//
+// ⚠⚠ **[2026-08-28 / D2] 이 파일은 절반이 보유 문서로 검증되고 절반은 근거가 0 인데
+// 표시되어 있지 않았다.** 표시한다.
+//
+// ✅ **검증된 쪽 — `tRFCab` / `tRFCpb` / `tPBR2PBR`** (보유 데이터시트 3 종 축자 대조
+// 8 Gb  `210 / 120 / 90`  — [DS-A] Y52Q Rev G **Table 5**
+// 12 Gb  `280 / 140 / 90`  — [DS-B] Y4BM Rev D  Table 4
+// 16 Gb  `280 / 140 / 90`  — [DS-C] Y42M Rev B  Table 4
+// 그리고 헤더의 `tPBR2ACT 7.5 ns (BG/16B 한정
+// 두 열로 확인된다.
+//
+// ❌ **근거가 0 인 쪽 — `tRFMab_ns` / `tRFMpb_ns`**:
+// 측정: `tRFM` 문자열이 보유 데이터시트 3 종과 `JESD328`/`RCA` 에서 **전부 0 회**다.
+// Micron 의 Table 4/5 는 refresh 4 항목만 싣고 **tRFM 을 아예 인쇄하지 않는다.**
+// -> `source` 가 `JESD209-5C T240` 을 가리키는데 그 문서는 **이 머신에 없다**.
+// `params/refresh_budget.csv` 의 `[DS-SKX]` 와 **같은 부류의 잔여**이고
+// **`JESD209-5C` 한 문서로 동시에 닫힌다** (같은 handoff 묶음).
+// ⚠ `-1` 은 "미상" 표식이고 8 Gb 행만 `210 / 170` 을 갖는다 — 그 두 값도 `T240` 경유이므로
+// 같은 등급이다. 값을 지우지 않는다 (지우면 RFM 연구가 불가능해진다). 등급만 정직하게 적는다.
+// ⚠ 논문에서 `tRFM` 을 인용할 때는 **"JESD209-5C 경유
+// `tRFCab`/`tRFCpb`/`tPBR2PBR` 은 보유 문서로 직접 확인되므로 그 제한이 없다.
 // ---------------------------------------------------------------------------
 // P3-01 : 밀도별 refresh / RFM 타이밍 (BG / 16B mode
 //
