@@ -196,7 +196,7 @@ inline static const std::vector<std::pair<std::string, CoreAC>> core_ac_ns = {
   {"nRPpb",    { 18.00f, 2}},         // [DS] JESD209-5C T381
   {"nRPab",    { 21.00f, 2}},         // [DS] JESD209-5C T381
   {"nRAS",     { 42.00f, 3}},         // [DS] JESD209-5C T381 — tRAS max = min(9*tREFI*rate 70.2us) 는 미모델
-  {"nWR",      { 34.00f, 3}},         // [DS] JESD209-5C T381
+  {"nWR",      { 34.00f, 3}},         // [DS] JESD209-5C T381 — ★ **[2026-08-27 / D7] byte mode 에는 타이밍 대가가 있고 우리 모델에 x8/x16 축이 없다.** [DS-A] Y52Q Rev G 축자: `nWR x16/x8   32/34   MR2[7:4] = 1100   37/39   MR2[7:4] = 1101` -> x8 이 **두 지점 모두에서 정확히 +2 nCK** 다. ⚠⚠ **그러나 그 값은 우리 격자에 적용할 수 없다**: 그 행은 `Table 9: 16-Bank Operation @ 4.3 Gb/s` 즉 **extended 16B** 표이고 지점이 **3733 / 4267 Mb/s** 뿐이다. 우리 전력·타이밍 격자는 **7500~9600** 이고 그 지점의 x8 nWR 은 **[DS-A] 전문에서 미공개**다 (`nWR` 이 x8 과 함께 나오는 줄은 전 문서에서 line 596 **한 곳**뿐). -> 6400 IDD 공백과 **같은 부류**다: 코드 결함이 아니라 **데이터 공백**이다. ⚠ 그래서 `dies_per_rank=2 / die_arrangement=byte_slice` preset 의 타이밍은 x16 값을 쓰고 있고, 그것은 **x8 에 대해 낙관적**이다 (nWR 이 2 nCK 짧다). 그 방향을 결과 서술에 명기할 것. ⚠ 로더가 이 CSV 의 모든 행에 `ns` 를 요구하므로 `nWR_x8_adder_nCK` 같은 nCK 단위 행을 만들 수 없다 — x8 축을 넣으려면 스키마 확장이 선결이고, 그 전에 7500~9600 의 x8 nWR 을 확보해야 한다 (X 과제).
   {"nRRD",     {  3.75f, 2}},         // [DS] JESD209-5C T396 LPDDR5X BG/16B — LPDDR5 는 5.00ns / 8B mode 는 10.00ns
   {"nFAW",     { 15.00f, 0}},         // [DS] JESD209-5C T396 LPDDR5X BG/16B — LPDDR5 는 20.00ns. tFAW = 4 x tRRD 로 의도적 non-binding
   {"nWTRS",    {  6.25f, 4}},         // [DS] JESD209-5C T381
@@ -374,6 +374,18 @@ inline static const std::map<std::string, VoltageSpec> voltage_presets = {
 };
 
 // --- IDD (mA) — params/idd.csv ------------------------------------------
+// ⚠⚠ **[2026-08-27 / D7] IDD4RQ 의 특성화 부하와 SOCAMM2 의 넷 환경이 다르다 — 인터커넥트 항이 없다.**
+// 데이터시트 Note 4 축자: `IDD4RQ value is reference only. Typical value.
+// **Output load = 5pF; RON = 40 ohms**; TC = 25°C` -> **집중 용량 부하**다.
+// 그런데 `JESD328` §7.3 Table 11 은 Data Bus 를 **전송선**으로 정의한다:
+// `Motherboard Length 40mm / Motherboard Impedance 40 Ω / Routing Type Stripline /
+// Driver 34 Ω SDRAM with SDRAM package / One SOCAMM2
+// RCA A0 의 실제 모듈측 DQ 트레이스는 **7.45~7.85 mm** (RCA Table 3).
+// -> 우리는 IDD 를 그대로 적분하고 **모듈/보드 인터커넥트 항이 없다.**
+// ⚠ **수치를 고치지 않는다.** 1 차 추정상 오차는 ~1.6x 이내이고 **부호가 미정**이다
+// (집중 부하가 전송선보다 크게도 작게도 나올 수 있다). 방향을 주장하려면 실제 S-parameter
+// 또는 SI 시뮬레이션이 필요하고 그것은 이 연구의 범위 밖이다.
+// -> VDDQ 항을 인용할 때 이 각주를 병기할 것.
 // ---------------------------------------------------------------------------
 // P4-02 : IDD 전류 (mA)
 //
@@ -721,6 +733,14 @@ inline static const std::map<std::string,
     {"VDD1", {{25, 0.27}, {95, 3.7}, {105, 4.8}, {125, 8.0}}},
     {"VDD2H", {{25, 0.6}, {95, 16.0}, {105, 23.0}, {125, 45.0}}},
   }},
+  {"DSB_12Gb_WT", {
+    {"VDD1", {{25, 0.25}, {85, 3.0}}},
+    {"VDD2H", {{25, 0.45}, {85, 9.0}}},
+  }},
+  {"DSB_12Gb_IT", {
+    {"VDD1", {{25, 0.25}, {95, 3.7}}},
+    {"VDD2H", {{25, 0.45}, {95, 12.0}}},
+  }},
 };
 
 // [D6] 레일별 보간 모드. `step` 은 zero-order hold — 그 온도 이하 최대
@@ -732,6 +752,10 @@ inline static const std::map<std::pair<std::string, std::string>,
   {{"DSA_8Gb_WT", "VDD2H"}, "exp"},
   {{"DSA_8Gb_WT", "VDD2L"}, "step"},
   {{"DSA_8Gb_WT", "VDDQ"}, "step"},
+  {{"DSB_12Gb_IT", "VDD1"}, "exp"},
+  {{"DSB_12Gb_IT", "VDD2H"}, "exp"},
+  {{"DSB_12Gb_WT", "VDD1"}, "exp"},
+  {{"DSB_12Gb_WT", "VDD2H"}, "exp"},
   {{"DSC_16Gb_AUT", "VDD1"}, "exp"},
   {{"DSC_16Gb_AUT", "VDD2H"}, "exp"},
 };
@@ -744,5 +768,7 @@ inline static const std::map<std::pair<std::string, std::string>,
 //   t_typ_hi_C = -1 : typ 점이 없다 / t_max_lo_C = -1 : max 점이 없다(=basis 미확인)
 inline static const std::map<std::string, std::pair<int, int>> idd6_basis = {
   {"DSA_8Gb_WT", {65, 85}},
+  {"DSB_12Gb_IT", {25, 95}},
+  {"DSB_12Gb_WT", {25, 85}},
   {"DSC_16Gb_AUT", {25, 95}},
 };

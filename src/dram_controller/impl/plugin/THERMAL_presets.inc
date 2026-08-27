@@ -112,6 +112,26 @@ namespace Ramulator {
 // #     유효 θ 가 병렬합 1.94 와 같은 자릿수까지 내려간다.
 // #   -> **"공기냉각·무방열" 은 가정이 명시된 하나의 케이스로 격하**하고
 // #      케이스를 밴드의 반대 끝으로 추가한다. 두 끝점 사이가 P7 결론의 폭이다.
+// #   ✗✗ **[2026-08-27 / D7-a 반증] "JESD328 §3 이 액랭을 명시한다" 는 오독이다 — P3 등급 유지.**
+// #     §3 의 실제 축자는 이것뿐이다:
+// #       "SOCAMM2 is intended for use in these environments:
+// #          • General data center environments for server systems that have heating and
+// #            **air/liquid** conditioning.
+// #          • High-end workstations for AI environments."
+// #     ⚠ 절 제목이 문자 그대로 `Environmental **Requirements**` 이고 본문에 `liquid` 가 들어
+// #       있어서 **문서 하나만 열면 거의 확실히 통과한다.** 무너뜨리는 증거는 JESD328 **밖**에 있다:
+// #       `JESD318B` §2 가 **같은 문장 틀**을 쓴다 — 축자 "CAMM2s are intended for use in these
+// #       environments: • Mobile computing ... • Standard office environments for desktop and
+// #       AIO systems that have **heating and air conditioning**."
+// #       -> `air/liquid conditioning` 은 그 문장을 데이터센터용으로 확장한 것이고 지칭 대상은
+// #          **건물 공조(HVAC)** 다. **모듈 콜드플레이트가 아니다.**
+// #     측정: 전 코퍼스(JEDEC 12 + LP 데이터시트 3)에서 `cold plate` **0** · `coldplate` **0** ·
+// #       `coolant` **0** · `liquid` **1** (그 1 회가 위 문장이다).
+// #     규범 강도도 `is intended for use` **서술**이고 §3 에 `shall`/`must`/`should` **0 건**이다
+// #       (§3 의 유일한 실제 요구사항은 Table 2 의 TOPR/TSTG 다).
+// #     ⚠⚠ **놓쳤다면 P3 소문이 P1 규범으로 승격되고 P7 열 결론의 물리적 전제 자체가 뒤집힌다**
+// #       — 자연대류 ↔ 액랭은 유효 θ 가 **125 ↔ 1.94** 로 두 자릿수 차이다. 값 하나가 아니라
+// #       경계조건이 바뀌는 유형이다.
 // #   ⚠ 근거 등급이 **P3(기술 보도)** 이므로 "확인됨" 이 아니라 "업계 보도 수준" 으로
 // #     표기할 것. 실제 냉각 경계 확인은 X-05 로 남긴다.
 // #
