@@ -358,6 +358,44 @@ class ThermalModel : public IControllerPlugin, public Implementation {
             m_pkg_declared, m_n_pkg, m_n_ch, m_ch_per_pkg);
       }
       if (m_pkg_declared <= 0) m_pkg_declared = m_n_pkg;
+
+      /*** [CAMM-XCHECK R3-AR2a-03] **폭 불변식 — 조용한 x256 을 드러낸다** *********
+       * `packages` 와 `channels_per_package` 는 **독립 파라미터**이고 코드가 그 곱을
+       * 검사하지 않았다. 그래서 `packages: 4` × `channels_per_package: 4` × 16 bit =
+       * **x256** 이 조용히 만들어졌다 — JEDEC SOCAMM2 는 `x128 (x16, 8 channels)` 다
+       * (JESD328 Table 1 축자 `Module Organization  LPDDR5(x), x128 (x16, 8 channels)`).
+       *
+       * ⚠ **이것을 던지지 않고 경고로 두는 이유**: 현재 조합은 **틀린 것이 아니라 다른
+       *   것**이다. `441ball_EK` 는 **quad-channel(x64)** 부품 패키지이므로 `cpp = 4` 는
+       *   **그 패키지에 대해 맞고**, [REF] §4.1 의 T3-5 앵커(`490.6 mW × 4 = 1.96 W`)가
+       *   바로 그 곱을 요구한다. 즉 이 격자는 **컴포넌트 패키지 4 개의 앙상블**이고
+       *   SOCAMM2 모듈이 아니다 — `results/P7_thermal_map.md` 가 첫머리에서 이미
+       *   "패키지 레벨" 이라고 범위를 선언한다.
+       *   -> 던지면 **검증된 앵커가 죽는다.** 경고는 그 사실을 드러내면서 살려 둔다.
+       *
+       * ⚠ SOCAMM2 정합 실장은 `315-ball x32 = 2 ch` × 4 패키지 = **x128** 이다. 그러나
+       *   그 실행에 필요한 열 프리셋(`socamm2_16high_stack`)의 θ 는 **영구 TBD** 다
+       *   (ERRATA E-20 — NDA 게이트). 그래서 지금은 **바꿀 수 없고**, 바꾸면 선형 외삽을
+       *   골든으로 굳히게 된다 (R3-AR2a-05 가 DEFER 로 판정한 이유).
+       ***********************************************************************/
+      {
+        const int declared_width = m_pkg_declared * m_ch_per_pkg * 16;
+        if (declared_width != 128) {
+          m_logger->warn(
+              "ThermalModel [R3-AR2a-03]: packages({}) x channels_per_package({}) x 16 bit "
+              "= x{}, but JEDEC SOCAMM2 is x128 (JESD328 Table 1: \"Module Organization "
+              "LPDDR5(x), x128 (x16, 8 channels)\"). This grid is therefore an ENSEMBLE OF "
+              "{} COMPONENT PACKAGES, not a SOCAMM2 module - do not report its absolute "
+              "numbers as module-level. That is not necessarily an error: 441ball_EK is a "
+              "quad-channel (x64) component package, so channels_per_package = 4 is correct "
+              "FOR THAT PART and the T3-5 anchor ([REF] section 4.1: 490.6 mW x 4 = 1.96 W) "
+              "requires exactly that product. A spec-consistent SOCAMM2 layout would be "
+              "315-ball x32 (= 2 channels) x 4 packages = x128, but the thermal preset that "
+              "run needs (socamm2_16high_stack) has no published theta and is permanently "
+              "TBD under NDA (ERRATA E-20). Keep the package-level scope declaration.",
+              m_pkg_declared, m_ch_per_pkg, declared_width, m_pkg_declared);
+        }
+      }
       if (m_coupling > 0.0 && m_pkg_declared < 2) {
         throw ConfigurationError(
             "ThermalModel: coupling_factor = {} > 0 but this run has only {} package(s), so "
