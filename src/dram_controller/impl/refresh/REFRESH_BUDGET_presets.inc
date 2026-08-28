@@ -110,10 +110,9 @@ inline static const std::vector<RefreshBudget> refresh_budgets = {
   {"01111B", 0.125, 8.0, 8, 9, 16, true},
 };
 
-// [P5-10] `refresh_rate_multiplier` 로 Table 239 행을 찾는다.
-//   ⚠ **없으면 nullptr 을 낸다 — 1x 로 조용히 떨어지지 않는다.** 그것이 이 저장소가
-//     반복해 겪은 "침묵의 기본값" 유형이고, 여기서 그러면 예산이 8 로 커져
-//     **스펙 위반을 위반으로 보고하지 못한다** (한도가 느슨해지는 방향이다).
+// `refresh_rate_multiplier` 로 Table 239 행을 찾는다.
+//   없으면 nullptr 을 낸다 — 1x 로 조용히 떨어지지 않는다. 1x 는 예산이 8 로 가장 커서
+//     한도가 느슨해지는 방향이고, 그러면 스펙 위반을 위반으로 보고하지 못한다.
 //   ⚠ `derating` 이 다른 두 행은 같은 rate_mult 를 가지므로 첫 일치(= derating 없음)를
 //     반환한다. derating 여부는 core timing 쪽 관심사다.
 //   ⚠ 부동소수 비교이므로 상대 허용오차를 쓴다 (3.3x -> 0.303 처럼 스펙이 반올림한
