@@ -8,7 +8,7 @@
 namespace Ramulator {
 
 /**
- * @brief  [P6-03] SOCAMM 모듈 인터리빙 매퍼 — `fine_interleave` / `module_affine`.
+ * @brief  SOCAMM 모듈 인터리빙 매퍼 — `fine_interleave` / `module_affine`.
  *
  * ## 무엇이 다른가
  *
@@ -29,9 +29,9 @@ namespace Ramulator {
  * 즉 모듈은 주소 공간의 분할 단위이지 타이밍/전력 노드가 아니다.
  *
  * ⚠ **채널 수가 2 의 거듭제곱이어야 한다.** 아니면 채널 비트를 자연스럽게 뽑을 수 없고
- *   상위 채널이 주소를 못 받는다 (조용히 부하가 0 이 된다). 그래서 거부한다 —
- *   이 저장소가 org.csv 의 row 개수에서 정확히 그 실패를 겪었다 ([ORG-02] 참조:
- *   row 가 2 의 거듭제곱이 아니라 주소 매퍼가 조용히 잘라냈다).
+ *   상위 채널이 주소를 못 받는다 (조용히 부하가 0 이 된다). 그래서 거부한다.
+ *   같은 함정이 org.csv 의 row 개수에도 있다 — row 가 2 의 거듭제곱이 아니면
+ *   주소 매퍼가 조용히 잘라낸다.
  */
 class SocammMapperBase : public IAddrMapper {
   public:
@@ -84,7 +84,7 @@ class SocammMapperBase : public IAddrMapper {
 };
 
 /**
- * @brief  [P6-03] 모듈 간 인터리빙 매퍼 — 채널 비트를 **어디서 뽑는가**만 다르다.
+ * @brief  모듈 간 인터리빙 매퍼 — 채널 비트를 **어디서 뽑는가**만 다르다.
  *
  * ## 두 매핑
  *
@@ -101,14 +101,14 @@ class SocammMapperBase : public IAddrMapper {
  *    그래도 별 이름으로 두는 이유는 **sweep 축에서 이름으로 지목**해야 하기 때문이고,
  *    "fine interleave" 가 기본 동작이라는 사실 자체가 결과다.
  *
- * 2. 처음에 이 매퍼를 쓸 때 채널 비트만 바꾸는 대신 **나머지 레벨의 순서까지 뒤집었다.**
- *    그러면 row 비트가 낮은 자리로 내려가 row 국소성이 파괴되고 런타임이 **8.4 배**
- *    (85,137 -> 711,728 cycles) 로 뛴다. 그것은 인터리빙의 성질이 아니라 **내 버그**였다.
+ * 2. **채널 비트만 옮기고 나머지 레벨의 순서는 건드리지 않는다.** 함께 뒤집으면
+ *    row 비트가 낮은 자리로 내려가 row 국소성이 파괴되고 런타임이 **8.4 배**
+ *    (85,137 -> 711,728 cycles) 로 뛴다 — 인터리빙의 성질이 아니라 매핑 오류다.
  *    -> 비채널 레벨의 순서는 RoBaRaCoCh 와 **동일하게** 유지한다 (col, 그다음 1..row).
  *
  * ⚠ `channels_per_module` 은 `MemorySystem.topology` 와 **같은 값이어야 한다.**
- *   두 곳에 따로 적히므로 갈릴 수 있다 — 이 저장소가 쌍 크기에서 정확히 그 사고를
- *   겪었다(런타임 97 배). P6-05 의 sweep 러너가 **한 곳에서 둘 다** 설정한다.
+ *   두 곳에 따로 적히므로 갈릴 수 있고, 갈리면 런타임이 수십 배로 뛴다.
+ *   sweep 러너(`scripts/run_sweep.py`)가 **한 곳에서 둘 다** 설정한다.
  *   기본값은 전 채널(= 모듈 1개 = 순수 fine interleave)이므로 안 적으면 안전하다.
  */
 class SocammFineInterleave final : public SocammMapperBase, public Implementation {

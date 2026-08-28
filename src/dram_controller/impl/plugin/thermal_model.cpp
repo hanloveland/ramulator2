@@ -14,51 +14,54 @@
 namespace Ramulator {
 
 /**
- * @brief  [P7-01 / P7-02] 패키지 lumped-RC 열 모델.
+ * @brief  패키지 lumped-RC 열 모델.
  *
  * ## 무엇을 하는가
  *
  *     구간마다 (기본 100 µs):
  *       P_pkg[p]   = ΣE(패키지 p 의 채널·랭크) / Δt          [W]
  *       ΔT_self[p] = P_pkg[p] × θ                            [°C]
- *       T_j[p]     = T_ambient + ΔT_self[p]                  (+ ΔT_coupling — P7-03)
+ *       T_j[p]     = T_ambient + ΔT_self[p]                  (+ ΔT_coupling)
  *
  * ## 왜 device impl 이 아니라 플러그인인가 ([PLAN] §2.6)
  *
  * 열 파라미터(θ, T_ambient, coupling)를 DRAM 표준 정의와 섞으면 §4 의 파라미터
  * 추적성이 무너진다. 그리고 플러그인이면 **열 모델을 config 한 줄로 끄고** 되먹임
- * 효과를 단독 분리 측정할 수 있다 (P7-08).
+ * 효과를 단독 분리 측정할 수 있다.
  *
  * ## 채널별 플러그인이 어떻게 패키지를 보는가
  *
  * 플러그인은 컨트롤러(=채널)마다 하나씩 생긴다. 그런데 패키지 전력은 **여러 채널의
- * 합**이고 결합(P7-03)은 **패키지 간**이다. 그래서 `m_channel_id == 0` 인 인스턴스
+ * 합**이고 결합은 **패키지 간**이다. 그래서 `m_channel_id == 0` 인 인스턴스
  * 하나만 **집계자**로 동작하고 나머지는 아무것도 하지 않는다. 집계자는 모든 채널을
  * `m_dram->sample_rank_energy_nJ(ch, ra)` 로 직접 표본한다 — 모든 컨트롤러가 **같은
  * IDRAM 객체**를 공유하므로 가능하다. 인스턴스 간 통신이 필요 없다.
  *
  * ⚠ **`channels_per_package` 는 여기서 파라미터로 받는다.** 메모리 시스템의
- *   `topology` 그룹(P6-01)과 **같은 값이어야 하지만 프로그램적으로 묶여 있지 않다** —
+ *   `topology` 그룹과 **같은 값이어야 하지만 프로그램적으로 묶여 있지 않다** —
  *   플러그인은 다른 컴포넌트의 config 그룹을 읽을 수 없다. 그래서 아래
  *   `thermal_channels_per_package` stat 으로 실제 사용값을 **노출**하고,
  *   `scripts/check_channel_symmetry.py` 계열이 topology stat 과 비교한다.
- *   ⚠ 이 저장소는 "두 곳에 같은 상수를 따로 두고 주석으로 묶는" 실패를 이미
- *     겪었다 (bank 쌍 크기 — 예약 누수로 런타임이 97배). 그래서 값을 숨기지 않는다.
+ *   ⚠ **같은 상수를 두 곳에 두고 주석으로만 묶지 말 것.** 갈린 값은 조용히
+ *     틀린 결과를 내므로, 실제 사용값을 stat 으로 내보내 기계가 대조하게 한다.
  *
- * ## 이 클래스가 **하지 않는** 것 (P7-01/02 범위)
+ * ## 기본값에서 켜지지 않는 것
  *
- * - 되먹임 없음. `notify("temperature")` 를 부르지 않는다 — P7-04.
- *   그래서 이 플러그인을 켠 실행의 `total_energy` 는 끈 실행과 **비트 동일**해야
- *   하고, 그것이 표본의 비파괴성을 고정하는 검사다.
- * - 결합 없음 (`ΔT_coupling`) — P7-03.
- * - 열 시정수 없음. `T_j` 는 구간 평균전력에 대한 **정상상태** 값이다. 패키지
- *   시정수(~초)가 구간(~100 µs)보다 훨씬 크므로 이것은 과도응답이 아니라
- *   "이 구간의 부하가 지속되면 도달할 온도" 다. 과도는 P7-03 의 damping 이 다룬다.
+ * 아래 셋은 **모두 기본 꺼짐**이다. 기본 구성의 이 플러그인은 순수 관측자이므로,
+ * 켠 실행의 `total_energy` 가 끈 실행과 **비트 동일**해야 한다 — 그것이 표본의
+ * 비파괴성을 고정하는 검사다.
+ *
+ * - 되먹임 (`feedback`, 기본 false). 켜면 MR4 정책이 `notify("refresh_multiplier")` 로
+ *   장치의 refresh 배수를 바꾸므로 그 실행은 더 이상 비트 동일하지 않다.
+ * - 패키지 간 결합 (`coupling_factor`, 기본 0).
+ * - 열 시정수. `T_j` 는 구간 평균전력에 대한 **정상상태** 값이다. 패키지 시정수(~초)가
+ *   구간(~100 µs)보다 훨씬 크므로 과도응답이 아니라 "이 구간의 부하가 지속되면
+ *   도달할 온도" 다. 구간 사이의 과도는 `damping_max_dT_per_step_C` 가 제한한다.
  *
  * ## θ 를 무엇으로 잡는가 — **이 선택이 결론을 지배한다**
  *
  * `theta_source: eff | forced | natural`.
- *   eff     = θ_JC ∥ θ_JB. **θ_JA 가 아니라 그 하한**이다 (ERRATA E-10).
+ *   eff     = θ_JC ∥ θ_JB. **θ_JA 가 아니라 그 하한**이다.
  *             [REF] §4.1 이 쓰는 값이고, 이것으로는 전 격자에서 85 °C 교차가 없다.
  *   forced  = θ_JA 강제대류 [EST]. 이것으로는 T_amb 35 °C 에서 이미 교차한다.
  *   natural = θ_JA 자연대류 [EST]. 참고 상한.
@@ -80,7 +83,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     double m_coupling = 0.0;          // [EST] 결합 계수 — 0 이면 결합 없음
     double m_damp_max = 5.0;          // 스텝당 |ΔT_j| 상한 [°C]
     int    m_pkg_declared = 0;        // 선언된 패키지 수 (복제 허용)
-    // [P7-04] 되먹임 — 온도 -> MR4 배수
+    // 되먹임 — 온도 -> MR4 배수
     bool   m_feedback = false;
     std::vector<double> m_mr4_thresholds_C;   // 오름차순 임계
     std::vector<double> m_mr4_multipliers;    // 각 임계 **초과** 시 배수
@@ -115,26 +118,26 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     int    s_pkg_replicated = 0;    // 선언 패키지가 시믈보다 많아 복제한 수
     double s_coupling = 0.0, s_damp_max = 0.0;
     double s_dT_coup_max = 0.0;
-    /** ⚠ **평균 기반 ΔT_self.** P4-17 후처리(`post_thermal.py`)는 전 구간 평균전력을
+    /** ⚠ **평균 기반 ΔT_self.** 후처리(`post_thermal.py`)는 전 구간 평균전력을
      *  쓰므로 `*_max` 와 비교하면 **없는 불일치를 쫓게 된다** — 실측 0.19 % 차이가
-     *  전부 max-vs-mean 이었다 (후처리 3.7965 vs 시뮬 max 3.8039 °C).
-     *  이 stat 이 있으면 두 구현이 **마지막 자리까지** 대조된다 (P7-06). */
+     *  전부 max-vs-mean 차이다 (후처리 3.7965 vs 시뮬 max 3.8039 °C).
+     *  이 stat 이 있으면 두 구현이 **마지막 자리까지** 대조된다. */
     double s_dT_self_mean = 0.0;
     double s_coup_over_self = 0.0;  // ΔT_coup / ΔT_self — **1 을 넘으면 결합이 지배한다**
     int    s_damp_clamps = 0;
     int    s_feedback_enabled = 0, s_mr4_changes = 0;
     int    s_mr4_up = 0, s_mr4_down = 0;
     /** ⚠ **리미트 사이클(채터링) 지표.** min(상승, 하강) 이 0 이 아니면 루프가
-     *  임계에서 왕복한다. P7-00 이 확정한 대로 memory-bound 에서 되먹임은 **음**
-     *  이므로, 배수를 올리면 평균전력이 떨어져 T_j 가 임계 아래로 내려가고 다시
+     *  임계에서 왕복한다. memory-bound 워크로드에서 되먹임은 **음**이므로,
+     *  배수를 올리면 평균전력이 떨어져 T_j 가 임계 아래로 내려가고 다시
      *  올라간다 — MR4 가 히스테리시스 없는 이산 계단이라 진동한다.
      *  **발산이 아니라 채터링이다.** 실제 컨트롤러가 MR4 판독에 히스테리시스를
      *  두는 이유가 이것이고, `mr4_hysteresis_C` 로 그것을 재현한다. */
     int    s_mr4_hunting = 0;
     double s_mr4_hyst = 0.0;
-    /*** [P7-05] **runaway 검출** *******************************************
+    /*** **runaway 검출** *******************************************
      * 정의: **컨트롤러가 최대 배수를 걸었는데도 T_j 가 최상단 임계 아래로
-     *   내려오지 않는다.** 즉 제어 권한이 소진됐다. 이것이 이 모델이 말할 수 있는
+     *   내려오지 않는다.** 즉 제어 권한이 소진된 상태다. 이것이 이 모델이 말할 수 있는
      *   "열폭주" 의 조작적 정의다 — 온도가 무한히 오르는 것을 보이는 것이 아니라,
      *   **MR4 로는 더 이상 대응할 수 없는 상태에 도달했음**을 보인다.
      *
@@ -143,13 +146,13 @@ class ThermalModel : public IControllerPlugin, public Implementation {
      *
      * ⚠ 채터링(`thermal_mr4_hunting > 0`)과 **배타적**이다 — 왕복은 제어가
      *   먹히고 있다는 증거다. 둘을 구별하지 않으면 "MR4 변경 횟수가 많다" 를
-     *   발산으로 오독한다. 실측: T_amb 50 에서 7회 변경은 **수렴**이었다.
+     *   발산으로 오독한다. 실측: T_amb 50 에서 7회 변경은 **수렴**한다.
      *********************************************************************/
     int    s_runaway = 0, s_runaway_step = -1;
     double s_runaway_Tj = 0.0, s_ceiling_mult = 0.0;
     double s_mr4_max = 1.0, s_mr4_final = 1.0;
     double s_mr4_time_weighted = 0.0;   // Σ(배수 x Δt) / Σ Δt
-    /** ⚠ **감쇠 없는 정상상태 목표.** damping 은 P7-04 의 되먹임 발산을 막기 위한
+    /** ⚠ **감쇠 없는 정상상태 목표.** damping 은 되먹임 발산을 막기 위한
      *  **수치 가드**이고 열 시정수가 아니다 — 100 µs 구간에 5 °C 상한은
      *  50,000 °C/s 로, 어떤 패키지 시정수보다도 훨씬 빠르다. 그래서 되먹임이
      *  없는 실행에서 damping 은 안정화가 아니라 **왜곡**이다.
@@ -182,15 +185,15 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       m_ch_per_pkg = param<int>("channels_per_package").default_val(0);   // 0 = 전 채널 1패키지
       m_interval_ns_param = param<double>("interval_ns").default_val(100000.0);  // 100 µs
 
-      /*** [P7-03] 패키지 간 열 결합 ([PLAN] §2.6, **[EST]**) ****************
+      /*** 패키지 간 열 결합 ([PLAN] §2.6, **[EST]**) ****************
        *
        *     ΔT_coup[p] = coupling_factor × Σ_{q≠p} P_pkg[q] × θ_JB / N_pkg
        *
        * 근거: θ_JB 경로는 **공유 PCB** 를 지나므로 이웃 패키지의 열이 같은 보드로
        *   들어온다 (`params/thermal.csv` 가 그렇게 적는다). 평균장 근사다.
        *
-       * ⚠⚠ **이 식은 결합을 자기발열보다 강하게 만든다 — 그리고 그것은
-       *   ERRATA E-10 의 부작용이다.** 자기발열은 `θ_eff = 1.94` 를 쓰고 결합은
+       * ⚠⚠ **이 식은 결합을 자기발열보다 강하게 만든다.**
+       *   자기발열은 `θ_eff = 1.94` 를 쓰고 결합은
        *   `θ_JB = 6.3` 을 쓰므로, 와트당 결합이 **3.2배 더 효과적**이다.
        *   물리적으로 뒤집혀 있다 — 이웃의 열이 내 접합에 도달하는 효율이 내 열이
        *   보드로 빠지는 효율보다 클 수 없다.
@@ -212,21 +215,21 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       m_pkg_declared = param<int>("packages").default_val(0);   // 0 = 채널에서 유도
 
       /*** damping — **스텝당 ΔT 상한** ([PLAN] §2.6) *************************
-       * 양의 되먹임(P7-04)이 붙으면 T_j 가 스텝 간에 발산·진동할 수 있다.
-       * 물리적으로도 T_j 가 구간 하나에서 정상상태로 **점프**하는 것은 틀렸다 —
+       * 양의 되먹임이 붙으면 T_j 가 스텝 간에 발산·진동할 수 있다.
+       * 물리적으로도 T_j 는 구간 하나에서 정상상태로 **점프하지 않는다** —
        * 패키지 시정수는 ~초이고 구간은 ~100 µs 다. 이 상한은 그 시정수의 거친 대용이다.
        *
        * ⚠ **되먹임이 없으면 이 상한은 T_j 를 지연시킬 뿐 안정화하지 않는다.**
-       *   P7-04 이전에는 T_j 가 구간 전력의 함수일 뿐이므로 진동할 것이 없다.
+       *   `feedback: false` 에서 T_j 는 구간 전력의 함수일 뿐이므로 진동할 것이 없다.
        *   상한이 자주 발동하면 보고된 T_j 는 정상상태가 아니라 **과도값**이므로,
        *   `thermal_damping_clamps` 로 그 사실을 노출한다.
        ***********************************************************************/
-      /*** [P7-04] 열 -> DRAM 되먹임 ****************************************
+      /*** 열 -> DRAM 되먹임 ****************************************
        *
        *     T_j -> MR4 refresh 배수 -> nREFI -> (전력, 성능) -> T_j
        *
        * ⚠ **임계·배수 매핑이 여기 있는 이유**: "85 °C 초과 시 refresh 2배" 는
-       *   스펙 조항이 아니다 (ERRATA E-7). 실제 기전은 MR4 OP[4:0] 이고 배수 집합만
+       *   스펙 조항이 아니다. 실제 기전은 MR4 OP[4:0] 이고 배수 집합만
        *   스펙이 정한다 — 어느 온도에서 어느 배수로 갈지는 **컨트롤러 정책**이다.
        *   그래서 장치는 배수만 받고(`notify("refresh_multiplier")`), 정책은 여기 있다.
        *   기본값 85 -> 2x 는 널리 인용되는 값이지만 **[EST]** 다.
@@ -239,19 +242,19 @@ class ThermalModel : public IControllerPlugin, public Implementation {
        *   기본값 `85:2` 는 스펙 용어로 **MR4 0.5x** 이고, 스펙 사다리의 첫 계단(0.7x)을
        *   건너뛴다. 그것은 AMD PG456 이 구현하는 사다리(1x/0.5x/0.25x/0.125x)와 같다.
        *
-       * ⚠ **되먹임의 부호는 듀티에 따라 다르다** (P7-00 / ERRATA E-11).
+       * ⚠ **되먹임의 부호는 듀티에 따라 다르다**.
        *   memory-bound 에서는 배수를 올리면 평균전력이 **떨어져** 루프가 수렴한다.
        *   frontend-bound 에서만 발산할 수 있다. 즉 이 루프를 켜는 것 자체가
-       *   "발산한다" 를 뜻하지 않는다 — 그것이 P7-05/07 이 측정할 것이다.
+       *   "발산한다" 를 뜻하지 않는다 — 부호는 워크로드마다 측정해야 한다.
        ***********************************************************************/
       m_feedback = param<bool>("feedback").default_val(false);
 
       /** 임계->배수 표를 **문자열 하나**로 받는다: `"85:2,95:4,105:8"`.
        *
-       *  ⚠ 처음에 `std::vector<double>` 두 개로 받았는데 **`-p` 로 덮을 수 없다** —
+       *  ⚠ **`std::vector<double>` 두 개로 받지 말 것 — `-p` 로 덮을 수 없다.**
        *    오버라이드가 스칼라 YAML 문자열을 만들어 시퀀스 파싱이 실패한다
-       *    ("Failed to parse Param"). P7-07 의 격자가 이 표를 축으로 쓰므로 그것은
-       *    치명적이다. 문자열 표는 sweep 가능하고, 쌍이 한 토큰 안에 있으므로
+       *    ("Failed to parse Param"). 이 표는 sweep 축이므로 치명적이다.
+       *    문자열 표는 sweep 가능하고, 임계·배수가 한 토큰 안에 있으므로
        *    **길이 불일치라는 오류 부류 자체가 사라진다.** */
       m_mr4_table = param<std::string>("mr4_table")
                       .desc("온도:배수 쌍의 콤마 목록 (예: 85:2,95:4). 배수는 MR4 집합")
@@ -346,7 +349,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
         m_n_pkg = m_n_ch / m_ch_per_pkg;
       }
 
-      // [P7-03] 선언 패키지가 시믈 패키지보다 많으면 **명시적 복제** (채널 복제와 같은 논리).
+      // 선언 패키지가 시믈 패키지보다 많으면 **명시적 복제** (채널 복제와 같은 논리).
       //   결합은 N_pkg >= 2 를 요구하는데 이 하니스는 채널을 다 포화시키지 못한다.
       if (m_pkg_declared > m_n_pkg) {
         s_pkg_replicated = m_pkg_declared - m_n_pkg;
@@ -359,10 +362,10 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       }
       if (m_pkg_declared <= 0) m_pkg_declared = m_n_pkg;
 
-      /*** [CAMM-XCHECK R3-AR2a-03] **폭 불변식 — 조용한 x256 을 드러낸다** *********
-       * `packages` 와 `channels_per_package` 는 **독립 파라미터**이고 코드가 그 곱을
-       * 검사하지 않았다. 그래서 `packages: 4` × `channels_per_package: 4` × 16 bit =
-       * **x256** 이 조용히 만들어졌다 — JEDEC SOCAMM2 는 `x128 (x16, 8 channels)` 다
+      /*** **폭 불변식 — 조용한 x256 을 드러낸다** *********************************
+       * `packages` 와 `channels_per_package` 는 **독립 파라미터**이므로, 곱을 검사하지
+       * 않으면 `packages: 4` × `channels_per_package: 4` × 16 bit = **x256** 이 조용히
+       * 만들어진다 — JEDEC SOCAMM2 는 `x128 (x16, 8 channels)` 다
        * (JESD328 Table 1 축자 `Module Organization  LPDDR5(x), x128 (x16, 8 channels)`).
        *
        * ⚠ **이것을 던지지 않고 경고로 두는 이유**: 현재 조합은 **틀린 것이 아니라 다른
@@ -375,8 +378,8 @@ class ThermalModel : public IControllerPlugin, public Implementation {
        *
        * ⚠ SOCAMM2 정합 실장은 `315-ball x32 = 2 ch` × 4 패키지 = **x128** 이다. 그러나
        *   그 실행에 필요한 열 프리셋(`socamm2_16high_stack`)의 θ 는 **영구 TBD** 다
-       *   (ERRATA E-20 — NDA 게이트). 그래서 지금은 **바꿀 수 없고**, 바꾸면 선형 외삽을
-       *   골든으로 굳히게 된다 (R3-AR2a-05 가 DEFER 로 판정한 이유).
+       *   (NDA 게이트로 확보 불가). 그래서 지금은 **바꿀 수 없다** — 바꾸면 선형 외삽을
+       *   골든으로 굳히게 된다.
        ***********************************************************************/
       {
         const int declared_width = m_pkg_declared * m_ch_per_pkg * 16;
@@ -511,7 +514,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       m_last_sample_ck = clk;
 
       /*** 1단계 — 패키지별 구간 전력 *****************************************
-       * 결합(P7-03)이 **모든** 패키지의 전력을 요구하므로 온도를 여기서 정하면
+       * 결합이 **모든** 패키지의 전력을 요구하므로 온도를 여기서 정하면
        * 안 된다. 두 단계로 나눈다.
        ***********************************************************************/
       m_P_pkg.assign((size_t)m_pkg_declared, 0.0);
@@ -539,7 +542,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
         if (s_ch_replicated > 0 && n_seen > 0) dE *= (double)m_ch_per_pkg / (double)n_seen;
         m_P_pkg[p] = dE / dt_ns;            // nJ / ns = W
       }
-      // 패키지 복제: 시믈된 패키지의 평균으로 선언 패키지를 채운다 (P7-03)
+      // 패키지 복제: 시믈된 패키지의 평균으로 선언 패키지를 채운다
       if (s_pkg_replicated > 0) {
         double mean = 0.0;
         for (int p = 0; p < m_n_pkg; p++) mean += m_P_pkg[p];
@@ -584,7 +587,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       s_T_j_final = m_T_j[m_pkg_declared - 1];
       m_mr4_ns_sum += m_mr4_current * dt_ns;
 
-      /*** 3단계 — [P7-04] **되먹임.** 여기서 루프가 닫힌다 ********************
+      /*** 3단계 — **되먹임.** 여기서 루프가 닫힌다 ********************
        *
        * ⚠ **가장 뜨거운 패키지로 판정한다.** 장치는 랭크별 refresh 배수를 갖지
        *   않으므로(`notify` 가 전역이다) 배수는 하나뿐이다. 평균으로 판정하면
@@ -620,7 +623,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
         m_dram->notify("refresh_multiplier", (uint64_t)std::llround(want * 1000.0));
       }
 
-      // [P7-05] 최대 배수를 걸었는데도 최상단 임계 위에 있으면 제어 권한 소진이다.
+      // 최대 배수를 걸었는데도 최상단 임계 위에 있으면 제어 권한 소진이다.
       if (m_mr4_current >= m_mr4_multipliers.back()
           && T_hot > m_mr4_thresholds_C.back() && !s_runaway) {
         s_runaway = 1;
@@ -633,18 +636,15 @@ class ThermalModel : public IControllerPlugin, public Implementation {
     void parse_mr4_table(const std::string& spec) {
       m_mr4_thresholds_C.clear();
       m_mr4_multipliers.clear();
-      /* [WEB-21 / 감사 AUD-CN-05] **스펙 사다리 전체**를 MR4 규약으로 싣는다.
+      /* **스펙 사다리 전체**를 MR4 규약으로 싣는다.
        *
-       * ⚠ 한때 이 배열이 `{0.125, 0.25, 0.5, 1, 2, 4, 8}` 이었고 주석은 그것을
-       *   "MR4 OP[4:0] refresh-rate multipliers" 라고 불렀다. **두 군데가 틀렸다:**
-       *   (1) **규약**: 이 배열의 수는 **우리 rate 배수**(tREFI / m)이고, MR4 의 `RM`
-       *       필드는 **interval 배수**다 — 방향이 반대다. 오류 메시지가 사용자에게
-       *       MR4 규약이라고 말하면 부호를 거꾸로 잡게 만든다.
-       *   (2) **집합**: MR4 사다리에는 `0.7x` 와 `1.3x` 등이 있으므로 우리 규약에는
+       * ⚠ **두 규약이 반대 방향이다.** 파라미터 `m` 은 **rate 배수**(tREFI / m)이고
+       *   MR4 의 `RM` 필드는 **interval 배수**다. 배열에 `{0.125, 0.25, 0.5, 1, 2, 4, 8}`
+       *   같은 rate 값을 싣고 그것을 "MR4 OP[4:0]" 이라고 부르면 두 가지가 함께 틀린다:
+       *   (1) **규약**: 오류 메시지가 사용자에게 부호를 거꾸로 잡게 만든다.
+       *   (2) **집합**: MR4 사다리에는 `0.7x` · `1.3x` 가 있으므로 rate 규약에는
        *       **1.4286 / 0.7692** 가 있어야 한다. 특히 `0.7x` 는 **85 °C 직상의 첫
-       *       계단**이다. 그것이 빠져 있어서, `params/module.yaml` 이 처방한
-       *       "스펙 코드 래더 sweep"(WEB-19)이 **코드 레벨에서 실행 불가**했다 —
-       *       1.429 를 주면 "스펙에 없는 주기" 라며 거부했다.
+       *       계단**이므로, 빠지면 스펙 코드 사다리 sweep 이 코드 레벨에서 거부된다.
        *
        * 그래서 **RM 값을 그대로 싣고** 사용자 값 m 을 `1/RM` 과 대조한다. 그러면
        * 배열이 스펙과 같은 어휘로 읽히고, 오류 메시지가 두 규약을 함께 보여줄 수 있다.
@@ -728,12 +728,12 @@ class ThermalModel : public IControllerPlugin, public Implementation {
        *
        * ⚠ 이것이 없으면 실행이 한 구간(기본 100 µs)보다 짧을 때 **표본이 0** 이고,
        *   그러면 `thermal_P_pkg_*` 가 0 이고 `T_j` 가 T_ambient 다 — 즉 "발열이
-       *   없다" 는 **결과처럼 보이는 침묵**이다. 실측으로 걸렸다: 채널을 2개로
-       *   올리면 실행이 짧아져 표본 0 / P_pkg 0.0000 W / ΔT 0 이 나왔다.
-       *   (1채널 실행은 150 µs 라 우연히 1회 찍혀 정상처럼 보였다 — 가장 나쁜 형태다.)
+       *   없다" 는 **결과처럼 보이는 침묵**이다. 실측: 채널을 2 개로 올리면 실행이
+       *   짧아져 표본 0 / P_pkg 0.0000 W / ΔT 0 이 나온다. 1 채널 실행은 150 µs 라
+       *   우연히 1 회 찍혀 정상처럼 보이므로 — 가장 나쁜 형태다.
        *
        * 부수 효과로 전 구간이 빠짐없이 덮이므로, `thermal_P_pkg_mean_W` 가
-       * `avg_power_mW_per_channel` 과 정확히 맞는다 (전에는 꼬리 구간이 빠져 0.1 % 어긋났다).
+       * `avg_power_mW_per_channel` 과 정확히 맞는다 — 꼬리 구간이 빠지면 0.1 % 어긋난다.
        */
       if (m_local_clk > m_last_sample_ck) do_sample(m_local_clk);
 
@@ -745,7 +745,7 @@ class ThermalModel : public IControllerPlugin, public Implementation {
       s_T_j_ramp_gap   = s_T_j_steady_max - s_T_j_max;
       s_mr4_time_weighted = m_t_sum > 0 ? m_mr4_ns_sum / m_t_sum : 1.0;
 
-      /*** [P7-04] 폐루프가 **실제로 닫혔는가** *******************************
+      /*** 폐루프가 **실제로 닫혔는가** *******************************
        * `feedback: true` 를 적었다는 것과 루프가 닫혔다는 것은 다르다. 임계에
        * 도달하지 못했으면 배수가 한 번도 안 바뀌고, 그러면 이 실행은 되먹임
        * 없는 실행과 **비트 동일**하다 — "되먹임 효과가 없다" 로 오독된다.

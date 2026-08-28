@@ -13,7 +13,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     ReqBuffer m_read_buffer;              // Read request buffer
     ReqBuffer m_write_buffer;             // Write request buffer
 
-    // [P5-02] 우선순위 버퍼 head 가 미준비일 때 채널 전체를 막을 것인가.
+    // 우선순위 버퍼 head 가 미준비일 때 채널 전체를 막을 것인가.
     //   true  = upstream 동작 (기본값 — 골든 호환)
     //   false = 다른 bank 로 가는 요청은 계속 서비스한다 (per-bank 평가용)
     bool m_priority_blocks_channel = true;
@@ -59,8 +59,8 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     //   all-bank refresh 는 tRFCab 동안 랭크 전체가 멈추니 그 창에 걸린 요청이
     //   큰 지연을 받는다. per-bank 는 대상 쌍만 멈추므로 그 꼬리가 얇다.
     //   평균만 보면 세 방식(NoRefresh/AllBank/PerBank)이 ±1 % 안에 모여 구분이 안 된다 —
-    //   P5-02 의 DoD 가 지연인데 **그것을 재는 stat 이 없어서** 판정 불가로 남겨 둔
-    //   항목이다. 히스토그램으로 쌓아 분위수를 낸다.
+    //   **평균 지연만으로는 refresh 방식을 판정할 수 없다.**
+    //   히스토그램으로 쌓아 분위수를 낸다.
     // ⚠ 고정 폭(1 cycle) 버킷이다 — 샘플링이 아니라 **전수 집계**이므로
     //   분위수가 근사값이 아니다 (범위 밖은 마지막 버킷에 쌓을 뿐).
     static constexpr size_t LAT_BUCKETS = 4096;
@@ -394,20 +394,20 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           req_it->command = m_dram->get_preq_command(req_it->final_command, req_it->addr_vec);
           
           request_found = m_dram->check_ready(req_it->command, req_it->addr_vec);
-          // ⚠ [P5-02] 우선순위 버퍼 head 가 준비되지 않으면 **채널 전체를 멈춘다.**
+          // ⚠ 우선순위 버퍼 head 가 준비되지 않으면 **채널 전체를 멈춘다.**
           //   all-bank refresh 에서는 맞다 — 랭크가 어차피 통째로 멈춘다.
           //   그러나 **per-bank refresh/RFM 에서는 하드웨어에 없는 페널티**다.
           //   REFpb 는 대상 bank 쌍만 막아야 하는데, 이 줄 때문에 tRP 를 기다리는
           //   동안 나머지 14 bank 로 가는 요청까지 전부 멈춘다.
           //   실측: 이 정지는 lp5x_perbank 에서 33,512 사이클(전체의 7.00%)이고 all-bank 는
-          //   6,792(1.47%)다. 차분 5.53 pp 가 per-bank 열세폭 3.31% 보다 **크다** — 즉 P5-02 의
-          //   결론이 통째로 이 아티팩트로 설명될 수 있었다.
+          //   6,792(1.47%)다. 차분 5.53 pp 가 per-bank 열세폭 3.31% 보다 **크다** — 즉
+          //   per-bank 비교 결론이 통째로 이 아티팩트로 설명될 수 있다.
           //   기본값은 upstream 동작을 유지한다. per-bank 를 평가할 때 끄고
           //   양쪽을 밴드로 보고할 것.
           if (!request_found && m_priority_blocks_channel) {
-            // [B-1 교차검증 PAIR-02] 이 정지를 **실제로 센다.** 한때
-            //   `refpb_stalled_rank_cycles`(매니저가 REFpb 를 못 낸 랭크·사이클)를
-            //   이 수치로 옮겨 적었다 — 두 수치는 다른 물리량이고 1.6배 다르다.
+            // 이 정지를 **실제로 센다.**
+            //   ⚠ `refpb_stalled_rank_cycles`(매니저가 REFpb 를 못 낸 랭크·사이클)로
+            //   대신하지 말 것 — 다른 물리량이고 1.6 배 차이가 난다.
             s_prio_block_cycles++;
             return false;
           }

@@ -20,13 +20,13 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   timing_presets      <- params/timing_speedpoint.csv
     // 구조체 정의만 여기 둔다 (생성물은 값만 갖는다).
     struct CoreAC    { float ns; int nck_floor; };
-    // [SBIN-01] 색인은 (wck_ck_ratio, rate 구간) 이다 — CK 단독이 아니다.
+    // 색인은 (wck_ck_ratio, rate 구간) 이다 — CK 단독이 아니다.
     struct SpeedBin  { int ratio, rate_lo, rate_hi, RL, WL; bool is_ds; const char* src; };
     struct SpeedPoint{ int rate, wck_ck_ratio; };
     struct RefreshSpec { int tRFCab_ns, tRFCpb_ns, tPBR2PBR_ns, tRFMab_ns, tRFMpb_ns; };
 
     /**********************************************************************
-     * [P4-02] 전력 파라미터 구조 (생성물 LPDDR5X_presets.inc 가 채운다)
+     * 전력 파라미터 구조 (생성물 LPDDR5X_presets.inc 가 채운다)
      *
      * `IddWindow` 가 핵심이다 — **에너지 식이 어느 시간 창에 이 전류를 곱해야 하는지를
      * 데이터가 들고 있게** 한다. 하드코딩 가정 대신 데이터에서 창을 읽으면
@@ -52,7 +52,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     struct IddEntry   { double current_mA; IddWindow window; bool is_max; };
     struct VoltageSpec{ double v_min, v_typ, v_max; };
     // [M5] IDD 표가 **어느 동작점에서 측정된 값인지**. config 와 대조한다.
-    // [R-02] `bus_width` = 그 IDD 표가 측정된 **die 당 DQ 폭** (8 또는 16).
+    // `bus_width` = 그 IDD 표가 측정된 **die 당 DQ 폭** (8 또는 16).
     //   rate / bank_mode / density 와 **같은 성질의 동작점 축**이다 — 이것이 없으면
     //   x8 표를 x16 config 에 물려도 경고 하나 없이 그럴듯한 mW 가 나온다.
     //   ⚠ config 쪽 대응값은 `org.dq` 가 아니라 **`org.dq / dies_per_rank`** 다:
@@ -60,12 +60,12 @@ class LPDDR5X : public IDRAM, public Implementation {
     struct IddSetMeta { int rate; const char* bank_mode; int density_Mb;
                         const char* temp_grade; bool edvfsc; int bus_width; };
 
-    // [P2-03] org_presets 는 params/org.csv 에서 생성된다.
+    // org_presets 는 params/org.csv 에서 생성된다.
     //   재생성: python3 scripts/gen_presets.py   /  동기화 검사: --check (V-06)
     #include "LPDDR5X_presets.inc"
 
     /**********************************************************************
-     * [P1-15] 타이밍 스펙을 **ns 기준**으로 보관하고 CK 값은 전부 파생한다.
+     * 타이밍 스펙을 **ns 기준**으로 보관하고 CK 값은 전부 파생한다.
      *
      * 왜 구조를 바꾸는가 (교차 검증 F1, CRITICAL):
      *   이전 구조는 preset 을 CK 사이클로 보관했다. 그러면 wck_ck_ratio 가 바뀔 때
@@ -87,14 +87,14 @@ class LPDDR5X : public IDRAM, public Implementation {
   /************************************************
    *                Organization
    ***********************************************/
-    // [P1-08/D5] LPDDR5X 채널은 x16 디바이스 1개 폭이고 native burst 는 BL16 이다.
+    // LPDDR5X 채널은 x16 디바이스 1개 폭이고 native burst 는 BL16 이다.
     //   prefetch = native_BL = 16,  channel_width = dq = 16  ->  tx = 16 x 16/8 = 32 B
     //   column 주소 비트 = log2(1024) - log2(16) = 6 = C[5:0],  채널당 page = 64 x 32 B = 2048 B
     // 수리 전(prefetch 8 / channel_width 32)은 tx 는 우연히 32 B 로 맞았으나
     // 채널당 page 가 4096 B 로 모델링되어 row-hit 율이 왜곡되었다.
-    // ⚠ **비 const 인 이유가 무효다** (교차검증 DOC-11, 2026-08-22).
+    // ⚠ **비 const 인 이유가 무효다** .
     //   원래 사유: "const 를 뗀 이유: P2 의 8B mode 에서 32 로 바뀐다 (BL32, page 4096 B)."
-    //   그런데 **8B mode 는 LPDDR5X 에 존재하지 않고** (ERRATA E-2, JESD209-5C §2.2.3 /
+    //   그런데 **8B mode 는 LPDDR5X 에 존재하지 않고** (JESD209-5C §2.2.3 /
     //   MR3 NOTE 7) 모델은 그 preset 을 거부한다. 그리고 아래 I5 가
     //   `m_internal_prefetch_size == native_BL(16)` 을 **init 에서 강제**하므로,
     //   이 값이 16 이 아닌 상태는 도달할 수 없다. 실측으로도 이 파일 어디에서도
@@ -121,7 +121,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     BankMode m_bank_mode = BankMode::BG;
 
     // RL/WL 을 [EST] 빈에서 가져왔는지. 결과에 라벨을 남기기 위한 플래그.
-    // [P4-00] stat 으로 노출한다 — 이전에는 설정만 하고 아무도 읽지 않는 죽은 변수였다.
+    // stat 으로 노출한다 — 설정만 하고 읽지 않으면 죽은 변수다.
     bool m_est_speed_bin = false;
     int  m_est_speed_bin_i = 0;
 
@@ -144,19 +144,19 @@ class LPDDR5X : public IDRAM, public Implementation {
     size_t s_n_cas_wr = 0;      // WR16 + WR16A 발행 수
     double s_bus_utilization = 0.0;
 
-    // [ORG-02] 주소 매퍼가 실제로 접근 가능한 row 수 (2의 거듭제곱으로 내림).
+    // 주소 매퍼가 실제로 접근 가능한 row 수 (2의 거듭제곱으로 내림).
     //   선언 row 수와 다르면 주소 공간이 접힌다 — stat 으로 노출해 보이게 한다.
     int m_addressable_rows = 0;
     int m_declared_rows = 0;
 
-    // [P4-09] 전력 결과
+    // 전력 결과
     double s_avg_power_mW_per_channel = 0.0;
     double s_pJ_per_bit = 0.0;
     int    s_neg_delta_clamped = 0;      // 음수 차분 클램프 발동 횟수 (은폐 금지)
     double s_rail_energy[4] = {0, 0, 0, 0};
 
-    // [P4-11] 항별 에너지 분해 (nJ, 전 채널·전 랭크 합산).
-    //   합 == total_energy 여야 한다 (finalize 에서 assert). 이것이 P4-17 열 계산과
+    // 항별 에너지 분해 (nJ, 전 채널·전 랭크 합산).
+    //   합 == total_energy 여야 한다 (finalize 에서 assert). 이것이 후처리 열 계산과
     //   논문 breakdown 그림의 입력이다 — 후처리가 에너지를 **재유도하지 않게** 한다.
     double s_e_background = 0.0;   // IDD3N x active + IDD2N x idle (+ 도달 불가 PD/SR)
     double s_e_refab      = 0.0;   // IDD5 x refreshing  (절대값)
@@ -168,13 +168,13 @@ class LPDDR5X : public IDRAM, public Implementation {
 
     float  m_temperature_C = 85.0f;
     // [P7] MR4 refresh-rate multiplier. 1.0 = 기본(tREFI 그대로).
-    //   ⚠ 온도 임계를 장치에 박지 않는다 — 배수만 받는다 (ERRATA E-7).
+    //   ⚠ 온도 임계를 장치에 박지 않는다 — 배수만 받는다.
     double m_refresh_rate_multiplier = 1.0;
     double m_tREFI_ns_base = 0.0, m_tREFIpb_ns_base = 0.0;   // [P7-04] 1x 기준값
     long   s_refresh_mult_changes = 0;
-    // [P7-09] PD/SR 전이 횟수. 0 이면 그 경로가 이 실행에서 도달하지 않았다.
+    // PD/SR 전이 횟수. 0 이면 그 경로가 이 실행에서 도달 불가라는 뜻이다.
     long   s_pde_issued = 0, s_pdx_issued = 0, s_sre_issued = 0, s_srx_issued = 0;
-    /*** [P5-07] **RAAMMT hard block.** refresh 예약과 **별 테이블**이다.
+    /*** **RAAMMT hard block.** refresh 예약과 **별 테이블**이다.
      *
      * 왜 나누는가: 두 기구가 같은 테이블을 쓰면 한쪽의 해제가 다른 쪽의 예약을
      * 지운다 — RAA 가 bank 를 풀면 per-bank refresh 가 보호를 잃고 아무도 모른다.
@@ -182,23 +182,23 @@ class LPDDR5X : public IDRAM, public Implementation {
      * ⚠ **TTL 이 없다.** refresh 예약은 TTL 로 누수를 흡수하지만, RAAMMT 는 JEDEC
      *   상한이므로 시간이 지나 조용히 풀리면 **스펙 위반이 관측되지 않는다.**
      *   대신 워치독을 둔다 — 한 bank 가 너무 오래 막히면 **throw** 한다.
-     *   그것이 이 저장소가 겪은 24시간 livelock 을 소리로 바꾸는 방법이다. */
+     *   막힌 채로 도는 것은 오류 없는 무한 정지이므로, 소리를 내게 만든다. */
     std::vector<Clk_t> m_raa_block_since;
     Clk_t  m_raa_block_watchdog = 0;
     long   s_raa_block_cycles = 0, s_raa_block_engaged = 0;
     Clk_t  m_last_raa_block = (Clk_t)-1;
     bool   m_any_raa_blocked = false;
-    // [P7-09] 배경 요율 (단일 die, mW). ΣV·IDD.
+    // 배경 요율 (단일 die, mW). ΣV·IDD.
     double s_bg_rate_idd2n = 0.0, s_bg_rate_idd2p = 0.0;
     double s_bg_rate_idd3n = 0.0, s_bg_rate_idd3p = 0.0;
     double s_refresh_rate_multiplier = 1.0;
-    // [WEB-23] IDD6 의 max-basis 비율과 그로부터 실제 적용된 스케일.
+    // IDD6 의 max-basis 비율과 그로부터 실제 적용된 스케일.
     //   혼합 구간(65<T<85)에서 부분 스케일이 조용히 일어나는 것을 막는다.
     double s_idd6_basis_max_fraction = 1.0;
     double s_idd6_scale_applied = 1.0;
-    // basis 사다리를 **경고문에 인용**하기 위해 보관한다. 종전 판은 [DS-A] 의 온도를
-    // 하드코딩해서 DSC 실행에 틀린 사실을 인쇄했다. stat 으로 등록하지 않는다 —
-    // 골든 텍스트에 이미 경고문으로 들어가므로 이중 노출이다.
+    // basis 사다리를 **경고문에 인용**하기 위해 보관한다. 온도를 하드코딩하면 다른
+    // idd6_preset 실행에서 틀린 사실을 인쇄한다. stat 으로 등록하지 않는다 —
+    // 경고문이 이미 골든 텍스트에 들어가므로 이중 노출이다.
     int s_idd6_basis_t_typ = -1;
     int s_idd6_basis_t_max = -1;
     std::string s_idd6_basis_set;
@@ -217,7 +217,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   기본은 byte_slice — SOCAMM 프리셋이 dies_per_rank=2 로 shipped 되는 유일한 경우다.
     double m_k_bg  = 1.0;    // 배경 + refresh 항
     double m_k_cmd = 1.0;    // ACT/PRE/RD/WR 접근 항
-    // [R-02] `m_k_cmd` 가 IDD preset 의 폭을 보고 확정됐는가.
+    // `m_k_cmd` 가 IDD preset 의 폭을 보고 확정됐는가.
     //   byte_slice 는 preset 폭에 따라 갈리므로 set_organization() 시점에 정할 수 없다.
     //   false 인 채로 에너지 적분에 들어가면 던진다 (조용히 틀린 값을 쓰지 않는다).
     bool   m_k_cmd_resolved = true;
@@ -226,48 +226,48 @@ class LPDDR5X : public IDRAM, public Implementation {
     bool   m_power_anchor_valid = true;
     bool   m_temperature_C_explicit = false;
     // [§3-3] 프로비넌스 — 결과 파일만 보고 "이 수치가 어떤 조건에서 나왔는가" 를
-    //   판정할 수 있어야 한다. corner 를 기록하는 stat 이 하나도 없어 corner 실행이
-    //   결과 파일만으로 판독 불가였다.
+    //   판정할 수 있어야 한다. corner 를 기록하는 stat 이 없으면 corner 실행을
+    //   결과 파일만으로 판독할 수 없다.
     std::string m_voltage_corner = "typ";
     bool   m_voltage_overridden = false;
     bool   m_operating_point_mismatch = false;
     int    m_idd_set_edvfsc = 0;
-    // [감사 AUD-CODE-05] E-DVFSC + refresh 조합의 명시적 탈출구.
+    // E-DVFSC + refresh 조합의 명시적 탈출구.
     //   기본 false — 켜면 그 실행의 refresh 수치는 전부 [EST] 다.
     bool   m_allow_edvfsc_refresh = false;
     std::string m_idd_set_grade = "?";
     bool   s_refpb_warned = false;
-    // [§5.1-4] per-bank refresh 에너지 항이 이 실행에서 활성화됐는가.
+    // per-bank refresh 에너지 항이 이 실행에서 활성화됐는가.
     //   그 항의 진폭 IDD5pb_burst 는 **한 번도 검증된 적이 없는 [EST]** 다.
     //   1 이면 그 실행의 refresh 에너지를 결과로 쓸 수 없다.
     int    s_refpb_energy_unvalidated = 0;
     bool   s_rfmab_warned = false;
-    // [PBR-1] REFpb/RFMpb preq 가 **짝 bank 만 열려** PREA 로 폴백한 횟수.
+    // REFpb/RFMpb preq 가 **짝 bank 만 열려** PREA 로 폴백한 횟수.
     //   preq 는 커맨드만 반환하고 주소는 못 정하므로, 짝을 정확히 닫을 방법이 없다.
     //   이 값이 크면 per-bank refresh 결과가 사실상 all-bank precharge 를 포함한 값이다.
     // ⚠ **이것은 발행 수가 아니라 preq 평가 수다.** preq 는 우선순위 버퍼 head 에
     //   대해 **매 사이클** 호출되고, PerBankRefresh 도 쌍 상태를 물으려고 직접
     //   호출한다. 랭크별 플래그로 에피소드당 1회로 접었지만 그래도 "REFpb 하나가
     //   PREA 를 **유발했다**" 는 뜻은 아니다. 실제 발행량은 `n_PREA` 를 볼 것.
-    //   (B-1 에서 이 혼동이 실제로 잘못된 결론을 만들었다: 862/917 = 94% 를
-    //    "per-bank 가 사실상 all-bank" 로 읽었는데, 발행된 PREA 는 0 이었다.)
+    //   (이 혼동은 잘못된 결론을 만든다: 862/917 = 94 % 를 "per-bank 가 사실상
+    //    all-bank" 로 읽어도, 그 실행에서 발행된 PREA 는 0 이다.)
     int    s_refpb_prea_fallback = 0;    // PREA 를 반환한 REFpb/RFMpb preq **평가** 수
     long   s_n_prea = 0;                 // 실제로 발행된 PREA 커맨드 수
     long   s_n_pre_cmd = 0;              // 실제로 발행된 PRE 커맨드 수 (닫힌 bank 포함)
     /** per-bank 유지보수 커맨드 하나가 함께 다루는 bank 수 (LPDDR5 = 쌍).
      *  ⚠ 타이밍(`apply_pair_timing`)과 에너지(`pb_scale`)가 **이 하나만** 본다.
-     *    둘이 따로 알고 있으면 서로 어긋난 것을 stat 으로 잡을 수 없다 (CD-1). */
+     *    둘이 따로 알고 있으면 서로 어긋난 것을 stat 으로 잡을 수 없다. */
     inline static constexpr int m_pair_size = PER_BANK_GROUP_SIZE;
 
-    // [PBR-2] refresh 예약. refresh 매니저가 곧 REFpb 를 낼 bank 쌍을 예약하면
+    // refresh 예약. refresh 매니저가 곧 REFpb 를 낼 bank 쌍을 예약하면
     //   그 bank 에는 ACT-1 이 나가지 않는다. 실제 컨트롤러가 하는 일이 이것이다.
     //
-    // ⚠⚠ **플래그가 아니라 만료 시각을 저장한다.** 처음에는 uint8 플래그였고 해제는
-    //   `release_pair_reservation` 이 했다. 그 해제가 **다른 함수(`pair_partner_addrs`)의
-    //   정확성에 의존**했기 때문에, 변이 (P8)(`bk ^ 1` -> `bk`)에서 홀수 flat bank 의
-    //   예약이 **영구 미해제**가 됐다. 8 쌍을 돌면 홀수 bank 8 개가 전부 ACT 차단이고
-    //   그 bank 로 가는 요청은 영원히 서비스되지 않는다 -> **오류 없이 무한 정지**.
-    //   실측으로 시뮬레이터 2 개가 99.9% CPU 로 23 시간 돌았고 변이시험 전체가 멈췄다.
+    // ⚠⚠ **플래그가 아니라 만료 시각을 저장한다.**
+    //   플래그로 두면 해제가 `release_pair_reservation` 에, 나아가 `pair_partner_addrs` 의
+    //   정확성에 **의존**한다. 그 함수가 틀리면 예약이 영구 미해제로 남고, 8 쌍을 돌면
+    //   홀수 bank 8 개가 전부 ACT 차단이 되어 그 bank 로 가는 요청이 영원히 서비스되지
+    //   않는다 — **오류 없이 무한 정지**한다.
+    //   만료 시각이면 그 의존이 사라진다: 시각이 지나면 스스로 풀린다.
     //   -> 예약에 **TTL** 을 준다. 누수가 생겨도 자동 해제되므로 **hang 이 구조적으로
     //      불가능**하고, 누수는 finalize 에서 stat 으로 드러난다.
     //   -> 그리고 해제는 발행된 커맨드의 주소에서 쌍을 **직접** 계산한다 (아래 참조).
@@ -282,9 +282,9 @@ class LPDDR5X : public IDRAM, public Implementation {
     int    m_bank_per_rank      = 0;    // [CD-4] 랭크당 bank 수 (불변식 기대값 산출용)
     int    m_pair_size_stat     = 0;    // [HC-07] m_pair_size 를 stat 으로 노출
     std::vector<char> m_refpb_needs_prea;
-    // [F9] RFMab 에너지가 REFab 진폭(IDD5)을 빌려 썼는가. RFM 전용 전류 행이 없다.
+    // RFMab 에너지가 REFab 진폭(IDD5)을 빌려 썼는가. RFM 전용 전류 행이 없다.
     int    s_refab_amplitude_borrowed = 0;
-    // [P4-15] IDD max -> typical 스케일. 데이터가 아니라 sweep 축이므로 런타임 파라미터다.
+    // IDD max -> typical 스케일. 데이터가 아니라 sweep 축이므로 런타임 파라미터다.
     //   ⚠ **double 이어야 한다.** float 로 두면 0.8f = 0.80000001 이라 P(k) == k*P(1)
     //     선형성 검사가 2.5e-8 만큼 어긋난다 (0.5 / 2.0 은 2의 거듭제곱이라 우연히 통과).
     double m_idd_scale = 1.0;
@@ -292,10 +292,10 @@ class LPDDR5X : public IDRAM, public Implementation {
     std::vector<char> m_current_is_max;   // m_currents 와 같은 인덱스
     double s_idd6_mA[4] = {0, 0, 0, 0};   // 보간된 IDD6 — 온도를 **관측 가능**하게 만든다
 
-    // [CODE-05] RD -> PRE 커맨드 기준 하한 (ns). nRBTP 는 여기서 파생한다.
+    // RD -> PRE 커맨드 기준 하한 (ns). nRBTP 는 여기서 파생한다.
     //   [DS] JESD209-5C T381/T221. nRBTP 표 5개 bin 을 전부 역산 재현했다.
     float m_rd2pre_ns = 7.50f;
-    // [A-10] tCSPD = 10.0 ns + 1 tCK. **가산형**이라 max(ns,nCK) 스키마로 표현할 수
+    // tCSPD = 10.0 ns + 1 tCK. **가산형**이라 max(ns,nCK) 스키마로 표현할 수
     //   없다 -> base ns 만 CSV 에 두고 nRBTP 와 동일하게 여기서 파생한다.
     float m_cspd_ns  = 10.00f;
 
@@ -318,18 +318,18 @@ class LPDDR5X : public IDRAM, public Implementation {
       "RD16",   "WR16",   "RD16A",   "WR16A",
       "REFab",  "REFpb",
       "RFMab",  "RFMpb",
-      // [P4-07] refresh/RFM **종료** 커맨드. 실제 CA 커맨드가 아니라
+      // refresh/RFM **종료** 커맨드. 실제 CA 커맨드가 아니라
       //   m_future_actions 로 스케줄되는 내부 상태 전이다 (DDR5.cpp 와 동일 패턴).
       //   이것이 없으면 REFRESHING 진입 후 복귀 경로가 없어 **첫 refresh 이후
       //   배경 에너지가 0** 이 된다. 100% read 앵커에서 배경은 9% 뿐이라
       //   "거의 맞는" 값이 나오는 가장 발견하기 어려운 형태의 오류다.
       "REFab_end", "REFpb_end",
       "RFMab_end", "RFMpb_end",
-      /*** [P7-09] power-down / self-refresh 전이 ****************************
-       * 이 넷이 없는 동안 `IDD2P / IDD3P / IDD6(T)` 세 항이 **죽은 코드**였다 —
-       * 잔류시간이 구조적으로 0 이므로 곱해질 시간이 없었다. 그리고 온도에
-       * 의존하는 IDD 항은 IDD6 하나뿐이므로, **온도가 에너지에 닿는 경로가
-       * 아예 없었다** (교차검증 MODEL-01: T = 25/45/85 °C 에서 에너지 비트 동일).
+      /*** power-down / self-refresh 전이 ****************************
+       * 이 넷이 없으면 `IDD2P / IDD3P / IDD6(T)` 세 항이 **죽은 코드**가 된다 —
+       * 잔류시간이 구조적으로 0 이므로 곱해질 시간이 없다. 그리고 온도에 의존하는
+       * IDD 항은 IDD6 하나뿐이므로, **온도가 에너지에 닿는 경로가 통째로 사라진다**
+       * (그 상태에서는 T = 25/45/85 °C 의 에너지가 비트 동일하다).
        *
        * ⚠ PDX / SRX 는 정책이 **발행하지 않는다.** 요청이 오면 preq 기계가 자동으로
        *   낸다 (ACT 가 RD 앞에 자동으로 나는 것과 같은 구조). 정책은 PDE/SRE 만 낸다.
@@ -344,26 +344,26 @@ class LPDDR5X : public IDRAM, public Implementation {
         {"PRE",   "bank"},   {"PREA",   "rank"},
         {"CASRD", "rank"},   {"CASWR",  "rank"},
         {"RD16",  "column"}, {"WR16",   "column"}, {"RD16A", "column"}, {"WR16A", "column"},
-        // ⚠ REFpb/RFMpb 의 scope 를 rank 로 되돌리면 populate_timingcons 의
+        // ⚠ REFpb/RFMpb 의 scope 를 rank 로 바꾸면 populate_timingcons 의
         //   bank 레벨 `{PRE -> REFpb/RFMpb, nRPpb}` 가 **조회되지 않는 死코드**가 되어
-        //   tRP 강제가 조용히 사라진다. init 에서 assert 로 묶어 둔다 (SCOPE-03).
+        //   tRP 강제가 조용히 사라진다. init 에서 assert 로 묶어 둔다.
         {"REFab", "rank"},   {"REFpb",  "bank"},
         {"RFMab", "rank"},   {"RFMpb",  "bank"},
-        // ⚠ [B-1 교차검증 SCOPE-06] **end 커맨드의 scope 는 대응 커맨드와 같아야 한다.**
-        //   지금은 둘 다 람다가 없어 무해하지만(:466 이 예고한 P4-07 에서 붙인다),
+        // ⚠ **end 커맨드의 scope 는 대응 커맨드와 같아야 한다.**
+        //   지금은 둘 다 람다가 없어 무해하지만(future action 을 등록할 때 붙인다),
         //   REFpb 는 bank 까지 내려가고 REFpb_end 는 rank 에서 멈추면 bank 레벨에 등록한
-        //   종료 람다가 **절대 실행되지 않는다.** 진입/종료 비대칭은 이 파일이 이미
-        //   겪은 실패다 (REFab_end 누락으로 랭크가 영구 REFRESHING 에 갇혔다).
+        //   종료 람다가 **절대 실행되지 않는다.** 진입/종료 비대칭은 랭크를 영구
+        //   REFRESHING 에 가둔다.
         {"REFab_end", "rank"}, {"REFpb_end", "bank"},
         {"RFMab_end", "rank"}, {"RFMpb_end", "bank"},
-        // [P7-09] CKE 는 랭크 단위 신호다.
+        // CKE 는 랭크 단위 신호다.
         {"PDE", "rank"}, {"PDX", "rank"},
         {"SRE", "rank"}, {"SRX", "rank"},
       }
     );
 
 
-    // [P4-00/CODE-02] ACT-1 의 is_opening 을 true 로 둔다.
+    // ACT-1 의 is_opening 을 true 로 둔다.
     //   컨트롤러는 is_opening 커맨드를 발행한 요청을 m_active_buffer 로 옮긴다
     //   (generic_dram_controller.cpp:216-219). ACT-1 이 false 이면 요청이 read/write
     //   버퍼에 남아, ACT-1 과 ACT-2 사이에 **다른 요청이 끼어들 수 있다**.
@@ -392,7 +392,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         {"REFpb_end", {false, true,   false,   false}},
         {"RFMab_end", {false, true,   false,   false}},
         {"RFMpb_end", {false, true,   false,   false}},
-        /*** [P7-09] 네 플래그 **전부 false** 다. 왜 그런지가 중요하다:
+        /*** 네 플래그 **전부 false** 다. 왜 그런지가 중요하다:
          *   open?    PD/SR 는 row 를 열지 않는다. true 로 두면 컨트롤러가 발행 요청을
          *            `m_active_buffer` 로 옮긴다 (ACT-1 이 그래서 true 다) — PD 요청은
          *            열린 row 를 갖지 않으므로 그 버퍼에서 영원히 나오지 못한다.
@@ -412,14 +412,14 @@ class LPDDR5X : public IDRAM, public Implementation {
 
     // [P2/F9] open-row / close-row 추가 — 없으면 `ClosedRowPolicy` 가
     //   m_requests("close-row") 에서 std::out_of_range 로 abort 한다
-    //   (basic_rowpolicies.cpp). RD16A/WR16A 도 아무도 생성하지 않아 도달 불가였다.
+    //   (basic_rowpolicies.cpp). RD16A/WR16A 는 아무도 생성하지 않아 도달 불가다.
     // [P2] rfm / per-bank-rfm 추가 — RFMManager / raa_manager 가 요구한다 (P5).
     inline static constexpr ImplDef m_requests = {
       "read16", "write16",
       "all-bank-refresh", "per-bank-refresh",
       "rfm", "per-bank-rfm",
       "open-row", "close-row",
-      // [P7-09] 정책이 내는 것은 **진입뿐**이다. 복귀는 preq 가 자동으로 낸다.
+      // 정책이 내는 것은 **진입뿐**이다. 복귀는 preq 가 자동으로 낸다.
       "power-down", "self-refresh",
     };
 
@@ -448,8 +448,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       "nCL", "nCWL", "nRCD", "nRPab", "nRPpb", "nRAS", "nRC", "nRCab", "nWR", "nRBTP",
       "nRRD", "nWTRS", "nWTRL", "nFAW", "nPPD", "nCS",
       "nRCDW", "nXP", "nSR", "nXSR", "nAAD",
-      // [P7-09/A-10] power-down entry 최소 CS-low. **tCSPD** — LPDDR5 에 CKE 는 없다
-      //   (한때 "nCKE" 라고 불렀다: 존재하지 않는 핀의 이름이었다).
+      // power-down entry 최소 CS-low. **tCSPD** — LPDDR5 에 CKE 는 없다
+      //   (`nCKE` 라고 부르지 않는다: LPDDR5 에 없는 핀의 이름이다).
       "nCSPD",
       // refresh
       "nRFCab", "nRFCpb", "nREFI", "nREFIpb",
@@ -466,11 +466,11 @@ class LPDDR5X : public IDRAM, public Implementation {
       "rate", "wck_ck_ratio",
       "nBL_min", "nBL_max", "nCCD_S", "nCCD_L",
       "nCL", "nCWL", "nRC", "nRCab", "nRBTP", "nXSR", "nAAD",
-      // ⚠ [2026-08-23 / WEB-22] `nCSPD` 도 파생이다 — `RU(10.0ns/tCK) + 1` (가산형).
-      //   목록에 없던 동안 `-p ...timing.nCSPD=200` 이 **조용히 통과**했고, PD 잔류가
-      //   77 x 200 = 15,400 CK 로 선형 스케일됐다 (I3b 절대시간 하한이 `nCSPD=5` 는
-      //   "4.690 ns < 10.000 ns" 로 잡았지만 위쪽은 무한히 열려 있었다).
-      //   ⚠ [감사 AUD-CODE-06] **"아래쪽은 막혀 있다" 로 읽지 말 것.** I3b 가 막는 것은
+      // ⚠ `nCSPD` 도 파생이다 — `RU(10.0ns/tCK) + 1` (가산형).
+      //   목록에서 빠지면 `-p ...timing.nCSPD=200` 이 **조용히 통과**해 PD 잔류가
+      //   77 x 200 = 15,400 CK 로 선형 스케일된다. I3b 절대시간 하한은 `nCSPD=5` 를
+      //   "4.690 ns < 10.000 ns" 로 잡지만 **위쪽은 무한히 열려 있다.**
+      //   ⚠ **"아래쪽은 막혀 있다" 로 읽지 말 것.** I3b 가 막는 것은
       //     `-p` 오버라이드 경로뿐이고(이제 그 경로는 이 목록이 막는다),
       //     `params/timing_core.csv` 의 `ns` 를 10.00 -> 5.00 으로 **데이터에서** 낮추면
       //     I3b 의 기준값도 같은 CSV 에서 오므로 **어떤 게이트도 잡지 못한다**(순환).
@@ -486,7 +486,7 @@ class LPDDR5X : public IDRAM, public Implementation {
   /************************************************
    *                   Power
    ***********************************************/
-    // [P4-05] **4-rail 을 독립 적분한다.** 레일을 합치면 E-DVFSC 연구가 원리적으로
+    // **4-rail 을 독립 적분한다.** 레일을 합치면 E-DVFSC 연구가 원리적으로
     //   불가능해진다 — 진입 시 부하가 VDD2H(416->32) 에서 VDD2L(0.2->100) 로
     //   **이동**하기 때문이다 ([REF] §5.3).
     inline static constexpr ImplDef m_voltages = {
@@ -539,10 +539,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [§5.1-10] per-bank refresh 가 **랭크가 IDLE 일 때** 발행된 횟수.
       //
       // ⚠⚠ **에너지 식은 이 값을 쓰지 않는다** (교차검증 P4-F01 잔여 (2)).
-      //   원래 주석은 "그 요율이 ACTIVE 면 IDD3N, IDLE 이면 IDD2N 이다. 초과분(차분)의
-      //   기준선이 달라지므로 나눠 센다" 였는데, **그 상태별 분기는 P5 교차검증 R1 에서
-      //   폐기됐다.** 전하 보존 검산이 act 분기를 −36.20 % 로 깨뜨렸고, 지금
-      //   `process_rank_energy` 의 `d_refpb` 는 기준선을 **상태와 무관하게 IDD2N** 으로
+      //   "요율이 ACTIVE 면 IDD3N, IDLE 이면 IDD2N 이므로 초과분의 기준선이 달라진다"
+      //   는 **상태별 분기를 쓰지 않는다** — 전하 보존 검산이 act 분기를 −36.20 % 로
+      //   깨뜨린다. `process_rank_energy` 의 `d_refpb` 는 기준선을 **상태와 무관하게 IDD2N** 으로
       //   쓴다 (IDD5PB 진폭 유도 자체가 IDD2N 기준이므로 IDD3N 재차감은 이중 감산이다).
       //
       //   즉 이 두 카운터는 **에너지에 대해 죽은 값**이다. 그래도 유지하는 이유:
@@ -592,8 +591,8 @@ class LPDDR5X : public IDRAM, public Implementation {
     void tick() override {
       m_clk++;
 
-      // [P1-10] 지연 상태 전이 처리 (DDR5.cpp:198-209 패턴).
-      // 현재 등록되는 future action 은 없다. P4-07 에서 REFab_end / REFpb_end /
+      // 지연 상태 전이 처리 (DDR5.cpp:198-209 패턴).
+      // 현재 등록되는 future action 은 없다. 등록하게 되면 REFab_end / REFpb_end /
       // RFMab_end / RFMpb_end 를 추가해 refresh 구간을 전력 적분에서 분리한다.
       for (int i = m_future_actions.size() - 1; i >= 0; i--) {
         auto& future_action = m_future_actions[i];
@@ -608,12 +607,12 @@ class LPDDR5X : public IDRAM, public Implementation {
       RAMULATOR_DECLARE_SPECS();
       set_organization();
       // ⚠ [P7] MR4 배수는 **set_timing_vals 앞에서** 읽어야 한다 — nREFI 가 거기서
-      //   계산된다. 처음에 set_powers 안(load_currents)에서 읽었더니 이미 계산이
-      //   끝난 뒤여서 배수가 **조용히 무시됐다** (nREFI 가 4165 로 고정).
+      //   계산된다. `set_powers` 안(load_currents)에서 읽으면 계산이 이미 끝난 뒤라
+      //   배수가 **조용히 무시된다** (nREFI 가 4165 로 고정).
       if (auto m = param<double>("refresh_rate_multiplier").optional()) {
         m_refresh_rate_multiplier = *m;
       }
-      // [P7-09] 랭크 프로토콜 상태 테이블. **preq 가드가 이것을 읽으므로
+      // 랭크 프로토콜 상태 테이블. **preq 가드가 이것을 읽으므로
       //   set_preqs 보다 앞에서 만들어야 한다.** 비어 있으면 가드가 전부 -1 을
       //   돌려 PD/SR 가 조용히 무력화된다.
       m_rank_power_state.assign(
@@ -650,7 +649,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [P4 전제] DQ 버스 점유 커맨드를 센다. 채널 합산이므로 다채널 구성에서는
       //   채널당 이용률로 나누어 해석해야 한다 (아래 finalize 참조).
       if (command == m_commands("PREA")) s_n_prea++;
-      // ⚠ [CD-3] 전력 모델의 PRE 카운터(:2517 `if (!bank_is_open(n)) return;`)는
+      // ⚠ 전력 모델의 PRE 카운터(:2517 `if (!bank_is_open(n)) return;`)는
       //   **닫힌 bank 에 대한 PRE 를 일부러 세지 않는다.** 그래서 `n_PRE <= n_ACT` 로는
       //   헛 PRE 를 원리적으로 검출할 수 없다 — 헛 PRE 는 n_PRE 를 올리지 않는다.
       //   발행된 PRE 커맨드를 **무조건** 세는 카운터가 따로 있어야 한다.
@@ -670,11 +669,11 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   보고하지 않는다는 규칙을 이 stat 으로 강제할 수 있다.
      *********************************************************************/
     void finalize() override {
-      /*** [PBR-2 livelock] 남아 있는 예약 = 누수 ****************************
+      /*** livelock 감시 — 남아 있는 예약 = 누수 ****************************
        * TTL 이 hang 을 막아 주지만, 누수 자체는 **보여야 한다** — 예약이 걸린 채
        * 만료로만 풀리면 그 구간에 ACT 가 부당하게 막힌 것이고 결과가 조용히 틀린다.
-       * 변이 (P8) 이 실증했다: 해제가 `pair_partner_addrs` 에 의존해 짝 bank 가
-       * 영구 예약으로 남았고, TTL 이 없던 시절에는 23 시간 무한 정지였다.
+       * 해제가 `pair_partner_addrs` 에 의존하면 짝 bank 가 영구 예약으로 남고,
+       * TTL 이 없으면 그대로 무한 정지가 된다 (변이시험이 실증하는 경로다).
        *********************************************************************/
       for (Clk_t t : m_reserved_until) if (t != 0) s_reserve_leaked++;
       if (s_reserve_leaked > 0 && m_logger) {
@@ -687,7 +686,7 @@ class LPDDR5X : public IDRAM, public Implementation {
             s_reserve_leaked, m_reserve_ttl);
       }
 
-      // [P5-07] 실행 끝에 남은 hard block 은 해제 누락이다 — TTL 이 없으므로
+      // 실행 끝에 남은 hard block 은 해제 누락이다 — TTL 이 없으므로
       //   조용히 사라지지 않고 여기서 드러난다.
       {
         long stuck = 0;
@@ -719,10 +718,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       const double elapsed_ns = m_clk * tCK_ns;
       if (elapsed_ns > 0 && n_ch > 0) {
         // 단위: s_total_energy [nJ] / elapsed [ns] = W. mW 로 바꾸려면 x1000.
-        //   (앵커 검증이 이 1000배 오차를 즉시 잡았다 — pJ/bit 은 맞는데 mW 만 -99.9% 였다)
+        //   (여기서 x1000 을 빠뜨리면 pJ/bit 은 맞는데 mW 만 -99.9 % 가 된다 — 앵커가 잡는다)
         s_avg_power_mW_per_channel = s_total_energy / elapsed_ns * 1000.0 / n_ch;
       }
-      // [P4-11] 항별 분해의 합이 총 에너지와 같은가.
+      // 항별 분해의 합이 총 에너지와 같은가.
       //   레일별 합(I9)은 "레일 루프가 빠짐없이 돌았는가" 를 보고, 이것은
       //   "**항**이 빠짐없이 계상됐는가" 를 본다 — 둘은 서로 다른 축이다.
       //   새 항을 추가하고 분해에 등록하지 않으면 여기서 걸린다.
@@ -747,10 +746,10 @@ class LPDDR5X : public IDRAM, public Implementation {
         s_pJ_per_bit = s_total_energy * 1000.0 / bits;                     // nJ -> pJ
       }
       if (s_neg_delta_clamped > 0) {
-        // ⚠ [X-08] 이 경고문은 한동안 E-DVFSC 사례 하나만 설명했다. 원인은 **서로 다른
-        //   두 가지**이므로 갈라 쓴다 — 아닌 원인을 지목하는 경고는 디버깅을 반대로
-        //   이끈다. IT preset 을 넣자 실제로 그렇게 나왔다: 데이터시트가 배경 전류를
-        //   버젓이 싣고 있는데도 경고는 "배경 전류가 없다" 고 말했다.
+        // ⚠ 원인이 **서로 다른 두 가지**이므로 경고문을 갈라 쓴다 — 아닌 원인을
+        //   지목하는 경고는 디버깅을 반대로 이끈다. E-DVFSC 사례 하나만 설명하면
+        //   IT preset 에서 데이터시트가 배경 전류를 싣고 있는데도
+        //   "배경 전류가 없다" 고 말하게 된다.
         m_logger->warn(
             "{}: clamped {} negative (IDD - IDD3N) differentials to zero [{}]. A rail would "
             "otherwise INCREASE as utilization drops. Total power stays monotone because "
@@ -776,11 +775,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       //   포화되지 않은 구성에서는 그쪽을 1차 지표로 쓸 것.
       // ⚠ `idd_scale != 1` 이면 절대값이 [REF] §0.2 와 비교 대상이 아니다 (앵커는
       //   구성상 max 기반이다). 이용률 조건과 **함께** 판정한다.
-      // ⚠ 술어는 **앵커 전제 전부**를 덮어야 한다. 한때 u 와 idd_scale 두 축만 봐서,
-      //   같은 라운드가 추가한 voltage.corner(±5~6%)와 die 축(+8.4%)이 켜져 있어도
-      //   `valid: true` 를 냈다. 그리고 경고문이 u 절만 인쇄해 `idd_scale=0.8` 실행에서
-      //   "bus_utilization = 0.9978 < 0.99" 라는 **산술적으로 거짓인 문장**과
-      //   효과 없는 처방(clock_ratio 상향)을 안내했다 (P4 마무리 교차검증 §3-2).
+      // ⚠ 술어는 **앵커 전제 전부**를 덮어야 한다. `u` 와 `idd_scale` 두 축만 보면
+      //   `voltage.corner`(±5~6 %)나 die 축(+8.4 %)이 켜져 있어도 `valid: true` 가 된다.
+      //   그리고 경고문이 한 절만 인쇄하면 실제로 실패한 절과 다른 처방을 안내한다.
       //   -> 실패한 절 **각각에서** 문자열을 만든다.
       std::vector<std::string> why;
       if (s_bus_utilization < 0.99)
@@ -834,7 +831,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
 
     /**********************************************************************
-     * [P4-09] 레일별 독립 에너지 적분.
+     * 레일별 독립 에너지 적분.
      *
      *   E_rank[rail] = V[rail] x (
      *         IDD3N x active_cycles  +  IDD2N x idle_cycles
@@ -860,14 +857,14 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   IDD3N*tRAS + IDD2N*tRP + (IDD0-IDD3N)*tRAS + (IDD0-IDD2N)*tRP = IDD0*tRC
      *********************************************************************/
     /**
-     * @param accumulate  false 면 **전역 누적기와 경고를 전부 건너뛴다** (P7-01).
+     * @param accumulate  false 면 **전역 누적기와 경고를 전부 건너뛴다**.
      *   구간 전력 표본(`sample_rank_energy_nJ`)이 이 경로를 재사용하기 위한 것이다.
      *   에너지 식을 두 번 유도하는 대신 **같은 식을 관측 모드로** 부른다 —
-     *   재유도는 이 파일이 이미 여러 번 겪은 실패 모드다 ("여기서 다시 유도하면
-     *   분해가 총합과 갈라진다"). 대신 `accumulate` 를 놓치면 질의가 보고 에너지를
+     *   에너지 식을 두 곳에서 유도하면 분해가 총합과 갈라진다.
+     *   대신 `accumulate` 를 놓치면 질의가 보고 에너지를
      *   바꾸므로, 열 모델을 켠 골든이 **비트 동일**한지로 그것을 잡는다.
      *
-     *   ⚠ **트립와이어(P4-07 / P4-H4 / P4-G)는 건너뛰지 않는다.** 세 검사 모두
+     *   ⚠ **트립와이어는 건너뛰지 않는다.** 세 검사 모두
      *     실행 중 임의 시점에서 성립해야 하는 관계이므로, 표본 경로에서도 유효하고
      *     오히려 더 자주 확인된다.
      */
@@ -875,7 +872,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       // 종료 시점의 열린 구간을 닫는다
       enter_state(ps, ps.cur_power_state, m_clk);
 
-      // [P4-07 DoD] 구간 합이 m_clk 와 맞는가 — REFab_end 누락 같은 순서 위반을
+      // 구간 합이 m_clk 와 맞는가 — REFab_end 누락 같은 순서 위반을
       //   기계적으로 잡는다. 이것이 없으면 첫 refresh 이후 배경이 조용히 0 이 된다.
       const Clk_t sum = ps.active_cycles + ps.idle_cycles + ps.refreshing_cycles
                       + ps.precharge_pd_cycles + ps.active_pd_cycles + ps.self_refresh_cycles;
@@ -892,12 +889,12 @@ class LPDDR5X : public IDRAM, public Implementation {
             (long long)ps.active_pd_cycles, (long long)ps.self_refresh_cycles);
       }
 
-      /*** [P4 교차검증 H4 -> P7-09] 트립와이어를 **좁힌다.**
+      /*** 트립와이어의 **범위** — PD 는 통과시키고 SR 만 거부한다.
        *
-       * 원래: PD / SR 잔류가 조금이라도 있으면 throw. 사유는 "IDD2P/IDD3P/IDD6 이
-       *   도달 불가여서 어떤 앵커·골든·불변식도 구속하지 않는다" 였다.
+       * 잔류가 조금이라도 있으면 throw 하는 넓은 트립와이어는 "그 IDD 항이 도달
+       * 불가여서 어떤 앵커·골든·불변식도 구속하지 않는다" 를 전제로 한다.
        *
-       * **PD 두 항(IDD2P / IDD3P)은 P7-09 에서 검증됐다:**
+       * **PD 두 항(IDD2P / IDD3P)에는 그 전제가 성립하지 않는다 — 검증되어 있다:**
        *   - 세 배경 요율이 **분리 관측 가능**해졌다 — `bg_rate_mW_IDD2P` = 5.415,
        *     `bg_rate_mW_IDD3P` = 17.58, `bg_rate_mW_IDD2N` = 32.22 mW (8533, dies=1).
        *     트립와이어가 적어 둔 세 수치와 일치한다.
@@ -908,9 +905,9 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   - PD 가 배경 에너지를 **줄이는 방향**임을 검사한다 (IDD3P < IDD3N).
        *
        * ⚠⚠ **self-refresh 는 여전히 미검증이므로 트립와이어를 남긴다.** 두 이유:
-       *   (1) `IDD6(T)` 보간이 에너지에 반영된 적이 없다 — `>85 °C` 외삽 정책
-       *       (`current.idd6_extrapolation` 의 세 끝점)이 한 번도 판정되지 않았다.
-       *   (2) 더 중요한 것: **SR 중 refresh 상호작용을 모델링하지 않았다.** SR 에서는
+       *   (1) `IDD6(T)` 보간이 에너지에 반영되지 않는다 — `>85 °C` 외삽 정책
+       *       (`current.idd6_extrapolation` 의 세 끝점)을 판정하는 실행이 없다.
+       *   (2) 더 중요한 것: **SR 중 refresh 상호작용을 모델링하지 않는다.** SR 에서는
        *       장치가 스스로 refresh 하고 컨트롤러는 REF 를 보내면 안 되는데, refresh
        *       매니저는 자기 일정을 계속 돌린다. 즉 SR 잔류가 생기면 refresh 가
        *       **이중 계상**된다.
@@ -918,7 +915,7 @@ class LPDDR5X : public IDRAM, public Implementation {
        *      여기서 거부한다. 세 겹이다.
        ******************************************************************/
       /********************************************************************
-       * ⚠⚠ [감사 AUD-CODE-05] **E-DVFSC 는 refresh 타이밍도 다른데 그 값이 데이터에 없다.**
+       * ⚠⚠ **E-DVFSC 는 refresh 타이밍도 다른데 그 값이 데이터에 없다.**
        *
        * [DS-SKX] Table 240 의 NOTE 5 행들이 E-DVFSC 판을 따로 준다:
        *     tRFCab   230 / 300 / 300 / 410 / 410 ns   (8/12/16/24/32 Gb)
@@ -930,15 +927,15 @@ class LPDDR5X : public IDRAM, public Implementation {
        * 그래서 refresh 를 켠 E-DVFSC 실행은 정상 표를 써서 tRFCab 을 210/230 = **91.3 %**,
        * tRFCpb 를 92.3 %, tPBR2PBR 을 90 % 로 **낙관 계상**한다.
        *
-       * ⚠ **init 에서는 판정할 수 없다.** 처음에 `nREFI > 0` 으로 거부했는데 그것은
-       *   **정책이 아니라 타이밍 값**이라 `RefreshManager: NoRefresh` 에서도 참이고,
-       *   기존 골든 `lp5x_power_edvfsc` 가 즉시 깨졌다. 장치는 컨트롤러의 정책을 볼 수
-       *   없다 — **실제 발행 횟수**를 보는 이 지점이 유일한 판정 위치다
-       *   (P4-H4 self-refresh 트립와이어와 같은 형태).
+       * ⚠ **init 에서는 판정할 수 없다.** `nREFI > 0` 으로 거부하면 그것은 **정책이
+       *   아니라 타이밍 값**이라 `RefreshManager: NoRefresh` 에서도 참이 되어, refresh 를
+       *   끈 실행까지 거부한다. 장치는 컨트롤러의 정책을 볼 수 없으므로
+       *   **실제 발행 횟수**를 보는 이 지점이 유일한 판정 위치다
+       *   (self-refresh 트립와이어와 같은 형태).
        *
        * ⚠ 조용히 틀리게 두지 않는다. `lp5x_power_edvfsc` 가 `NoRefresh` 인 것은 결함이
-       *   없다는 뜻이 아니라 **골든이 그 조합에 닿지 않는다**는 뜻이다 (오늘 IDD6 basis
-       *   에서 겪은 것과 같은 형태). 데이터를 넣으려면 `timing_refresh.csv` 에
+       *   없다는 뜻이 아니라 **골든이 그 조합에 닿지 않는다**는 뜻이다.
+       *   데이터를 넣으려면 `timing_refresh.csv` 에
        *   `variant` 컬럼(voltage.csv 와 같은 방식)을 추가하고 위 값을 행으로 실을 것.
        *******************************************************************/
       // 술어는 **실제 refresh 구간이 생겼는가** 다 (`refreshing_cycles`). 횟수 카운터는
@@ -1039,13 +1036,13 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   ⚠ `refreshing_cycles` 는 **REFab 과 RFMab 을 함께** 누적한다
         //   (`ref_ab` 람다가 둘 다에 등록돼 있다). 즉 stat 이름 `energy_nJ_refab` 은
         //   실제로는 "all-bank 유지보수(REF+RFM) 에너지" 다 — 이름과 내용이 다르다
-        //   (P5 교차검증 P5-PWR-06). RFM 이 켜진 실행에서 그 stat 을 "refresh 에너지"
-        //   로 읽으면 안 된다. `n_REFab_rank*` / `n_RFMab_rank*` 로 분리해 볼 것.
+        //   RFM 이 켜진 실행에서 그 stat 을 "refresh 에너지" 로 읽으면 안 된다.
+        //   `n_REFab_rank*` / `n_RFMab_rank*` 로 분리해 볼 것.
         //   ⚠ 이 항은 REFab 과 **RFMab 을 같은 진폭(IDD5)으로** 적분한다.
         //   RFMab 은 RFMManager 플러그인으로 **오늘 도달 가능**한데,
         //   `params/idd.csv` 에 RFM 전용 전류 행이 없어 IDD5 를 빌려 쓴다 —
-        //   그 선택이 어떤 앵커·골든·불변식에도 걸리지 않는다 (3차 검증 F9).
-        //   REFpb 쪽은 자기신고를 달았는데 여기는 없었다. 같은 형식으로 맞춘다.
+        //   그 선택은 어떤 앵커·골든·불변식에도 걸리지 않으므로 **여기서 자기신고**한다
+        //   (REFpb 쪽도 같은 형식이다).
         const double refab = CE("IDD5_" + R) * (double)ps.refreshing_cycles;
 
         // per-bank refresh 는 배경이 계속 도는 만큼 **차분**으로 얹는다.
@@ -1058,17 +1055,16 @@ class LPDDR5X : public IDRAM, public Implementation {
         //    — 등가 row coverage 기준으로 REFab 초과에너지의 0.571배만 청구했다.)
         //   ⚠ 이 가정은 데이터시트로 **교차 확인된다**: 전하 보존이 성립하면
         //   IDD5PB(tREFIpb 창평균)와 IDD5AB(tREFI 창평균)가 대수적으로 **항등**이고,
-        //   [REF] §3.1 은 실제로 두 값을 같게 적는다. (한때 그 등식을 "성립 불가" 로
-        //   ERRATA E-9 에 올렸는데 틀렸다 — duty 가 큰 만큼 진폭이 작아 상쇄된다.)
+        //   [REF] §3.1 은 실제로 두 값을 같게 적는다 — duty 가 큰 만큼 진폭이 작아
+        //   상쇄되므로 두 창평균이 같아진다.
         //   유도값 33.16 vs 표기 35 = +5.5% 가 이 추정의 불확실도 하한이다.
         //   IDD5PB 역산은 채택하지 않는다 — 관계식이 모순이어서가 아니라,
         //   역산이 tREFIpb/tRFCpb = 4.07 배로 증폭해 그 5.5% 를 +15.3% 로 키우기 때문이다.
-        // ⚠ [B-1 교차검증 CD-1] 분모의 8 은 **랭크당 bank 수 / 쌍 크기**다
-        //   (banks_per_rank / m_pair_size 회면 한 바퀴 — 16/2 = 8). 한때 8 을 상수로 박아 두어
-        //   에너지 모델과 타이밍 모델이 쌍 크기를 **따로** 알고 있었다 —
-        //   그래서 "둘이 일치하는가" 를 stat 으로 검사하려 했지만 그것은 자기 검사였다.
-        //   지금은 같은 상수 `m_pair_size` 에서 유도하므로 **갈릴 수가 없다.**
-        //   (16 bank / 2 = 8 이므로 수치는 종전과 동일하다.)
+        // ⚠ 분모의 8 은 **랭크당 bank 수 / 쌍 크기**다
+        //   (banks_per_rank / m_pair_size 회면 한 바퀴 — 16/2 = 8).
+        //   ⚠ 8 을 상수로 박으면 에너지 모델과 타이밍 모델이 쌍 크기를 **따로** 알게 되고,
+        //   그러면 "둘이 일치하는가" 를 stat 으로 검사해도 자기 검사가 된다.
+        //   같은 상수 `m_pair_size` 에서 유도하면 갈릴 수가 없다.
         const double pb_rounds = (double)banks_per_rank() / (double)m_pair_size;
         const double pb_scale = TS("nRFCab") / (pb_rounds * TS("nRFCpb"));
         const double idd5pb_burst = CE("IDD2N_" + R)
@@ -1079,18 +1075,16 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   ACTIVE 구간에서는 배경이 이미 IDD3N 으로 계상되고 그 위에 refresh 증분이
         //   얹히는 것이므로, IDD3N 을 한 번 더 빼면 **이중 감산**이다.
         //
-        //   이력 (P5 교차검증 R1): 원래 무조건 IDD3N 을 뺐다 -> 3차 검증에서
-        //   "상태별 기준선" 으로 갈랐다 -> **그 active 분기가 여전히 틀렸다.**
-        //   전하 보존으로 검산: AllBank 의 REFab 1회 초과분/8 = 3.2333 nJ.
-        //     idle 분기(IDD2N 기준)  3.2478 nJ  (+0.45%)  <- 보존됨
-        //     act  분기(IDD3N 기준)  2.0628 nJ  (-36.20%) <- 깨짐
-        //   두 번 고치고도 틀렸던 이유: 검산을 하지 않고 "상태를 반영하면 더 정확하다"
-        //   는 직관만 따랐다. 전하 보존 항등식이 판정 기준이었어야 한다.
+        //   ⚠ **상태별로 기준선을 가르면 안 된다.** "상태를 반영하면 더 정확하다" 는
+        //   직관은 여기서 틀린다 — 판정 기준은 전하 보존 항등식이다.
+        //   검산: AllBank 의 REFab 1 회 초과분/8 = 3.2333 nJ 에 대해
+        //     IDD2N 기준  3.2478 nJ  (+0.45 %)  <- 보존된다
+        //     IDD3N 기준  2.0628 nJ  (-36.20 %) <- 깨진다
         const double d_refpb = delta_val(idd5pb_burst - CE("IDD2N_" + R),
                                          "IDD5PBburst_" + R, "IDD2N_" + R);
 
-        // [P4-11] **항별 분해.** 각 항을 따로 유지한다 — 합쳐 놓으면 후처리
-        //   (P4-17 열 계산)와 논문 breakdown 그림이 에너지를 재유도해야 하고,
+        // **항별 분해.** 각 항을 따로 유지한다 — 합쳐 놓으면 후처리
+        //   (후처리 열 계산)와 논문 breakdown 그림이 에너지를 재유도해야 하고,
         //   그 재유도는 여기 식과 갈라질 수 있다.
         const double c_act   = delta("IDD0_"  + R, "IDD3N_" + R) * n_ACT * TS("nRAS");
         const double c_pre   = delta("IDD0_"  + R, "IDD2N_" + R) * n_PRE * TS("nRPpb");
@@ -1102,10 +1096,8 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   별도 진폭이 필요하면 하드코딩이 아니라 CSV 를 경유해야 한다.
         //   ⚠ 이 항은 **refresh 계수 k_bg 로 곱한다** (접근 계수 k_cmd 가 아니다).
         //   refresh 는 die 전체 연산이므로 die 수에 비례한다 — 바로 위 REFab 이
-        //   같은 이유로 e_bg 에 들어간다. 한때 k_cmd 로 곱했는데, byte_slice 해석에서
-        //   k_cmd=1 이므로 SOCAMM 프리셋(dies=2)에서 REFpb 에너지를 2배 과소계상했다
-        //   (P4 마무리 교차검증 §3-1). 오늘은 n_REFpb ≡ 0 이라 증명 가능한 no-op 이고,
-        //   그래서 **지금 고치는 것이 가장 싸다** — P5 착지 후에는 재골든이 따른다.
+        //   같은 이유로 e_bg 에 들어간다. `k_cmd` 로 곱하면 byte_slice 해석에서 k_cmd=1
+        //   이므로 dies=2 프리셋에서 REFpb 에너지를 2 배 과소계상한다.
         const double c_refpb = d_refpb * (n_REFpb * TS("nRFCpb")
                                         + n_RFMpb * TS("nRFMpb"));
         const double cmd = c_act + c_pre + c_rd + c_wr;
@@ -1113,12 +1105,12 @@ class LPDDR5X : public IDRAM, public Implementation {
         // [§2-H] 이 항은 **오늘 도달 불가**다 — `refresh/` 에 PerBankRefresh 구현이 없고
         //   RFM 플러그인은 RFMab 만 보낸다. 그래서 변이시험에서 이 항을 통째로 삭제해도
         //   어떤 골든도 잡지 못한다 (9종 중 유일한 미검출). P5 에서 per-bank refresh 가
-        //   착지하면 검증된 적 없는 [EST] 진폭이 **조용히** 에너지에 기여하기 시작한다.
-        //   그때 소리를 내게 한다.
-        // [§5.1-4] **stat 으로 승격한다.** 경고로만 두면 P5-01 의 스냅샷 갱신이
+        //   착지하면 검증된 적 없는 [EST] 진폭이 **조용히** 에너지에 기여하기 시작하므로,
+        //   그 시점에 소리를 내게 한다.
+        // **stat 으로 승격한다.** 경고로만 두면 스냅샷 갱신이
         //   그 문구를 골든에 구워 넣어 침묵시킨다 — 경고가 골든의 일부가 되는 순간
-        //   경고이기를 그만둔다. stat 이면 값이 1 인 채로 고정되고, 그것을 0 으로
-        //   되돌리려면 진짜로 검증해야 한다.
+        //   경고이기를 그만둔다. stat 이면 값이 1 인 채로 고정되고, 0 으로 만들려면
+        //   실제로 검증해야 한다.
         if (accumulate)
           s_refpb_energy_unvalidated = (n_REFpb > 0 || n_RFMpb > 0) ? 1 : s_refpb_energy_unvalidated;
         const double n_RFMab = (double)ps.cmd_counters[m_cmds_counted("RFMab")];
@@ -1150,10 +1142,9 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   구동하므로 x16 IDD 표의 IDD4R/IDD4W 가 이미 버스 전체를 덮는다.
         //   해석은 코드가 아니라 `params/org.csv` 의 `die_arrangement` 가 정한다.
         //   배경·REFab·REFpb 는 k_bg, 접근(ACT/PRE/RD/WR)은 k_cmd.
-        // [R-02] `k_cmd` 가 IDD preset 의 폭을 보고 확정됐는지 확인한다.
+        // `k_cmd` 가 IDD preset 의 폭을 보고 확정됐는지 확인한다.
         //   byte_slice 는 preset 폭에 따라 갈리므로 set_organization() 시점의 값은
-        //   **preset 을 보지 않은 값**이다. 확정 없이 여기 오면 조용히 틀린 에너지가
-        //   나오고, 그것은 이 저장소가 다섯 번 겪은 읽기-순서 버그의 결과와 같다.
+        //   **preset 을 보지 않은 값**이다. 확정 없이 여기 오면 조용히 틀린 에너지가 나온다.
         if (!m_k_cmd_resolved) {
           throw ConfigurationError(
               "{} [R-02]: k_cmd was never resolved against the IDD preset's bus width. "
@@ -1164,13 +1155,15 @@ class LPDDR5X : public IDRAM, public Implementation {
               "check the init() order (set_organization -> set_powers -> load_currents).",
               get_name());
         }
-        const double e_bg  = V * (bg + refab + c_refpb) * m_k_bg  * tCK_ns / 1e3;   // nJ
+        // 단위 nJ. ⚠ 아래 두 줄 사이·끝에 주석을 넣지 말 것 — 변이시험이 이 블록을
+        //   **연속된 코드**로 찾는다 (scripts/mutate_power.py 의 (o) H3).
+        const double e_bg  = V * (bg + refab + c_refpb) * m_k_bg  * tCK_ns / 1e3;
         const double e_cmd = V *  cmd                   * m_k_cmd * tCK_ns / 1e3;
         if (accumulate) s_rail_energy[i] += e_bg + e_cmd;
         bg_total  += e_bg;
         cmd_total += e_cmd;
 
-        // [P4-11] 항별 누적 (nJ). 계수는 위 e_bg / e_cmd 와 **같은 것**을 쓴다 —
+        // 항별 누적 (nJ). 계수는 위 e_bg / e_cmd 와 **같은 것**을 쓴다 —
         //   여기서 다시 유도하면 분해가 총합과 갈라진다.
         const double kb = V * m_k_bg  * tCK_ns / 1e3;
         const double kc = V * m_k_cmd * tCK_ns / 1e3;
@@ -1195,9 +1188,9 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
 
     /**********************************************************************
-     * [P4-07] refresh / RFM 구간의 **종료 시각**을 예약한다.
+     * refresh / RFM 구간의 **종료 시각**을 예약한다.
      *
-     * 왜 P4-08(전력 람다)보다 먼저인가:
+     * 왜 전력 람다 등록보다 먼저인가:
      *   `Rank::REFab` 류의 람다는 REFRESHING 진입 시 idle 누적을 끊고 상태만 바꾼다.
      *   복귀는 오직 `*_end` 로만 일어나는데 그 커맨드가 없으면 랭크가 영원히
      *   REFRESHING 에 머물러 **첫 refresh 이후 배경 에너지가 0** 이 된다.
@@ -1207,24 +1200,23 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   기계적으로 차단한다 (finalize 참조).
      *********************************************************************/
     /**********************************************************************
-     * [PBR-1] REFpb / RFMpb 의 **bank 쌍 의미**를 타이밍에 반영한다.
+     * REFpb / RFMpb 의 **bank 쌍 의미**를 타이밍에 반영한다.
      *
-     * ## 무엇이 틀렸었나
+     * ## 왜 필요한가
      *
      * LPDDR5 의 per-bank refresh 는 bank 주소를 하나 받지만 **bank 두 개를 함께**
-     * refresh 한다 (16-bank 모드에서 8회면 한 바퀴). 이 모델은 그 사실을
-     * **에너지에는 반영하고 타이밍에는 반영하지 않았다**:
+     * refresh 한다 (16-bank 모드에서 8 회면 한 바퀴). 그 사실을 에너지에만 반영하고
+     * 타이밍에 반영하지 않으면 둘이 갈린다:
      *
      *     에너지  pb_scale = nRFCab / (8 x nRFCpb)     <- 분모의 8 = 16 bank / 2
      *     타이밍  nRFCpb 를 **주소 지정된 bank 하나에만** 건다
      *
-     * `update_timing` 은 addr_vec 를 따라 내려가며 일치하는 자식만 target 으로
-     * 삼으므로, 쌍 상대는 refresh 중에도 **ACT 를 받을 수 있었다.**
+     * `update_timing` 은 addr_vec 를 따라 내려가며 일치하는 자식만 target 으로 삼으므로,
+     * 쌍 상대는 refresh 중에도 **ACT 를 받는다** — bank 가용성이 정확히 2 배 과대평가된다.
      *
-     * ⚠ 크기를 정확히 적는다. **bank 가용성은 정확히 2배 과대평가**였다
-     *   (블로킹되는 bank 가 2 개가 아니라 1 개). 런타임 비용은 **격리 A/B** 로 쟀다 —
-     *   상대만 자기 자신으로 되돌린 빌드((P8) 변이)와 대조한다. refresh 발행 **비율**이
-     *   보존되므로(895/466,391 vs 918/478,715 = 둘 다 1/521) 깨끗한 A/B 다:
+     * ⚠ 런타임 비용은 **격리 A/B** 로 잰다 — 상대 대신 자기 자신에 타이밍을 거는 빌드와
+     *   대조한다. refresh 발행 **비율**이 보존되므로(895/466,391 vs 918/478,715 = 둘 다
+     *   1/521) 깨끗한 A/B 다:
      *       lp5x_perbank : 466,391 -> 478,715  = **+2.64 %**
      *       lp5x_raa_pb  : 444,953 -> 455,774  = **+2.43 %**
      *   차원 예측(16 bank 중 1 개가 nRFCpb 동안 더 막힘)은
@@ -1232,11 +1224,10 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   이고 실측이 그보다 크다. 차이는 2차 효과다 — 상대 bank 가 `check_ready`
      *   오버라이드에서 **REFpb 자신의 준비 상태까지 게이팅**한다.
      *
-     *   ⚠⚠ 한때 "실측 +1.43 % (961 x 128 / (16 x 493,981) = 1.56 % 와 일치)" 라고
-     *     적었는데 961/493,981 은 **중간 빌드**의 값이고 인도된 트리로 재현되지 않는다
-     *     (교차검증 PAIR-04/DOC-05/NUM-18). 그 "일치" 는 두 실행을 섞은 것이었다.
-     *   ⚠ **골든의 순변화(493,981 -> 478,715 = -3.09 %)는 쌍 타이밍의 비용이 아니다** —
-     *     B-1 전체의 합이고 부호가 반대다. "2배" 도 성능 결론에 옮겨 적지 말 것.
+     *   ⚠⚠ A/B 는 **같은 트리의 두 빌드**여야 한다. 서로 다른 시점의 실행을 섞으면
+     *     "예측과 일치" 가 우연이 된다.
+     *   ⚠ **골든의 순변화는 쌍 타이밍의 비용이 아니다** — 여러 변경의 합이고 부호도
+     *     반대일 수 있다. "2 배" 도 bank 가용성에 대한 말이지 성능 결론이 아니다.
      *
      * ## 왜 계층에 `bankpair` 를 넣지 않았나
      *
@@ -1285,12 +1276,12 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
 
     /**********************************************************************
-     * [B-1 교차검증 PBR-A1] refresh 예약을 **커맨드가 실제로 발행될 때** 푼다.
+     * refresh 예약을 **커맨드가 실제로 발행될 때** 푼다.
      *
-     * ⚠ 매니저가 `priority_send` 직후에 풀고 있었다. 그런데 예약이 보호해야 하는
-     *   구간은 정확히 **큐에 들어간 뒤 발행되기까지**다 (그 사이 tRP 를 기다리는
-     *   동안 스케줄러가 쌍 bank 를 다시 연다). 즉 예약이 자기가 존재하는 이유가
-     *   되는 구간을 하나도 덮지 못했다.
+     * ⚠ **`priority_send` 직후에 풀면 안 된다.** 예약이 보호해야 하는 구간은 정확히
+     *   **큐에 들어간 뒤 발행되기까지**이기 때문이다 (그 사이 tRP 를 기다리는 동안
+     *   스케줄러가 쌍 bank 를 다시 연다). 그 자리에서 풀면 예약이 자기가 존재하는
+     *   이유가 되는 구간을 하나도 덮지 못한다.
      *   실측(`priority_blocks_channel: false`): 861 요청 중 685 만 발행,
      *   우선순위 버퍼 평균 245.8 -> 발행 시점 해제로 바꾸면 **867/867, 평균 0.09**.
      *
@@ -1305,15 +1296,15 @@ class LPDDR5X : public IDRAM, public Implementation {
       const int ch = addr_vec[m_levels["channel"]], ra = addr_vec[m_levels["rank"]];
       if (ch < 0 || ra < 0) return;
       const int n_bk = m_organization.count[m_levels["bank"]];
-      // [P5-12] all-bank 유지보수는 **랭크 전체**를 예약하므로 전체를 푼다.
+      // all-bank 유지보수는 **랭크 전체**를 예약하므로 전체를 푼다.
       //   per-bank 는 그룹만. 주소의 bank 가 -1 이어도 같은 경로로 처리된다.
       const int bg = is_ab ? -1 : addr_vec[m_levels["bankgroup"]];
       const int bk = is_ab ? -1 : addr_vec[m_levels["bank"]];
 
-      // ⚠ **쌍을 주소에서 직접 계산한다.** 한때 `pair_partner_addrs` 를 불러 그
-      //   반환값을 해제했는데, 그러면 해제가 **그 함수의 정확성에 의존**한다.
-      //   변이 (P8) 로 그 함수가 자기 자신을 반환하게 되자 짝 bank 가 영구 예약으로
-      //   남아 시뮬레이터가 무한 정지했다. 해제 경로는 다른 함수에 의존해서는 안 된다.
+      // ⚠ **쌍을 주소에서 직접 계산한다.** `pair_partner_addrs` 의 반환값을 해제하면
+      //   해제가 **그 함수의 정확성에 의존**하게 된다 — 그 함수가 자기 자신을 반환하는
+      //   순간 짝 bank 가 영구 예약으로 남아 무한 정지한다.
+      //   해제 경로는 다른 함수의 정확성에 의존해서는 안 된다.
       const int lo = (bk < 0) ? 0 : (bk - bk % m_pair_size);
       const int hi = (bk < 0) ? n_bk : (lo + m_pair_size);
       const int bg_lo = (bg < 0) ? 0 : bg;
@@ -1323,7 +1314,7 @@ class LPDDR5X : public IDRAM, public Implementation {
           m_reserved_until[reserve_index(ch, ra, g, b)] = 0;
     };
 
-    /** [P7-09] 랭크 프로토콜 상태 색인. `IDRAM::m_rank_power_state` 와 **같은 식**이어야
+    /** 랭크 프로토콜 상태 색인. `IDRAM::m_rank_power_state` 와 **같은 식**이어야
      *  한다 — 정책 플러그인도 이 식으로 읽는다 (`ch * n_ra + ra`). */
     size_t rank_index(int ch, int ra) const {
       return (size_t)ch * m_organization.count[m_levels["rank"]] + ra;
@@ -1341,9 +1332,9 @@ class LPDDR5X : public IDRAM, public Implementation {
      *         쌍 연산이 아니거나 그룹 크기가 1 이면 빈 목록.
      *
      * ⚠ `bk ^ 1` 을 쓰지 않는다. 그것은 쌍 크기 2 전용이라 `static_assert` 로 묶어야
-     *   했고, 그 assert 가 **변이 (P11)(m_pair_size = 1)을 컴파일 불가로 만들었다** —
-     *   변이 하네스는 빌드 실패를 "패턴 부패" 로 분류해 즉시 실패시키므로, 검출력
-     *   시험 자체가 못 돌았다 (B-1 교차검증 HC-02).
+     *   하고, 그 assert 는 **`m_pair_size = 1` 변이를 컴파일 불가로 만든다** —
+     *   변이 하네스는 빌드 실패를 "패턴 부패" 로 분류해 즉시 실패시키므로 검출력
+     *   시험 자체가 돌지 않는다.
      *   일반식으로 쓰면 assert 가 불필요하고, `m_pair_size = 1` 은 **정상 컴파일되면서
      *   쌍 타이밍을 실제로 무력화**한다 — 그것이 그 변이가 재려던 것이다.
      *
@@ -1417,13 +1408,13 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
     
     /**********************************************************************
-     * [PBR-1] REFpb/RFMpb 는 **쌍 상대의 준비 상태도** 봐야 한다.
+     * REFpb/RFMpb 는 **쌍 상대의 준비 상태도** 봐야 한다.
      *   `check_ready` 는 addr_vec 를 따라 대상 bank 로만 내려가므로, bank 레벨의
      *   `PRE -> REFpb (nRPpb)` 가 상대 bank 의 precharge 에는 걸리지 않는다.
      *   `apply_pair_timing` 이 쓰기 쪽을 대칭으로 만들었으니 읽기 쪽도 맞춘다.
      *********************************************************************/
     /**********************************************************************
-     * [PBR-2] **refresh 예약** — 컨트롤러 정책을 readiness 로 표현한다.
+     * **refresh 예약** — 컨트롤러 정책을 readiness 로 표현한다.
      *
      * ## 왜 필요했나
      *
@@ -1433,23 +1424,22 @@ class LPDDR5X : public IDRAM, public Implementation {
      * 거의 확실히 열린다. 그러면 preq 가 다시 precharge 를 요구하고, 짝을 지목할
      * 수단이 없어 **PREA** 로 간다.
      *
-     * ⚠⚠ 이 자리에 "PREA 폴백 862 / REFpb 917 = 94 % 이므로 per-bank 가 사실상
-     *   all-bank 다" 라고 적었는데 **오독이었다** (교차검증 DOC-04). 862 는
-     *   `refpb_prea_preq_evals` — **preq 평가 수**이고 (BankPairCloser 의 상태 탐침까지
-     *   섞여 있었다), 그 실행에서 **실제로 발행된 PREA 는 0 이다**. 같은 파일 :188-193 이
-     *   이미 그 혼동을 경고하는데 여기서 반복했다.
+     * ⚠⚠ **"PREA 폴백 862 / REFpb 917 = 94 % 이므로 per-bank 가 사실상 all-bank 다"
+     *   는 오독이다.** 862 는 `refpb_prea_preq_evals` — **preq 평가 수**이고
+     *   (BankPairCloser 의 상태 탐침까지 섞인다), 그 실행에서 **실제로 발행된 PREA 는
+     *   0 이다**. 같은 파일의 stat 선언부가 이 혼동을 경고한다.
      *
      * 예약 기구의 실제 사유는 다음이다:
      *   `priority_blocks_channel: true`(upstream 기본)에서는 우선순위 버퍼 head 가
      *   미준비면 채널 전체가 멈추므로 아무도 bank 를 다시 열 수 없다 — 예약은 0 사이클
      *   발동한다. 그러나 그 정지가 per-bank 에 하드웨어에 없는 페널티를 물리므로
-     *   (실측 33,512 cyc = 7.0 %) P5-12 는 그것을 끄는 방향이고, **끄는 순간 예약이
+     *   (실측 33,512 cyc = 7.0 %) 그 축을 끄면 **그 순간 예약이
      *   유일한 보호 장치가 된다.** `priority_blocks_channel: false` 실측
      *   (골든 `lp5x_perbank_noblock`):
      *       refpb_reserve_blocked_cycles 16,146   예약이 ACT 를 막은 사이클
-     *       refpb_issued 867 == n_REFpb 867       굶김 없음 (고치기 전 861/685)
-     *   ⚠ 26,803 이라고 적었던 것은 **예약 해제를 발행 시점으로 옮기기 전**의 값이다
-     *     (교차검증 NUM-05).
+     *       refpb_issued 867 == n_REFpb 867       굶김 없음
+     *   ⚠ 이 수치는 **예약 해제 시점에 따라 달라진다** — `priority_send` 직후 해제에서는
+     *     16,146 이 아니라 26,803 이 나온다. 두 값을 섞어 인용하지 말 것.
      *
      * ## 왜 여기에 넣나
      *
@@ -1466,13 +1456,13 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   중간 상태에 갇힌다. PRE 는 당연히 막지 않는다 — 그것이 목적이다.
      *********************************************************************/
     void notify(std::string_view key, uint64_t value) override {
-      /*** [P7-04] 열 되먹임 — **MR4 refresh 배수를 런타임에 바꾼다** ***********
+      /*** 열 되먹임 — **MR4 refresh 배수를 런타임에 바꾼다** ***********
        *
        * `value` 는 **밀리 단위 배수**다 (2000 = 2.0x). `notify` 가 uint64_t 만
        * 받으므로 그렇게 인코딩한다.
        *
        * ⚠ **온도 임계는 여기 없다.** 장치는 배수만 받는다 — "85 °C 에서 2배" 는
-       *   스펙 조항이 아니고(ERRATA E-7) 실제 기전은 MR4 OP[4:0] 이며 임계·배수
+       *   스펙 조항이 아니고 실제 기전은 MR4 OP[4:0] 이며 임계·배수
        *   매핑은 **컨트롤러 정책**이다. 그 정책은 `thermal_model.cpp` 에 있다.
        *
        * ⚠ **세대 카운터를 올려야 한다.** refresh 매니저가 nREFI 를 setup 에서
@@ -1495,7 +1485,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         m_timing_generation++;
         return;
       }
-      /*** [P5-07] RAAMMT hard block — refresh 예약과 별 테이블 ****************
+      /*** RAAMMT hard block — refresh 예약과 별 테이블 ****************
        * `value` 는 refresh 예약과 **같은 평탄화**를 쓴다 ([ch][rank][flat bank]).
        ***********************************************************************/
       if (key == "raa_block" || key == "raa_unblock") {
@@ -1575,7 +1565,7 @@ class LPDDR5X : public IDRAM, public Implementation {
           }
         }
       }
-      /*** [P5-07] **RAAMMT hard block.** ACT-1 만 막는다 — ACT-2 를 막으면 이미
+      /*** **RAAMMT hard block.** ACT-1 만 막는다 — ACT-2 를 막으면 이미
        * Pre-Opened 인 bank 가 중간 상태에 갇힌다 (refresh 예약과 같은 이유).
        ***********************************************************************/
       if (m_any_raa_blocked && command == m_commands("ACT-1")) {
@@ -1586,7 +1576,7 @@ class LPDDR5X : public IDRAM, public Implementation {
           const size_t i = reserve_index(channel_id, ra, bg, bk);
           if (i < m_raa_block_since.size() && m_raa_block_since[i] != 0) {
             // ⚠ 워치독. 해제를 놓치면 ACT 가 영구히 막혀 **livelock** 이 된다 —
-            //   이 저장소가 24시간 겪은 실패 모드다. 소리로 바꾼다.
+            //   조용히 멈추는 대신 소리를 낸다.
             if (m_clk - m_raa_block_since[i] > m_raa_block_watchdog) {
               throw ConfigurationError(
                   "{} [P5-07]: bank (rank {} / bg {} / bank {}) has been ACT-blocked by the "
@@ -1614,7 +1604,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
 
     /**
-     * @brief  [P7-01] 누적 랭크 에너지의 **비파괴 표본** (nJ). 계약은 dram.h 참조.
+     * @brief  누적 랭크 에너지의 **비파괴 표본** (nJ). 계약은 dram.h 참조.
      *
      * `PowerStats` 사본을 만들어 `process_rank_energy(..., accumulate=false)` 로
      * 계산한다. 사본이므로 열린 구간을 `m_clk` 에서 **가상으로 닫아도** 원본의
@@ -1635,7 +1625,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       return snap.total_energy;
     }
 
-    // [P5-10] Table 239 조회 키. **rate 배수**를 낸다 (MR4 의 interval 배수가 아니다).
+    // Table 239 조회 키. **rate 배수**를 낸다 (MR4 의 interval 배수가 아니다).
     double query_refresh_rate_multiplier() override { return m_refresh_rate_multiplier; }
 
     int query_bank_state(const AddrVec_t& addr_vec) override {
@@ -1656,7 +1646,7 @@ class LPDDR5X : public IDRAM, public Implementation {
   private:
     void set_organization() {
       if (!m_logger) m_logger = Logging::create_logger("LPDDR5X");
-      // Channel width — [P1-08/D5] LPDDR5X 채널은 x16. 기본값 32 -> 16.
+      // Channel width — LPDDR5X 채널은 x16. 기본값 32 -> 16.
       // check_invariants() 의 I5 가 channel_width == dq 를 강제한다.
       m_channel_width = param_group("org").param<int>("channel_width").default_val(16);
 
@@ -1726,7 +1716,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /********************************************************************
-       * [ORG-02] **비2진 row 수를 거부한다.**
+       * **비2진 row 수를 거부한다.**
        *
        * Ramulator 의 주소 매퍼는 각 레벨에 `calc_log2(count)` 비트를 할당한다
        * (linear_mappers.cpp:31). 2의 거듭제곱이 아니면 **내림**되어 조용히 잘린다:
@@ -1740,7 +1730,7 @@ class LPDDR5X : public IDRAM, public Implementation {
        * 표현하는데, 이는 이진 매퍼로 표현할 수 없다. 잘라 쓰거나 늘려 쓰는 것 둘 다
        * 틀리므로 **거부하는 것이 정직하다.**
        *******************************************************************/
-      // [ORG-01] dies_per_rank — **회계 전용**. 매퍼/I5 에 반영 금지 (D5 재발).
+      // dies_per_rank — **회계 전용**. 매퍼와 I5 불변식에 반영하지 않는다.
       m_dies_per_rank = 1;
       if (!m_org_preset_name.empty()) {
         auto it = dies_per_rank_presets.find(m_org_preset_name);
@@ -1751,11 +1741,11 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       // [H3] die 배치 해석 -> 항별 곱셈 계수. 코드가 아니라 **데이터**가 정한다.
-      //   교차검증에서 통째 곱셈이 I/O·접근 에너지를 die 수만큼 과대계상한다는 것이
-      //   확인됐다 (dies=2 에서 pJ/bit 3.596 -> 7.192, 커맨드 수·주소가능 용량은 불변).
-      // [D10] 기본값은 **monolithic** 이다. 한때 byte_slice 였는데, 그것은
-      //   dies>1 에서 배경을 die 수만큼 곱하는 해석이라 **가장 큰 에너지 효과를 갖는
-      //   해석이 침묵의 기본값**이었다. 프리셋을 못 찾으면 dies 도 1 이므로 안전하다.
+      //   통째 곱셈은 I/O·접근 에너지를 die 수만큼 과대계상한다
+      //   (dies=2 에서 pJ/bit 3.596 -> 7.192, 커맨드 수·주소가능 용량은 불변).
+      // 기본값은 **monolithic** 이다. `byte_slice` 를 기본으로 두면 dies>1 에서 배경을
+      //   die 수만큼 곱하는 해석이 **침묵의 기본값**이 된다 — 가장 큰 에너지 효과를 갖는
+      //   해석은 기본값이 되면 안 된다. 프리셋을 못 찾으면 dies 도 1 이므로 안전하다.
       m_die_arrangement = "monolithic";
       if (!m_org_preset_name.empty()) {
         auto it = die_arrangement_presets.find(m_org_preset_name);
@@ -1765,9 +1755,9 @@ class LPDDR5X : public IDRAM, public Implementation {
         m_die_arrangement = *a;
       }
       if (m_die_arrangement == "monolithic") {
-        // [D10] 단일 die — 슬라이싱이라는 개념 자체가 없다. dies_per_rank 는 1 이어야 한다.
-        //   한때 모든 프리셋이 `byte_slice` 였다. dies=1 에서는 수치가 같아 무해했지만,
-        //   **가장 큰 에너지 효과를 갖는 해석이 침묵의 기본값**이라는 것이 문제였다.
+        // 단일 die — 슬라이싱이라는 개념 자체가 없다. dies_per_rank 는 1 이어야 한다.
+        //   dies=1 에서는 어느 해석이든 수치가 같으므로 이 검사는 값이 아니라 **의미**를
+        //   지킨다 — 단일 die 를 슬라이스라 부르면 dies 를 늘릴 때 조용히 틀린다.
         if (m_dies_per_rank != 1) {
           throw ConfigurationError(
               "{}: org.die_arrangement = monolithic with dies_per_rank = {}. A monolithic "
@@ -1775,7 +1765,7 @@ class LPDDR5X : public IDRAM, public Implementation {
               "(byte_slice | separate_channel).", get_name(), m_dies_per_rank);
         }
         m_k_bg = m_k_cmd = 1.0;
-        m_k_cmd_resolved = true;   // 폭과 무관 (R-02)
+        m_k_cmd_resolved = true;   // 폭과 무관
       } else if (m_die_arrangement == "byte_slice") {
         if (m_dies_per_rank == 1) {
           throw ConfigurationError(
@@ -1787,12 +1777,10 @@ class LPDDR5X : public IDRAM, public Implementation {
         // x8 die 여러 개가 하나의 x16 채널을 나눠 구동한다. 배경·refresh 는 die 마다
         // 독립이므로 k_bg = dies 다. 그것은 IDD 표의 폭과 무관하게 성립한다.
         m_k_bg  = (double)m_dies_per_rank;
-        // 🔴 [R-02] **`k_cmd` 는 여기서 정할 수 없다.** IDD preset 의 폭(x8 / x16)에
+        // 🔴 **`k_cmd` 는 여기서 정할 수 없다.** IDD preset 의 폭(x8 / x16)에
         //   따라 갈리는데, 그 preset 은 `load_currents()` 에서 읽히고 그것은
         //   `set_organization()`(여기) **뒤**다 (init: set_organization -> set_powers ->
         //   load_currents). 여기서 정하면 preset 을 보지 않은 값이 굳는다.
-        //   ⚠ 이 저장소가 같은 읽기-순서 버그를 **다섯 번** 겪었다 (MR4 파라미터,
-        //     I7-PD 배치, m_blocked 초기화, IDD6 basis, 그리고 이 자리).
         //   -> 임시로 1.0 을 두고 `load_currents()` 에서 **폭을 보고 확정**한다.
         //      확정 여부는 `m_k_cmd_resolved` 가 지킨다 (미확정으로 에너지 적분에
         //      들어가면 던진다).
@@ -1802,7 +1790,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         // die 마다 독립 채널 — Ramulator 의 channel 축이 이미 표현한다.
         m_k_bg  = 1.0;
         m_k_cmd = 1.0;
-        m_k_cmd_resolved = true;   // 폭과 무관 (R-02)
+        m_k_cmd_resolved = true;   // 폭과 무관
       } else if (m_die_arrangement == "lockstep") {
         // 두 die 가 x16 씩 **병렬 구동**하는 배치. 모든 항이 die 수에 비례한다.
         //
@@ -1838,11 +1826,10 @@ class LPDDR5X : public IDRAM, public Implementation {
             get_name(), m_die_arrangement);
       }
       if (m_dies_per_rank > 1 && m_die_arrangement == "byte_slice") {
-        // [ERRATA E-15] 이 경고문은 한때 "no x8-slice IDD table is published" 라고
-        //   **전칭으로 단언**했다. 그것이 거짓이다 — Y5BP Rev G (Table 11/12) ·
-        //   Y4BM Rev D · Y52N Rev G (Table 12~14) 가 x8 컬럼을 준다. 참인 것은
-        //   "이 preset(Y52Q 8 Gb)에는 없다" 뿐이었고, 그 전칭 단언이 **가진 데이터를
-        //   못 쓰게 막았다.** 실측은 access 도 x1 이 아니라고 말한다.
+        // ⚠ 경고문에 "x8 IDD 표는 공개되지 않았다" 같은 **전칭 단언을 쓰지 않는다.**
+        //   Y5BP Rev G (Table 11/12) · Y4BM Rev D · Y52N Rev G (Table 12~14) 가 x8 컬럼을
+        //   준다. 참인 것은 "이 preset 에는 없다" 뿐이고, 전칭으로 적으면 가진 데이터를
+        //   못 쓰게 막는다.
         m_logger->warn(
             "{}: dies_per_rank = {} with die_arrangement = byte_slice. Background and refresh "
             "energy scale x{}, but access energy (IDD0/IDD4R/IDD4W) is currently NOT scaled - "
@@ -1939,16 +1926,16 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /**********************************************************************
-       * [P1-05] WCK:CK 비율
+       * WCK:CK 비율
        *   LPDDR5/5X 는 커맨드 클럭(CK)과 데이터 클럭(WCK)이 분리되어 있고
        *   비율은 4:1 또는 2:1 이다 (MR18 OP[7], 1비트이므로 다른 값은 구조적으로 불가).
        *   이 비율이 tCK 와 nBL_min 을 동시에 결정한다.
        *
-       * [P1-15/F1] rate 와 동일하게 **preset 사용 시 오버라이드를 금지**한다.
-       *   금지 이전에는 `-p timing.wck_ck_ratio=2` 로 4:1 preset 의 tCK 만 절반이 되어
-       *   코어 배열이 2배 빨라지는 물리적 불가능 상태에 도달할 수 있었다.
-       *   (ns 기준 스펙으로 바꾼 지금은 코어 타이밍이 따라오지만, 아래 legality
-       *    검사를 우회하는 경로가 되므로 여전히 막는다.)
+       * rate 와 동일하게 **preset 사용 시 오버라이드를 금지**한다.
+       *   금지하지 않으면 `-p timing.wck_ck_ratio=2` 로 4:1 preset 의 tCK 만 절반이 되어
+       *   코어 배열이 2 배 빨라지는 물리적 불가능 상태에 도달한다.
+       *   (ns 기준 스펙에서는 코어 타이밍이 따라오지만, 아래 legality 검사를 우회하는
+       *    경로가 되므로 여전히 막는다.)
        *********************************************************************/
       if (auto r = param_group("timing").param<int>("wck_ck_ratio").optional()) {
         if (preset_provided) {
@@ -1968,7 +1955,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /**********************************************************************
-       * [P1-15] (rate, ratio, bank mode) 조합 legality — [DS] T11 / T195
+       * (rate, ratio, bank mode) 조합 legality — [DS] T11 / T195
        *
        *   | DVFSC | ratio | banks |  max rate |
        *   |-------|-------|-------|-----------|
@@ -2053,15 +2040,15 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /**********************************************************************
-       * [P1-06/D1] tCK 는 CK 주기다.
+       * tCK 는 CK 주기다.
        *   기존 코드: tCK_ps = 1E6/(rate/2)  -> 이것은 tWCK 이며 tCK 가 아니다.
        *   그 결과 DRAM 클럭 도메인 전체(커맨드 발행률 포함)가 ratio 배 빨라져
        *   물리적으로 불가능한 대역폭이 나왔다 (측정값: 피크의 151.5 %).
-       *   증거: validation/baseline_evidence/FINDINGS.md (D1/D2)
+       *   증거: validation/baseline_evidence/FINDINGS.md
        *********************************************************************/
       //   tCK 는 rate 에서 직접 계산한다. tWCK 를 먼저 정수로 절삭한 뒤 곱하면
       //   오차가 누적된다 (6400/4:1 -> 312 x 4 = 1248 ps, 정확값은 1250 ps).
-      // [P1-15/F11] 절삭 대신 반올림. 절삭은 항상 클럭을 빠르게 만들어 편향이 한쪽으로만
+      // 절삭 대신 반올림. 절삭은 항상 클럭을 빠르게 만들어 편향이 한쪽으로만
       //   쌓인다 (8533/2:1 에서 +0.164 %). 반올림하면 부호가 섞여 보수적으로 된다.
       const int tWCK_ps = (int)std::lround(2E6 / (double)rate);              // 보고/디버깅용
       const int tCK_ps  = (int)std::lround(2E6 * wck_ck_ratio / (double)rate);
@@ -2069,7 +2056,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_timing_vals("tCK_ps")  = tCK_ps;
 
       /**********************************************************************
-       * [P1-07/D2 + P1-15/F-nBLmax] 데이터 버스 / array 사이클을 분리한다.
+       * 데이터 버스 / array 사이클을 분리한다.
        *
        *   [DS] T339 (BG mode, CKR 4:1, WCK > 1600 MHz, BL16):
        *     BL/n      (다른 BG 간 tCCD min) = 2 tCK
@@ -2100,7 +2087,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_timing_vals("nBL_max") = 2 * m_timing_vals("nBL_min");
 
       /**********************************************************************
-       * [P1-14 / 원래 P3-06] nCCD_S / nCCD_L 분리
+       * nCCD_S / nCCD_L 분리
        *   upstream 은 nCCD 단일값(4)을 rank 레벨과 bankgroup 레벨에 함께 걸었다.
        *   4:1 에서 nBL_min=2 이므로 rank 레벨 4 는 데이터버스를 절반만 쓰게 만든다.
        *
@@ -2136,7 +2123,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /**********************************************************************
-       * [P1-15] 코어 AC 타이밍을 ns 스펙에서 파생한다 (F1 근본 수리)
+       * 코어 AC 타이밍을 ns 스펙에서 파생한다 (F1 근본 수리)
        *   각 항목은 max(ns, nCK floor). ns 를 tCK 로 양자화하므로 tCK 가 바뀌면
        *   사이클 수가 자동으로 따라간다 — preset 이 tCK 와 desync 될 수 없다.
        *********************************************************************/
@@ -2147,32 +2134,32 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /**********************************************************************
-       * [CODE-05] nRBTP 를 **파생**한다. 이전에는 CSV 에 5.00 ns 상수로 박혀 있었는데
-       *   그 값은 `7.5 - 2 x 1.25` 로 **tCK=1250 ps 와 ratio=4 가 박제**된 것이었다.
+       * nRBTP 를 **파생**한다. CSV 에 5.00 ns 상수로 박으면 그 값은 `7.5 - 2 x 1.25` 로
+       *   **tCK=1250 ps 와 ratio=4 가 박제**된 것이다.
        *   실측 합성 RD->PRE: 9600@4:1 6.664 ns (-11.1%), 3200@2:1 10.000 ns (+33%),
        *   3000@2:1 10.664 ns (+42%) — 전부 JEDEC 7.5 ns 에서 벗어난다.
        *
        *   JEDEC 표 역공학 (5/5 정확 일치):  nRBTP = RU(7.5ns / tCK) - BL/n_min
        *     5500->4 · 6000->4 · 6400->4 · 7500->6 · 8533->6
        *   그리고 T225 의 2:1 두 행 모두 nRBTP=2 = ceil(7.5/1.25) - 4 로 동일 공식 성립.
-       *   즉 빼는 "2" 는 상수가 아니라 **4:1 에서의 nBL_min** 이었다.
+       *   즉 빼는 "2" 는 상수가 아니라 **4:1 에서의 nBL_min** 이다.
        *********************************************************************/
       m_timing_vals("nRBTP") = std::max<int>(
           (int)JEDEC_rounding(m_rd2pre_ns, tCK_ps) - m_timing_vals("nBL_min"), 2);
 
       /**********************************************************************
-       * [A-10 / WEB-09] nCSPD 를 **파생**한다 — 스펙이 가산형이다.
+       * nCSPD 를 **파생**한다 — 스펙이 가산형이다.
        *   Table 245(LPDDR5X) / Table 216(LPDDR5): tCSPD Min = **10.0 ns + 1 tCK**.
        *   ⚠ **LPDDR5X 판만 확인했다** — LPDDR5 판(T216)과의 동일성은 미확인이다
-       *     (감사 AUD-TM-05). `max(ns, nCK_floor)` 스키마로는 표현할 수 없으므로
+       *. `max(ns, nCK_floor)` 스키마로는 표현할 수 없으므로
        *   CSV 에는 base 10.0 ns 만 두고 여기서 `+1 CK` 를 더한다.
        *     8533 4:1 (tCK 937.5 ps) -> RU(10.0/0.9375)=11, +1 = **12 CK = 11.25 ns**
        *     6400 4:1 (tCK 1250 ps)  -> RU(10.0/1.25)=8,   +1 =  **9 CK = 11.25 ns**
-       *   ⚠ 상수 10.94 ns 를 CSV 에 박는 것은 nRBTP 가 겪은 것과 **같은 종류의
-       *     speed-lock 오류**다 (tCK 를 값 안에 박제한다).
-       *   ⚠ 이전 이름은 `nCKE` 였고 값은 7 ns `[EST]` 였다. **LPDDR5 에는 CKE 핀이
-       *     없다** (스펙 전문 0 건) — CS 가 PDE/PDX 를 겸한다. 7 ns 는 실제값의 64 %
-       *     였고, 그만큼 PDE 직후 PDX 를 과대허용했다.
+       *   ⚠ 계산된 상수(예: 10.94 ns)를 CSV 에 박으면 **tCK 를 값 안에 박제**하게 되어
+       *     다른 speed bin 에서 틀린다.
+       *   ⚠ 이 파라미터를 `nCKE` = 7 ns `[EST]` 로 두지 말 것. **LPDDR5 에는 CKE 핀이
+       *     없고**(스펙 전문 0 건) CS 가 PDE/PDX 를 겸한다. 7 ns 는 실제값의 64 % 이므로
+       *     그만큼 PDE 직후 PDX 를 과대허용한다.
        *********************************************************************/
       m_timing_vals("nCSPD") =
           (int)JEDEC_rounding(m_cspd_ns, tCK_ps) + 1;
@@ -2180,13 +2167,13 @@ class LPDDR5X : public IDRAM, public Implementation {
 
 
       /**********************************************************************
-       * [P1-15] RL / WL 은 ns 파생이 아니라 speed bin 표에서 직접 온다 [DS] T225/T229
+       * RL / WL 은 ns 파생이 아니라 speed bin 표에서 직접 온다 [DS] T225/T229
        *   bin 규약이 `lo < rate <= hi` 임을 지키는 것이 중요하다. 상속 preset 은
        *   6400 을 `6400 < r <= 7500` 행으로 잘못 읽어 nCL 20 / nCWL 11 을 썼다
        *   (정답 17 / 9). 읽기 지연이 30 ns 대신 26.25 ns 다.
        *********************************************************************/
-      // [SBIN-01] **(ratio, rate)** 로 조회한다. 이전에는 CK 주파수 단독으로 찾아
-      //   3200@2:1 이 4:1 행(RL 17/WL 9)을 먹었다 — 정답은 18/10 이다.
+      // **(ratio, rate)** 로 조회한다. CK 주파수 단독으로 찾으면
+      //   3200@2:1 이 4:1 행(RL 17/WL 9)을 먹는다 — 정답은 18/10 이다.
       //   JESD209-5C T225/T229 는 WCK:CK 비율별로 별도 표를 갖는다.
       const SpeedBin* bin = nullptr;
       for (const auto& b : speed_bins) {
@@ -2211,8 +2198,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /**********************************************************************
-       * [P1-15/F12] rate 검증. 이전에는 dq_id / rate_id 를 계산해 놓고 쓰지 않아
-       *   미지원 데이터율이 조용히 통과했다.
+       * rate 검증. dq_id / rate_id 를 계산해 놓고 쓰지 않으면
+       *   미지원 데이터율이 조용히 통과한다.
        *********************************************************************/
       if (m_organization.dq != 16) {
         throw ConfigurationError(
@@ -2224,10 +2211,10 @@ class LPDDR5X : public IDRAM, public Implementation {
       /**********************************************************************
        * Refresh — [DS] JESD209-5C Table 240 (단위 ns, BG/16B mode)
        *
-       * [P1-15/C-4] 교차 검증 결과 **32 Gb 는 JEDEC 표에 실재한다** (380/190).
+       * 교차 검증 결과 **32 Gb 는 JEDEC 표에 실재한다** (380/190).
        *   P1 의 [EST] 외삽값 390/200 은 폐기하고 [DS] 값으로 교체했다.
        *   12 Gb / 24 Gb 도 표에 있으므로 함께 등록한다 (P2 의 밀도 sweep 대비).
-       * [P1-15] tPBR2ACT 는 전 밀도 7.5 ns (이전 8 ns 는 +1 cycle 보수적 반올림).
+       * tPBR2ACT 는 전 밀도 7.5 ns (이전 8 ns 는 +1 cycle 보수적 반올림).
        *   8B mode 에서는 10 ns — P2 에서 mode 분기.
        *********************************************************************/
       constexpr float tPBR2ACT_ns = 7.5f;   // [DS] T240 (BG/16B). 8B mode 는 10 ns
@@ -2235,14 +2222,14 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [DS] T240: tREFW = 32 ms @1x, R = 8192 REFab/tREFW -> tREFI = 32ms/8192
       constexpr float tREFI_ns   = 3906.25f;
       constexpr float tREFIpb_ns = 3906.25f / 8.0f;   // [DS] 488 ns
-      // [P7-04] 되먹임이 배수를 바꿀 때 재계산할 **1x 기준값**을 보관한다.
+      // 되먹임이 배수를 바꿀 때 재계산할 **1x 기준값**을 보관한다.
       //   배수가 적용된 값에서 다시 나누면 배수가 누적돼 조용히 발산한다.
       m_tREFI_ns_base   = tREFI_ns;
       m_tREFIpb_ns_base = tREFIpb_ns;
 
       auto ref_it = refresh_by_density.find(m_organization.density);
       if (ref_it == refresh_by_density.end()) {
-        // -1 반환 금지: 이전 구현은 배열 음수 인덱싱으로 조용히 UB 가 되었다 (D4).
+        // -1 반환 금지: 이전 구현은 배열 음수 인덱싱으로 조용히 UB 가 되었다.
         std::string supported;
         for (const auto& [d, _] : refresh_by_density) {
           supported += (supported.empty() ? "" : "/") + std::to_string(d);
@@ -2260,20 +2247,20 @@ class LPDDR5X : public IDRAM, public Implementation {
       /*** [P7] **MR4 refresh-rate multiplier** — 온도 -> refresh 경로 ***********
        * ⚠ 이것이 **온도가 모델에 영향을 주는 유일한 실효 경로**다.
        *   `temperature_C` 는 IDD6/IDD2P/IDD3P 만 건드리는데 그 항들은 에너지 경로에
-       *   도달하지 않는다 (self-refresh 잔류시간이 구조적으로 0 — 교차검증 MODEL-01).
-       *   실측으로 T = 25/45/85 °C 에서 `total_energy_rank0` 가 **완전히 동일**했다.
-       *   -> 온도 폐루프(P7-04)를 세우려면 refresh **주기**가 움직여야 한다.
+       *   도달하지 않는다 (self-refresh 잔류시간이 구조적으로 0 이다).
+       *   실측: T = 25/45/85 °C 에서 `total_energy_rank0` 가 **완전히 동일**하다.
+       *   -> 온도 폐루프를 세우려면 refresh **주기**가 움직여야 한다.
        *
-       * ⚠ **"85 °C 초과 시 2배" 는 스펙 조항이 아니다** (ERRATA E-7). [REF] 원문이
+       * ⚠ **"85 °C 초과 시 2배" 는 스펙 조항이 아니다**. [REF] 원문이
        *   그렇게 적었지만 명시적 조항을 찾지 못했고, 실제 기전은
        *   **MR4 OP[4:0] Refresh Multiplier (RM)** 이다. 그래서 임계값을 코드에 박지 않고
        *   **배수를 파라미터로** 받는다. 온도->배수 매핑은 상위(P7 열 루프)가 정한다 —
        *   장치는 배수를 받을 뿐이다.
        *
        * refresh 주기가 배수만큼 짧아진다: tREFI_eff = tREFI / multiplier.
-       * 배수 1.0 이면 종전과 동일하므로 기존 골든이 바뀌지 않는다.
+       * 배수 1.0 이면 스케일이 없다.
        *
-       * ⚠⚠ **[2026-08-23 / WEB-21] 규약이 스펙과 반대다 — 반드시 읽을 것.**
+       * ⚠⚠ **규약이 스펙과 반대다 — 반드시 읽을 것.**
        *   이 파라미터는 **rate 배수**다 (`tREFI / mult`): `2.0` 이면 refresh 가 **2배**.
        *   그런데 MR4 의 `RM` 필드는 **interval 배수**다. Table 70 NOTE 1 축자:
        *     "The refresh rate for each MR4-OP[4:0] setting applies to tREFI, tREFIpb, and
@@ -2281,14 +2268,12 @@ class LPDDR5X : public IDRAM, public Implementation {
        *      at lower temperatures**, or a **shorter (0.7x, 0.125x) refresh interval at
        *      higher temperatures**."
        *   즉 MR4 `8x` = 간격 8배 = refresh **1/8** (저온), `0.125x` = refresh **8배** (고온).
-       *   **두 "2x" 는 정반대다.** 한때 이 주석이 우리 파라미터의 값 범위를
-       *   "(8x ... 0.125x)" 라고 적었는데, 그것은 MR4 규약의 범위이므로 읽는 사람이
-       *   부호를 거꾸로 잡게 만든다 (`refresh_rate_multiplier=0.5` 를 "고온" 이라고
-       *   오해 -> 실제로는 refresh 를 절반으로 줄인다).
+       *   **두 "2x" 는 정반대다.** 이 파라미터의 값 범위를 MR4 규약("8x ... 0.125x")으로
+       *   적으면 읽는 사람이 부호를 거꾸로 잡는다 — `refresh_rate_multiplier=0.5` 는
+       *   고온이 아니라 refresh 를 절반으로 **줄이는** 설정이다.
        *
-       *   대응표 (MR4 `RM` -> 이 파라미터 = `1/RM`). ⚠ [감사 AUD-CODE-10] **13 코드 전수**다 —
-       *   한때 8 개만 적었고 `|` 로 이은 형태여서 전수로 읽혔다. 저온 계단 5 개가 빠져
-       *   있었으므로 P7 열 루프가 이 표로 온도->배수 매핑을 만들면 저온 해상도를 잃는다:
+       *   대응표 (MR4 `RM` -> 이 파라미터 = `1/RM`). ⚠ **13 코드 전수**다 — 일부만 적고
+       *   `|` 로 이으면 전수로 읽히므로, 빠진 계단만큼 온도->배수 매핑의 해상도를 잃는다:
        *     8x -> 0.125 | **6x -> 0.1667** | 4x -> 0.25 | **3.3x -> 0.303**
        *     **2.5x -> 0.4** | 2.0x -> 0.5 | **1.7x -> 0.588** | **1.3x -> 0.769**
        *     **1x -> 1.0 (= 85 C)** | **0.7x -> 1.429 (85 C 직상 첫 계단)**
@@ -2296,11 +2281,11 @@ class LPDDR5X : public IDRAM, public Implementation {
        *   (0.25x / 0.125x 는 de-rating 유무로 코드가 둘씩이므로 OP 코드는 15 개, 배수는 13 개)
        *   골든 `lp5x_mr4_2x` (이 파라미터 2.0) 는 스펙 용어로 **MR4 0.5x** 다.
        *
-       *   ⚠ tREFW 도 스펙상 스케일 대상이지만 **미모델이 아니다** (감사 AUD-TM-06):
+       *   ⚠ tREFW 도 스펙상 스케일 대상이지만 **미모델이 아니다**:
        *     이 모델에 tREFW 를 직접 소비하는 경로가 없다 — tREFW 는 `tREFI = tREFW / R`
        *     의 정의로만 존재하고 `R = 8192` 가 고정이므로 tREFI 스케일이 곧 tREFW
-       *     스케일과 **수학적으로 동일**하다. 한때 이 줄이 그것을 미모델로 등재했고,
-       *     그러면 아래의 **진짜** 미모델이 같은 무게로 희석된다.
+       *     스케일과 **수학적으로 동일**하다. 이것을 미모델로 등재하면 아래의 **진짜**
+       *     미모델이 같은 무게로 희석된다.
        *   ⚠ **진짜 미모델**: `01101B`(0.25x) / `01111B`(0.125x) 에서는 **AC derating 이 동반**된다
        *     (tRCD/tRAS/tRPab/tRPpb +1.875 ns, tRC +3.75 ns; Table 406). core timing 을
        *     밀지 않으므로 그 두 코드는 낙관적이다.
@@ -2347,8 +2332,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /**********************************************************************
-       * [P1-15/F4] 파생 파라미터 오버라이드 거부 — **ns 표기(tXXX)도 함께 막는다.**
-       *   이전에는 `nXXX` 만 검사해서 `-p timing.tRC=200.0` 이 조용히 무시되었다.
+       * 파생 파라미터 오버라이드 거부 — **ns 표기(tXXX)도 함께 막는다.**
+       *   `nXXX` 만 검사하면 `-p timing.tRC=200.0` 이 조용히 무시된다.
        *   프레임워크가 비파생 파라미터에는 tXXX 를 정상 처리하므로, 사용자는
        *   당연히 tRC 도 먹힐 것으로 기대한다 — 무시는 함정이다.
        *********************************************************************/
@@ -2368,11 +2353,11 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /**********************************************************************
-       * [P1-11 + P1-15/C-7] nRC 파생 계산
+       * nRC 파생 계산
        *   [DS] T381 원문: "tRC = tRAS + tRPab with all-bank precharge
        *                    / tRAS + tRPpb with per-bank precharge"
-       *   → per-bank 경로는 nRC, all-bank 경로는 nRCab 를 쓴다. 이전에는 all-bank
-       *     경로에도 nRC(per-bank) 를 써서 nRPab − nRPpb 만큼 낙관적이었다.
+       *   → per-bank 경로는 nRC, all-bank 경로는 nRCab 를 쓴다. all-bank 경로에
+       *     nRC(per-bank) 를 쓰면 nRPab − nRPpb 만큼 낙관적이 된다.
        *   오버라이드된 nRAS/nRPpb/nRPab 를 따라가도록 오버라이드 처리 뒤에 계산한다.
        *********************************************************************/
       m_timing_vals("nRC")   = m_timing_vals("nRAS") + m_timing_vals("nRPpb");
@@ -2404,12 +2389,12 @@ class LPDDR5X : public IDRAM, public Implementation {
       check_invariants();
 
       /**********************************************************************
-       * [P4-00/HARN-02] 파생 타이밍을 **stat 으로 노출한다.**
+       * 파생 타이밍을 **stat 으로 노출한다.**
        *
        * 왜: 외부 검증 하네스가 시뮬레이터가 실제로 쓰는 값을 읽을 방법이 없어,
        *   Tier-1 불변식 중 I4/I5/I3b 가 자기 자신의 딕셔너리로 기대값을 만들어
-       *   자기와 비교하는 **항진명제**가 되어 있었다. 실측: nRCD 를 18 ns -> 2 ns 로
-       *   망가뜨리고 .inc 재생성 + 풀 빌드해도 9/9 통과.
+       *   자기와 비교하는 **항진명제**가 된다. 그 상태에서는 nRCD 를 18 ns -> 2 ns 로
+       *   망가뜨리고 .inc 재생성 + 풀 빌드해도 9/9 통과한다.
        * 이제 하네스가 `timing_nRCD` 등을 읽어 ns 하한과 대조할 수 있다.
        *
        * ⚠ m_timing_vals 는 이 시점 이후 크기가 바뀌면 안 된다
@@ -2428,7 +2413,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_est_speed_bin_i = m_est_speed_bin ? 1 : 0;
 
       // Populate the timing constraints
-      // [CODE-04 재발 방지] V() 를 계측해 어떤 타이밍이 실제로 제약에 쓰였는지 기록한다.
+      // V() 를 계측해 어떤 타이밍이 실제로 제약에 쓰였는지 기록한다.
       //   값 비교로는 별칭을 구분할 수 없다 (6400/8Gb 에서 nRFMab == nRFCab == 168).
       std::set<std::string> used;
       #define V(timing) (used.insert(timing), m_timing_vals(timing))
@@ -2452,11 +2437,11 @@ class LPDDR5X : public IDRAM, public Implementation {
           ///   실제 LPDDR5 는 rank1 의 WCK2CK sync 를 rank0 버스트 완료 후에야 시작할 수
           ///   있어 (tWCKPST + tWCKPRE) 훨씬 큰 갭이 생긴다 [DS] §7.2.1.6.
           ///   WS_FAST + WCK Always On 가정이 아니면 낙관적 — P6 에서 다룰 것.
-          /// [CODE-03] **방향이 뒤바뀌어 있었다** (upstream DDR3/DDR4/DDR5/LPDDR5 공통 상속 결함).
+          /// ⚠ **두 방향을 바꿔 쓰기 쉽다** (upstream DDR3/DDR4/DDR5/LPDDR5 공통 결함).
           ///   RD@t 는 DQ 를 [t+RL, t+RL+BL/n) 에, WR@t' 는 [t'+WL, t'+WL+BL/n) 에 점유한다.
           ///   -> RD 뒤 WR 은 읽기 데이터가 비워질 때까지 기다려야 하므로 RL 항이 붙고,
-          ///      WR 뒤 RD 는 통상 음수(=버스 점유 하한으로 클램프)다. 이전 코드는 반대였다.
-          ///   실측: write 30% 워크로드 18,761 전송 중 **DQ 겹침 660건(3.5%)**, 수정 후 0건.
+          ///      WR 뒤 RD 는 통상 음수(=버스 점유 하한으로 클램프)다.
+          ///   뒤집으면 write 30 % 워크로드 18,761 전송 중 **DQ 겹침 660 건(3.5 %)** 이 난다.
           ///   ⚠ WR->WR sibling 은 **추가하지 않는다** — cross-rank write 는 드라이버가
           ///     계속 컨트롤러이므로 tRTRS 의 물리적 근거가 없고, channel 레벨 nBL_min 이
           ///     이미 버스 점유를 강제한다.
@@ -2469,7 +2454,7 @@ class LPDDR5X : public IDRAM, public Implementation {
           {.level = "rank", .preceding = {"RD16"}, .following = {"PREA"}, .latency = V("nBL_min") + V("nRBTP")},
           ///   WR -> PRE = WL + BL/n_min + 1 + RU(tWR/tCK)  [DS] T340  (`+1` 누락 수정)
           {.level = "rank", .preceding = {"WR16"}, .following = {"PREA"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR")},
-          /// PRE <-> PRE : tPPD [DS] T381 (이전에는 nPPD 가 선언만 되고 미사용이었다)
+          /// PRE <-> PRE : tPPD [DS] T381 (이 줄이 없으면 nPPD 는 선언만 되고 미사용이다)
           {.level = "rank", .preceding = {"PRE", "PREA"}, .following = {"PRE", "PREA"}, .latency = V("nPPD")},
           /// RAS <-> RAS
           {.level = "rank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRRD")},
@@ -2490,24 +2475,22 @@ class LPDDR5X : public IDRAM, public Implementation {
           //   이중 계상된다.
           {.level = "rank", .preceding = {"REFab"},
            .following = {"REFab", "ACT-1", "REFpb", "PRE", "PREA"}, .latency = V("nRFCab")},
-          /// per-bank refresh — [P1-15/F6] 방향 수정: tpbR2act 는 **REFpb -> ACT** 다.
-          ///   이전 코드는 {preceding: ACT-1, following: REFpb} 로 반대였다
-          ///   (upstream issue #28 과 동일 결함).
+          /// per-bank refresh — tpbR2act 의 방향은 **REFpb -> ACT** 다.
+          ///   {preceding: ACT-1, following: REFpb} 는 반대이며 upstream issue #28 과
+          ///   같은 결함이다.
           {.level = "rank", .preceding = {"REFpb"}, .following = {"ACT-1"}, .latency = V("nPBR2ACT")},
-          /// ⚠ [B-1 교차검증 T-3] following 에 **RFMpb 도** 넣는다. 아래 1870행의
+          /// ⚠ following 에 **RFMpb 도** 넣는다. 아래 1870행의
           ///   `{RFMpb -> REFpb, RFMpb}` 와 대칭이어야 하는데 이쪽만 REFpb 만 걸어서
           ///   **REFpb 다음 사이클에 RFMpb 가 나갔다** (892 회 중 24 회 위반, 최소 간격 1 CK).
           {.level = "rank", .preceding = {"REFpb"}, .following = {"REFpb", "RFMpb"}, .latency = V("nPBR2PBR")},
-          /// ⚠ [B-1 교차검증 T-2] **per-bank -> all-bank 방향 제약이 통째로 없었다.**
-          ///   역방향(`REFab -> REFpb/RFMpb`)은 위 nRFCab 행에 처음부터 있는데 이쪽만
-          ///   빠져서, **per-bank refresh 창 안에서 all-bank RFM 이 시작**됐다.
-          ///   실측: RFMab 222 회 중 50 회가 tRFCpb(128 CK) 안에, 최소 간격 80 CK.
-          ///   (P1_crosscheck.md:393 이 이미 "REFpb -> REFab = tRFCpb" 를 누락으로
-          ///    적어 두었는데 P5-04 도 B-1 도 그 줄을 읽지 않았다.)
+          /// ⚠ **per-bank -> all-bank 방향도 걸어야 한다.** 역방향(`REFab -> REFpb/RFMpb`)만
+          ///   있으면 **per-bank refresh 창 안에서 all-bank RFM 이 시작**된다
+          ///   (실측: RFMab 222 회 중 50 회가 tRFCpb(128 CK) 안, 최소 간격 80 CK).
+
           {.level = "rank", .preceding = {"REFpb"}, .following = {"REFab", "RFMab"}, .latency = V("nRFCpb")},
           {.level = "rank", .preceding = {"RFMpb"}, .following = {"REFab", "RFMab"}, .latency = V("nRFMpb")},
 
-          /*** [P7-09] power-down / self-refresh ***************************
+          /*** power-down / self-refresh ***************************
            * ⚠ **모든 커맨드가 PDX / SRX 뒤에서 대기해야 한다.** 하나라도 빠지면
            *   그 커맨드는 복귀 지연 없이 발행되어 **PD 를 공짜로** 만든다 — 그러면
            *   power-down 이 성능에 손실 없이 전력만 줄이는 것으로 보인다.
@@ -2526,9 +2509,9 @@ class LPDDR5X : public IDRAM, public Implementation {
            .latency = V("nXSR")},
           // power-down entry 최소 CS-low 지속 (**tCSPD**). 없으면 PDE 직후 PDX 가
           //   가능해져 PD 민첩성을 과대평가한다.
-          //   ⚠ [A-10] 한때 이 자리에 `nCKE` 7 ns `[EST]` 가 있었다. **LPDDR5 에는
-          //     CKE 가 없다** — CS 가 PDE/PDX 를 겸한다. 실제 파라미터는 Table 245 의
-          //     `tCSPD = 10.0 ns + 1 tCK` 이고 `[DS]` 다. 7 ns 는 실제값의 64 % 였다.
+          //   ⚠ **`nCKE` 를 쓰지 말 것. LPDDR5 에는 CKE 가 없다** — CS 가 PDE/PDX 를
+          //     겸한다. 해당 파라미터는 Table 245 의 `tCSPD = 10.0 ns + 1 tCK` `[DS]` 이고,
+          //     흔히 대입되는 7 ns `[EST]` 는 그 값의 64 % 에 불과하다.
           {.level = "rank", .preceding = {"PDE"}, .following = {"PDX"}, .latency = V("nCSPD")},
           // self-refresh 최소 잔류. tSR = max(15ns, 2nCK) [DS]
           {.level = "rank", .preceding = {"SRE"}, .following = {"SRX"}, .latency = V("nSR")},
@@ -2536,12 +2519,12 @@ class LPDDR5X : public IDRAM, public Implementation {
           //   끝나기 전에 CKE 를 내려 refresh 를 잘라먹는다.
           {.level = "rank", .preceding = {"REFab", "RFMab"}, .following = {"PDE", "SRE"},
            .latency = V("nRFCab")},
-          /// ⚠ [P5-04] **precharge -> REFpb 제약이 하나도 없었다.** preq 가 PRE/PREA 를
-          ///   발행시킨 **바로 다음 사이클**에 REFpb 가 나갈 수 있었다 — tRP 가
-          ///   per-bank refresh 앞에서 전혀 강제되지 않았다.
+          /// ⚠ **precharge -> REFpb 제약이 반드시 있어야 한다.** 없으면 preq 가 PRE/PREA 를
+          ///   발행시킨 **바로 다음 사이클**에 REFpb 가 나가고, tRP 가 per-bank refresh
+          ///   앞에서 전혀 강제되지 않는다.
           ///
-          /// ⚠⚠ [B-1 정정] P5-04 는 그 세 줄을 **REFab 행에서 그대로 옮겨** 왔고,
-          ///   그것이 두 번째 오류였다. all-bank 와 per-bank 는 전제가 다르다:
+          /// ⚠⚠ **REFab 행을 그대로 옮겨 오면 안 된다** — all-bank 와 per-bank 는
+          ///   전제가 다르다:
           ///
           ///     REFab : 랭크의 **모든** bank 가 precharge 돼 있어야 한다
           ///             -> "랭크의 마지막 ACT 로부터 tRC" 가 **맞다**
@@ -2563,9 +2546,9 @@ class LPDDR5X : public IDRAM, public Implementation {
           {.level = "bank", .preceding = {"PRE"},   .following = {"REFpb", "RFMpb"}, .latency = V("nRPpb")},
           {.level = "rank", .preceding = {"PREA"},  .following = {"REFpb", "RFMpb"}, .latency = V("nRPab")},
 
-          /*** RFM — [CODE-04] 이전에는 nRFMab/nRFMpb 를 계산만 하고 **어떤 제약에도
-           *   쓰지 않아 RFM 커맨드의 비용이 0 이었다.** 실측: RFMab -> ACT-1 간격이
-           *   16 cycle (tRFMab = 210 ns = 168 CK 여야 함). 대조로 REFab 는 168 정확.
+          /*** RFM — nRFMab/nRFMpb 를 계산만 하고 **어떤 제약에도 쓰지 않으면
+           *   RFM 커맨드의 비용이 0 이 된다.** 그 상태에서는 RFMab -> ACT-1 간격이
+           *   16 cycle 이다 (tRFMab = 210 ns = 168 CK 여야 한다. REFab 는 168 정확).
            *   RFM 은 refresh 와 같은 계열의 유지보수 커맨드이므로 REF 와 동형으로 건다.
            *   [DS] T240: tRFMpb > tRFCpb (170 vs 120) — RFM 을 REFpb 비용으로 모델링하면
            *   약 40 % 과소계상한다.
@@ -2573,11 +2556,10 @@ class LPDDR5X : public IDRAM, public Implementation {
            *   ⚠ bank 레벨 following 은 **그 커맨드의 scope 가 bank 이상일 때만** 조회된다
            *     (node.h::check_ready 가 scope 에서 재귀를 멈춘다).
            *       REFab / RFMab : scope = rank  -> bank 레벨에 넣으면 **死코드**
-           *       REFpb / RFMpb : scope = bank  -> bank 레벨이 **유효하다** (B-1 에서 내렸다)
-           *     ⚠⚠ 이 주석은 한때 "REFpb/RFMpb 를 넣지 말 것" 이라고 단언했다. B-1 이
-           *       scope 를 내린 뒤에도 그 문장이 남아 있었고, 그대로 따르면 PRE -> REFpb 의
-           *       tRP 강제가 통째로 사라진다 (실측: lp5x_perbank -3.4%, 쌍 상대 거부
-           *       6,826/7,743 = 88% 가 그 제약에서 나온다). 교차검증 T-4/SCOPE-02.
+           *       REFpb / RFMpb : scope = bank  -> bank 레벨이 **유효하다**
+           *     ⚠⚠ **"REFpb/RFMpb 를 bank 레벨에 넣지 말 것" 은 틀린 규칙이다.** 그 둘의
+           *       scope 가 bank 이므로 bank 레벨 제약이 조회된다. 넣지 않으면
+           *       PRE -> REFpb 의 tRP 강제가 통째로 사라진다 (실측 lp5x_perbank -3.4 %).
            ***/
           {.level = "rank", .preceding = {"ACT-1"}, .following = {"RFMab"}, .latency = V("nRCab")},
           {.level = "rank", .preceding = {"PRE"},   .following = {"RFMab"}, .latency = V("nRPpb")},
@@ -2598,21 +2580,21 @@ class LPDDR5X : public IDRAM, public Implementation {
           {.level = "bankgroup", .preceding = {"WR16", "WR16A"}, .following = {"WR16", "WR16A"}, .latency = V("nCCD_L")},
           /// WR -> RD (같은 BG) : WL + **BL/n_max** + tWTR_L  [DS] T340
           ///   same-BG 는 array column cycle time 이 지배하므로 BL/n_max 를 쓴다.
-          ///   이전에는 단일 nBL16 뿐이어서 이 지점이 낙관적이었다.
+          ///   단일 nBL16 만 두면 이 지점이 낙관적이 된다.
           {.level = "bankgroup", .preceding = {"WR16", "WR16A"}, .following = {"RD16", "RD16A"}, .latency = V("nCWL") + V("nBL_max") + V("nWTRL")},
           /// RAS <-> RAS
           {.level = "bankgroup", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRRD")},
 
           /*** Bank ***/
           {.level = "bank", .preceding = {"ACT-1"}, .following = {"ACT-1"}, .latency = V("nRC")},
-          /// [CORE-03] 이전에는 ACT-1 -> {RD,WR} 에 nRCD(18ns)를 함께 걸어 nRCDW(8ns,
-          ///   ACT-2 기준)가 max 규칙상 **항상 사장**되었다. 실측: nRCDW 제약을 통째로
-          ///   삭제해도 5개 워크로드 사이클이 완전 동일.
-          ///   해석적으로도 nRCDW 가 지배하려면 ACT-1->ACT-2 간격 > nRCD - nRCDW (=8~12)
-          ///   여야 하는데 그 법적 상한이 nAAD=8 이라 **원리적으로 발동 불가**였다.
+          /// ⚠ **ACT-1 -> {RD,WR} 에 nRCD(18 ns)를 함께 걸지 말 것.** 그러면 nRCDW(8 ns,
+          ///   ACT-2 기준)가 max 규칙상 **항상 사장**되어, nRCDW 제약을 통째로 삭제해도
+          ///   5 개 워크로드의 사이클이 완전히 같다. 해석적으로도 nRCDW 가 지배하려면
+          ///   ACT-1->ACT-2 간격 > nRCD - nRCDW (=8~12) 여야 하는데 그 법적 상한이
+          ///   nAAD=8 이라 **원리적으로 발동 불가**다.
           ///   -> RD 경로는 ACT-1 기준 nRCD, WR 경로는 ACT-2 기준 nRCDW 로 분리한다.
           ///   ⚠ nRCDW 는 `[DS?]` 다 — T396 NOTE 1/2 원문을 외부 독립 검증하지 못했다.
-          ///     sweep 8~18 ns 로 두었고, 18 로 sweep 하면 이전(보수적) 해석이 복원된다.
+          ///     sweep 8~18 ns 이고, 18 로 두면 보수적 해석(둘을 함께 거는 것)과 같아진다.
           ///   TODO: MWR(masked write) 구현 시 nRCD 쪽(18ns)에 붙일 것 — [DS] T396 NOTE 2
           {.level = "bank", .preceding = {"ACT-1"}, .following = {"RD16", "RD16A"}, .latency = V("nRCD")},
           {.level = "bank", .preceding = {"ACT-2"}, .following = {"WR16", "WR16A"}, .latency = V("nRCDW")},
@@ -2622,26 +2604,24 @@ class LPDDR5X : public IDRAM, public Implementation {
           {.level = "bank", .preceding = {"WR16"},  .following = {"PRE"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR")},
           {.level = "bank", .preceding = {"RD16A"}, .following = {"ACT-1"}, .latency = V("nBL_min") + V("nRBTP") + V("nRPpb")},
           {.level = "bank", .preceding = {"WR16A"}, .following = {"ACT-1"}, .latency = V("nCWL") + V("nBL_min") + 1 + V("nWR") + V("nRPpb")},
-          /// [P1-15/F6] REFpb 가 대상 bank 를 실제로 블로킹하도록 nRFCpb 를 건다.
-          ///   이전에는 nRFCpb 가 어떤 제약에도 쓰이지 않아 REFpb 직후 ACT 가 가능했다.
+          /// REFpb 가 대상 bank 를 실제로 블로킹하도록 nRFCpb 를 건다.
+          ///   이 줄이 없으면 nRFCpb 가 어떤 제약에도 쓰이지 않아 REFpb 직후 ACT 가 가능하다.
           ///
           /// ⚠ **이 두 줄은 주소가 가리키는 bank 몫만 담당한다.** 쌍 상대에는
           ///   `apply_pair_timing` 이 같은 커맨드의 타이밍을 그 노드에 직접 적용하고,
           ///   `check_ready` 오버라이드가 상대의 준비 상태도 함께 본다. **둘을 같이 읽을 것.**
           ///
-          /// ⚠⚠ 이 자리에 있던 "쌍 의미가 타이밍에 없다 / 홀수 flat bank 8개는 refresh 로
-          ///   한 번도 블록되지 않는다 / per-bank 성능 수치를 인용하지 말 것" 블록은
-          ///   **B-1 에서 해소되어 삭제했다.** 그 주석을 남겨 둔 탓에 코드는 고쳐졌는데
-          ///   바로 위에서 "아직 안 고쳐졌다" 를 읽게 되는 상태가 됐고, 교차검증이
-          ///   그것을 지적했다 (T-5 / CD-8 / DOC-03). 남은 인용 제약은 쌍 의미가 아니라
-          ///     (a) `priority_blocks_channel` 이 P5-02 의 **부호를 바꾼다** (P5-12)
+          /// ⚠⚠ **per-bank 성능 수치를 인용할 때의 제약은 두 가지다** — 쌍 의미가
+          ///   타이밍에 반영되는가는 이제 제약이 아니다 (위의 `apply_pair_timing` +
+          ///   `check_ready` 가 쌍 상대를 함께 막는다):
+          ///     (a) `priority_blocks_channel` 이 지연 결론의 **부호를 바꾼다**
           ///     (b) REFpb 에너지 진폭 `IDD5pb_burst` 가 [EST] 다
-          ///   두 가지이며 `results/P5-02_perbank_vs_allbank.md` 가 그것을 명시한다.
+          ///   `results/P5-02_perbank_vs_allbank.md` 가 그 둘을 명시한다.
           {.level = "bank", .preceding = {"REFpb"}, .following = {"ACT-1", "RD16", "WR16"}, .latency = V("nRFCpb")},
           {.level = "bank", .preceding = {"RFMpb"}, .following = {"ACT-1", "RD16", "WR16"}, .latency = V("nRFMpb")},
-          /// ⚠ [B-1 교차검증 SCOPE-07 / T-8] **auto-precharge -> per-bank 유지보수** 제약.
-          ///   REFab 쪽에는 rank 레벨로 처음부터 있는데(`RD16A/WR16A -> REFab`) per-bank 만
-          ///   빠져 있었다. REFpb/RFMpb 는 scope 가 bank 이므로 bank 레벨에 건다.
+          /// ⚠ **auto-precharge -> per-bank 유지보수** 제약.
+          ///   REFab 쪽 대응은 rank 레벨(`RD16A/WR16A -> REFab`)에 있다.
+          ///   REFpb/RFMpb 는 scope 가 bank 이므로 bank 레벨에 건다.
           ///   ⚠ **오늘은 no-op 이다** — `m_request_translations` 에 auto-precharge 요청이
           ///     없고 어떤 preq 도 RD16A/WR16A 를 반환하지 않아 두 커맨드가 발행되지 않는다
           ///     (ClosedRowPolicy 도 close-row = 명시적 PRE 를 쓴다). 그래서 골든이 바뀌지
@@ -2657,24 +2637,23 @@ class LPDDR5X : public IDRAM, public Implementation {
 
       /*** ⚠⚠ **I7-PD 는 반드시 여기, `populate_timingcons` 뒤에서 부른다.**
        *
-       * 처음에 `check_invariants()`(위쪽, 타이밍 제약보다 **앞**) 안에서 불렀다.
-       * 그러면 `m_timing_cons` 가 아직 비어 있어 `m_timing_cons[rank][PDX]` 가
-       * **범위 밖 접근(UB)** 이다. 그런데 첫 시험에서 **통과했다** — 쓰레기 값을
-       * 읽어 `covered` 가 모든 커맨드를 담은 것처럼 보였기 때문이다. 목록에서
-       * PRE 를 일부러 빼자 **세그폴트**로 드러났다.
+       * `check_invariants()`(위쪽, 타이밍 제약보다 **앞**) 안에서 부르면 `m_timing_cons`
+       * 가 아직 비어 있어 `m_timing_cons[rank][PDX]` 가 **범위 밖 접근(UB)** 이 된다.
+       * 그런데 그 상태에서도 검사는 **통과한다** — 쓰레기 값을 읽어 `covered` 가 모든
+       * 커맨드를 담은 것처럼 보이기 때문이다. 목록에서 PRE 를 일부러 빼면 세그폴트가
+       * 나서야 드러난다.
        *
        * 즉 잘못 놓인 검사는 "통과하는 검사" 처럼 보인다. 그래서 아래에서
-       * **테이블이 비어 있으면 거부**한다 — 나중에 누가 순서를 되돌리면 조용히
+       * **테이블이 비어 있으면 거부**한다 — 나중에 누가 순서를 바꾸면 조용히
        * 무력화되는 대신 소리가 난다.
        ******************************************************************/
       check_invariant_pd_exit_completeness();
 
       /**********************************************************************
-       * [CODE-04 재발 방지] 선언되었으나 **어떤 timing constraint 에도 쓰이지 않는**
-       * 타이밍을 검출한다. nRFMab/nRFMpb 가 정확히 그 상태였다 — 계산만 하고
-       * 소비처가 0 이라 **RFM 커맨드의 비용이 0** 이었다 (실측 RFMab->ACT-1 간격
-       * 16 cycle, tRFMab=168 CK 여야 함). nPPD 도 P3 전까지 같았다.
-       * 이 검사만 있었으면 즉시 걸렸다.
+       * 선언되었으나 **어떤 timing constraint 에도 쓰이지 않는**
+       * 타이밍을 검출한다. 계산만 하고 소비처가 0 이면 그 커맨드의 **비용이 0** 이 되는데
+       * (RFMab->ACT-1 간격 16 cycle, tRFMab=168 CK 여야 함), 값이 존재한다는 사실 때문에
+       * 눈으로는 정상으로 보인다. 이 검사가 그 침묵을 깬다.
        *********************************************************************/
       {
         static const std::set<std::string> consumed_elsewhere = {
@@ -2684,16 +2663,14 @@ class LPDDR5X : public IDRAM, public Implementation {
           "nRCab",                   // all-bank 경로 합성식 안에서만 (V() 로 등장하므로 실제론 잡힘)
         };
         // ⚠ **여기는 "소비된다" 가 아니라 "아직 아무도 안 쓴다" 목록이다.**
-        //   한때 nXP/nSR/nXSR 이 위 화이트리스트에 "P4 전력 모델이 소비" 라는 사유로
-        //   들어 있었다. **거짓이었다** — power-down / self-refresh 전이가 구현되지
-        //   않아 소비처가 0 이다 (H4). 그 거짓 사유가 이 방어 검사를 면제받는 데
-        //   쓰였고, 즉 검사가 자기 목적을 배반한 상태였다 (3차 검증 F-05).
-        //   목록을 갈라 두면 "소비된다" 와 "미구현이라 안 쓴다" 가 섞이지 않는다.
-        // ⚠ [P7-09] **이 목록이 비었다.** nXP / nSR / nXSR 은 P7-09 가 착지해
+        //   ⚠ 화이트리스트에 **거짓 사유**를 적으면 이 방어 검사가 면제되고, 그러면
+        //   검사가 자기 목적을 배반한다. 목록을 갈라 두면 "소비된다" 와 "미구현이라
+        //   안 쓴다" 가 섞이지 않는다.
+        // ⚠ **이 목록이 비었다.** nXP / nSR / nXSR 은 power-down 정책이 들어와
         //   populate_timingcons 에 배선됐으므로 면제가 필요 없다. 목록을 지우지 않고
         //   비워 두는 이유는, 다음에 "미구현이라 안 쓴다" 항목이 생겼을 때 그것을
         //   `consumed_elsewhere`(= 소비된다)와 **섞지 않기** 위한 자리를 남기는 것이다.
-        //   그 둘을 섞은 것이 과거 F-05 의 결함이었다.
+        //   그 둘을 섞으면 "쓰이지 않는다" 는 사실이 면제 뒤로 숨는다.
         static const std::set<std::string> declared_but_unconsumed = {
         };
         std::vector<std::string> unused;
@@ -2719,9 +2696,9 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
 
     /**********************************************************************
-     * [P1-09] 폐합 항등식 검사 — 물리적으로 성립해야 하는 등식을 init 시점에 강제.
+     * 폐합 항등식 검사 — 물리적으로 성립해야 하는 등식을 init 시점에 강제.
      *
-     * D1/D2 가 오래 발견되지 않은 이유는 이런 검사가 없었기 때문이다.
+     * 이런 검사가 없으면 선언만 되고 쓰이지 않는 타이밍이 오래 남는다.
      * 위반 시 경고가 아니라 예외로 즉시 실패시킨다 (틀린 수치로 실험이 진행되면
      * 이후 전력/열 결과 전부가 무의미해지므로).
      *
@@ -2730,11 +2707,11 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   I3  타이밍 정합: nRC >= nRAS + nRPpb,  nRPab >= nRPpb,  nRFCab > nRFCpb
      *   I4  무공백 조건: nCCD <= nBL16
      *   I5  구조 제약  : channel_width == dq,  prefetch == native_BL
-     *   I6  scope 결합 : REFpb/RFMpb 는 bank scope 여야 한다 (B-1 SCOPE-03)
-     *   I7-PD PD/SR 복귀 지연 완전성 : 모든 커맨드가 PDX/SRX 뒤에서 대기해야 한다 (P7-09)
+     *   I6  scope 결합 : REFpb/RFMpb 는 bank scope 여야 한다
+     *   I7-PD PD/SR 복귀 지연 완전성 : 모든 커맨드가 PDX/SRX 뒤에서 대기해야 한다
      *********************************************************************/
     /*********************************************************************
-     * I7-PD  [P7-09] **PD / SR 복귀 지연의 완전성**
+     * I7-PD  **PD / SR 복귀 지연의 완전성**
      *
      * `PDX` / `SRX` 뒤에서 대기해야 하는 커맨드 목록에서 하나라도 빠지면, 그
      * 커맨드는 복귀 지연 없이 발행되어 **power-down 을 공짜로** 만든다. 그러면
@@ -2800,21 +2777,20 @@ class LPDDR5X : public IDRAM, public Implementation {
     }
 
     void check_invariants() {
-      /*** I6  scope 결합 — [B-1 교차검증 SCOPE-03] ***********************
+      /*** I6  scope 결합 — ***********************
        * REFpb/RFMpb 의 scope 가 **bank** 여야 populate_timingcons 의
        * `{bank, PRE -> REFpb/RFMpb, nRPpb}` 가 조회된다 (node.h::check_ready 는
-       * scope 에서 재귀를 멈춘다). rank 로 되돌리면 그 제약이 **조회되지 않는
+       * scope 에서 재귀를 멈춘다). rank 로 바꾸면 그 제약이 **조회되지 않는
        * 死코드**가 되어 tRP 강제가 조용히 사라진다.
-       * ⚠ 크기: scope 를 rank 로 되돌린 격리 빌드에서 lp5x_perbank 가 **-3.4%** 였다
-       *   (B-1 교차검증 T-4 의 격리 측정). "쌍 상대 거부 6,826/7,743 = 88%" 는
-       *   그 검증자가 `check_ready` 에 계수기를 넣은 **계측 빌드**의 값이고 인도된
-       *   트리에는 그 카운터가 없다 — 재현하려면 계측을 다시 넣어야 한다 (NUM-19).
-       * 그 결합을 지키는 방어가 하나도 없었으므로 여기서 묶는다.
+       * ⚠ 크기: scope 를 rank 로 바꾼 격리 빌드에서 lp5x_perbank 가 **-3.4 %** 다.
+       *   ("쌍 상대 거부 88 %" 같은 수치는 `check_ready` 에 계수기를 넣은 **계측 빌드**
+       *   에서만 나온다 — 이 트리에는 그 카운터가 없다.)
+       * 이 결합은 컴파일러가 지켜 주지 않으므로 여기서 묶는다.
        * (컴파일 시점 assert 는 불가능하다 — ImplLUT::operator[] 가 constexpr 이 아니다.)
        ******************************************************************/
       // ⚠ 두 가지 함정을 피한다:
       //   (1) `m_levels(int)` 는 consteval 이라 **런타임 인덱스를 받지 못한다** —
-      //       레벨 인덱스를 이름으로 되돌리려 하면 컴파일이 깨진다.
+      //       레벨 인덱스를 이름으로 역변환하려 하면 컴파일이 깨진다.
       //   (2) `m_command_scopes["문자열"]` 은 **인스턴스화 자체가 불가능하다.**
       //       spec.h:274-277 의 `ImplLUT::operator[](std::string)` 본체가
       //       `std::vector<int>::operator[]` 를 부르는데 이 특수화의 기반은
@@ -2855,14 +2831,14 @@ class LPDDR5X : public IDRAM, public Implementation {
 
       // ---- I5 구조 제약 -------------------------------------------------
       // LPDDR5X 채널은 x16 디바이스 1개 폭이다. channel_width != dq 이면
-      // 주소 매퍼가 채널당 row 를 (channel_width/dq)배로 잡아 page 가 커진다 (D5).
+      // 주소 매퍼가 채널당 row 를 (channel_width/dq)배로 잡아 page 가 커진다.
       if (m_channel_width != dq) {
         throw ConfigurationError(
             "{} [I5]: channel_width ({}) must equal dq ({}). "
             "An LPDDR5X channel is exactly one x{} device wide.",
             get_name(), m_channel_width, dq, dq);
       }
-      // [P1-15/F7] 주소 매퍼가 실제로 읽는 것은 **베이스 클래스** 멤버다.
+      // 주소 매퍼가 실제로 읽는 것은 **베이스 클래스** 멤버다.
       //   파생 클래스 멤버만 검사하면 P2 의 8B mode 에서 32 로 바꿀 때
       //   RAMULATOR_DECLARE_SPECS() 스냅샷 이후라 매퍼는 16 을 계속 쓰고 I5 는 통과한다.
       if (IDRAM::m_internal_prefetch_size != m_native_BL) {
@@ -2883,7 +2859,7 @@ class LPDDR5X : public IDRAM, public Implementation {
             "device page size ({} B). Check channel_width / prefetch / column.",
             get_name(), page_from_mapper, page_from_spec);
       }
-      // [P4-00/HARN-02] **[DS] 절대값 대조.** 위 검사는 매퍼와 org 의 *내부 정합*만
+      // **[DS] 절대값 대조.** 위 검사는 매퍼와 org 의 *내부 정합*만
       //   본다 — column 을 512 로 줄이면 양쪽 다 1024 B 가 되어 조용히 통과한다.
       //   LPDDR5X 의 page 는 BG / 16B mode 모두 2048 B 다 ([DS] T6/T10).
       constexpr long DS_PAGE_BYTES = 2048;
@@ -2911,8 +2887,8 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       // ---- I4 무공백 조건 -----------------------------------------------
-      // [P1-15/F3] 이전 검사는 `nCCD_S > nBL_min` 이었으나 nCCD_S 가 nBL_min 으로
-      //   파생되므로 **절대 발동할 수 없는 항진명제**였다. I1 이 주장하는 대역폭이
+      // ⚠ `nCCD_S > nBL_min` 으로 검사하지 말 것 — nCCD_S 가 nBL_min 에서
+      //   파생되므로 **절대 발동할 수 없는 항진명제**다. I1 이 주장하는 대역폭이
       //   실제로 달성 가능한지는 bankgroup 개수에 달려 있다:
       //     bankgroup > 1 (BG mode) -> BG 인터리빙으로 nCCD_S 가 유효 간격
       //     bankgroup == 1 (16B/8B) -> 모든 CAS 가 같은 BG -> nCCD_L 이 유효 간격
@@ -2960,7 +2936,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         throw ConfigurationError("{} [I3]: nRFCab ({}) <= nRFCpb ({})",
             get_name(), m_timing_vals("nRFCab"), m_timing_vals("nRFCpb"));
       }
-      // [P1-15/F17] 합성 latency 가 음수가 되면 std::max 가 제약을 조용히 삭제한다.
+      // 합성 latency 가 음수가 되면 std::max 가 제약을 조용히 삭제한다.
       if (m_timing_vals("nCL") + nBL_min + 2 < m_timing_vals("nCWL")) {
         throw ConfigurationError(
             "{} [I3]: RD->WR latency would be negative (nCL {} + nBL_min {} + 2 < nCWL {})",
@@ -2975,11 +2951,11 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /********************************************************************
-       * [P1-15/F2] I3b — **절대 시간 앵커**.
+       * I3b — **절대 시간 앵커**.
        *
        * 위의 I3 은 전부 관계식이라 스케일 불변이다. I1 도 nBL_min 과 tCK 가
        * 함께 스케일되므로 tCK 가 틀려도 100 % 로 닫힌다. 즉 기존 불변식 전체가
-       * "코어 타이밍이 물리적으로 불가능하게 빠르다" 는 결함(F1)에 대해 **맹목**이었다.
+       * "코어 타이밍이 물리적으로 불가능하게 빠르다" 는 결함에 대해 **맹목**이다.
        * 실제 시간을 JEDEC 하한과 직접 비교해야 그 계열의 결함을 잡을 수 있다.
        *
        * ns 기준 스펙(core_ac_ns)에서 파생하는 현 구조에서는 항상 통과하지만,
@@ -2993,11 +2969,11 @@ class LPDDR5X : public IDRAM, public Implementation {
       const double jedec_slack_ns = 0.026 * tCK_ps / 1000.0;
 
       /********************************************************************
-       * [CODE-05] I3c — **합성 제약**의 절대 시간 하한.
+       * I3c — **합성 제약**의 절대 시간 하한.
        *   I3b 는 core_ac_ns 를 leaf 단위로만 순회하므로 `nBL_min + nRBTP` 같은
-       *   합성식은 원리적으로 보지 못한다. 실제로 nRBTP 를 상수로 박아 두었을 때
-       *   9600@4:1 의 RD->PRE 가 6.664 ns (JEDEC 7.5 대비 -11.1%) 였는데
-       *   어떤 불변식도 이를 잡지 못했다.
+       *   합성식은 원리적으로 보지 못한다. nRBTP 를 상수로 박으면 9600@4:1 의
+       *   RD->PRE 가 6.664 ns (JEDEC 7.5 대비 -11.1 %) 가 되는데, 이 검사가 없으면
+       *   어떤 불변식도 그것을 잡지 못한다.
        *******************************************************************/
       {
         struct Composite { const char* name; int cycles; float min_ns; };
@@ -3039,25 +3015,23 @@ class LPDDR5X : public IDRAM, public Implementation {
       /**********************************************************************
        * Rank Actions — WCK2CK sync 만료 시각 추적
        *
-       * [P1-15/F-#32] **버그 수리**: 이전 코드는 `m_timings["nCL"]` 을 썼는데
+       * ⚠ `m_timings["nCL"]` 을 쓰면 안 된다 —
        *   `m_timings` 는 `constexpr ImplDef` 이므로 그 첨자 연산은 **타이밍 값이 아니라
        *   배열 인덱스**를 반환한다 (예: "nCL" -> 8). 즉 만료 창이 타이밍과 무관한
-       *   쓰레기 값이었다. upstream issue #32 와 동일 결함이며, 값을 읽으려면
+       *   쓰레기 값이 된다. upstream issue #32 와 동일 결함이며, 값을 읽으려면
        *   `m_timing_vals` (SpecLUT) 를 봐야 한다. 비캡처 람다에서는 노드를 통해
        *   `node->m_spec->m_timing_vals(...)` 로 접근한다.
-       *   (이 결함은 ns 기준 재구조화 중 컴파일 에러로 드러났다 — nBL16 을 nBL_min 으로
-       *    바꾸자 consteval 첨자가 존재하지 않는 이름을 찾아 실패했다.)
        *
-       * [P1-15/A-9] 만료 창도 정정: [DS] §7.4.x 는 재동기화 조건을
-       *   `RL + BL/n_max + RU(tWCKPST/tCK)` 로 규정한다. 이전에는 BL/n_**min** 을
-       *   써서 창이 짧아 CAS sync 를 스펙보다 자주 삽입했다 (소폭 비관).
+       * 만료 창도 정정: [DS] §7.4.x 는 재동기화 조건을
+       *   `RL + BL/n_max + RU(tWCKPST/tCK)` 로 규정한다. BL/n_**min** 을 쓰면 창이 짧아져
+       *   CAS sync 를 스펙보다 자주 삽입한다 (소폭 비관).
        *   tWCKPST 는 8533/9600 수치를 확보하지 못해 생략했다 `[EST]` — 창이 여전히
        *   약간 짧으므로 sync 삽입은 보수적(과다) 방향이다.
        *********************************************************************/
       m_actions[m_levels["rank"]][m_commands["PREA"]] = Lambdas::Action::Rank::PREab<LPDDR5X>;
 
       /*********************************************************************
-       * [P7-09] power-down / self-refresh 프로토콜 상태 전이
+       * power-down / self-refresh 프로토콜 상태 전이
        *
        * ⚠ 이것은 **프로토콜 상태**이고 전력 회계 상태와 다른 축이다. 전력 쪽은
        *   `m_powers` 의 람다가 `enter_state()` 로 따로 잡는다 —
@@ -3129,16 +3103,16 @@ class LPDDR5X : public IDRAM, public Implementation {
       /********************************************************************
        * [P2/F5] REFpb / RFMpb 선행 조건 — 전면 재작성
        *
-       * 이전 구현의 결함 2건 (둘 다 상속):
-       *  (1) rank 레벨에 등록되었는데 `node->m_state` 를 검사했다. LPDDR5X 는 rank
+       * ⚠ 상속 구현이 갖는 결함 2 건을 피한다:
+       *  (1) rank 레벨에 등록하고 `node->m_state` 를 검사하면 안 된다. LPDDR5X 는 rank
        *      state 를 아무 곳에서도 쓰지 않으므로(action 은 m_final_synced_cycle 만
        *      건드리고 PREab/REFab 람다는 bank state 만 쓴다) rank 는 영원히
-       *      초기값 "PowerUp" 이고 **어떤 case 도 매치되지 않아 본문이 도달 불가**였다.
-       *      즉 REFpb 를 열린 bank 에 발행할 수 있었다.
-       *  (2) `flat_bankid`(0-15) 를 `addr_vec[bank]`(BG 내 0-3) 와 비교했다 —
-       *      **주소 공간 불일치**. bankgroup 좌표를 참조하지 않았고, refresh manager
+       *      초기값 "PowerUp" 이고 **어떤 case 도 매치되지 않아 본문이 도달 불가**가 된다.
+       *      그러면 REFpb 를 열린 bank 에 발행할 수 있다.
+       *  (2) `flat_bankid`(0-15) 를 `addr_vec[bank]`(BG 내 0-3) 와 비교하면
+       *      **주소 공간이 불일치**한다. bankgroup 좌표를 참조하지 않으면 refresh manager
        *      경로에서는 addr_vec[bank] == -1 이라 `+8` 분기가 flat bank 7 에
-       *      무조건 매치되었다.
+       *      무조건 매치된다.
        *
        * [DS] §7.5 는 REFpb 가 **bank 쌍**을 refresh 한다고 서술하고 (tREFIpb = tREFI/8,
        * IDD5PB 조건이 tRC = tREFI/8), 이는 RAA counter 의 "2 bank 당 1개 (1 of 8)"
@@ -3158,7 +3132,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   *요청의* addr_vec 으로 발행한다. 그래서 "짝 bank 가 열렸으니 PRE" 를
         //   반환하면 컨트롤러는 **주소가 가리키는 bank** 를 닫고, 짝은 그대로 남아
         //   preq 가 다시 PRE 를 반환한다 — **라이브락**이다.
-        //   실측: RAA 매니저가 구체 주소로 RFMpb 를 보내자 시뮬레이션이 진행하지 않았다.
+        //   실측: RAA 매니저가 구체 주소로 RFMpb 를 보내면 시뮬레이션이 진행하지 않는다.
         //
         //   그래서 두 경우를 나눈다:
         //     (a) 주소가 가리키는 bank 가 열렸다      -> PRE   (그 bank 를 닫는다. 종료함)
@@ -3184,13 +3158,11 @@ class LPDDR5X : public IDRAM, public Implementation {
         }
         if (pair_open_elsewhere) {
           // ⚠ 이 폴백이 얼마나 자주 도는지가 per-bank refresh 결과의 **해석을 좌우한다**.
-          //   ⚠⚠ B-1 이후로는 **거의 돌지 않는다.** `BankPairCloser` 가 쌍의 두 bank 를
-          //     각자의 주소로 명시적으로 닫으므로 preq 가 이 분기에 도달하지 않는다 —
-          //     인도된 트리의 22 개 골든 전부에서 `n_PREA = 0`, `refpb_prea_preq_evals = 0`.
-          //   ⚠ 한때 "실측 909 REFpb 중 657회(72%) — 대부분의 REFpb 가 rank 전체를
-          //     precharge 하고 시작한다" 고 적었다. **B-1 이전 값**이고, 게다가 657 은
-          //     평가 수여서 발행 수와 혼동된 값이다 (교차검증 NUM-04).
-          //     이 분기의 규모는 반드시 **n_PREA** 로 볼 것.
+          //   ⚠⚠ `BankPairCloser` 를 함께 쓰면 **거의 돌지 않는다.** 그 플러그인이 쌍의
+          //     두 bank 를 각자의 주소로 명시적으로 닫으므로 preq 가 이 분기에 도달하지
+          //     않는다 — 현재 골든 전부에서 `n_PREA = 0`, `refpb_prea_preq_evals = 0`.
+          //   ⚠ **이 분기의 규모는 반드시 `n_PREA` 로 볼 것.** `refpb_prea_preq_evals` 는
+          //     평가 수이지 발행 수가 아니므로, 그것으로 세면 규모가 부풀려진다.
           // ⚠ preq 는 **스케줄 시도마다** 불린다. 여기서 그냥 세면 REFpb 수가 아니라
           //   평가 횟수가 나온다 (실측 909 REFpb 에 19,144 평가). 랭크별 플래그를
           //   세우고 REFpb 가 **실제로 발행될 때** 집계한다.
@@ -3207,7 +3179,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         switch (node->m_state) {
           case m_states["Closed"]: return m_commands["ACT-1"];
           case m_states["Pre-Opened"]: {
-            // [P4-00/CODE-02] ACT-2 는 **선행 ACT-1 이 연 row** 에만 짝지어야 한다.
+            // ACT-2 는 **선행 ACT-1 이 연 row** 에만 짝지어야 한다.
             //   Pre-Opened 상태의 m_row_state 는 원소가 정확히 1개(ACT-1 이 넣은 row)다.
             //   다른 row 요청이면 그 ACT-2 를 발행해선 안 된다.
             if (node->m_row_state.find(addr_vec[m_levels["row"]]) != node->m_row_state.end()) {
@@ -3216,11 +3188,11 @@ class LPDDR5X : public IDRAM, public Implementation {
             return cmd;   // 이 bank 의 ACT-1/ACT-2 가 끝날 때까지 대기
           }
           case m_states["Opened"]: {
-            // [P1-01/D3] 수리: 하드코딩된 row id 0 -> 실제 요청 row.
+            // 수리: 하드코딩된 row id 0 -> 실제 요청 row.
             // 기존 코드는 find(0) 이어서 row != 0 을 열면 preq 가 영원히 PRE 를 반환하고
             // ACT/PRE 가 무한 반복 -> 요청이 active buffer 에 잔류 -> refresh PREA 영구 차단
             // -> priority buffer 오버플로 -> "Failed to send refresh!" abort.
-            // 증거: validation/baseline_evidence/FINDINGS.md (D3)
+            // 증거: validation/baseline_evidence/FINDINGS.md
             if (node->m_row_state.find(addr_vec[m_levels["row"]]) != node->m_row_state.end()) {
               Node* rank = node->m_parent_node->m_parent_node;
               if (rank->m_final_synced_cycle < clk) {
@@ -3242,7 +3214,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         switch (node->m_state) {
           case m_states["Closed"]: return m_commands["ACT-1"];
           case m_states["Pre-Opened"]: {
-            // [P4-00/CODE-02] ACT-2 는 **선행 ACT-1 이 연 row** 에만 짝지어야 한다.
+            // ACT-2 는 **선행 ACT-1 이 연 row** 에만 짝지어야 한다.
             //   Pre-Opened 상태의 m_row_state 는 원소가 정확히 1개(ACT-1 이 넣은 row)다.
             //   다른 row 요청이면 그 ACT-2 를 발행해선 안 된다.
             if (node->m_row_state.find(addr_vec[m_levels["row"]]) != node->m_row_state.end()) {
@@ -3251,11 +3223,11 @@ class LPDDR5X : public IDRAM, public Implementation {
             return cmd;   // 이 bank 의 ACT-1/ACT-2 가 끝날 때까지 대기
           }
           case m_states["Opened"]: {
-            // [P1-01/D3] 수리: 하드코딩된 row id 0 -> 실제 요청 row.
+            // 수리: 하드코딩된 row id 0 -> 실제 요청 row.
             // 기존 코드는 find(0) 이어서 row != 0 을 열면 preq 가 영원히 PRE 를 반환하고
             // ACT/PRE 가 무한 반복 -> 요청이 active buffer 에 잔류 -> refresh PREA 영구 차단
             // -> priority buffer 오버플로 -> "Failed to send refresh!" abort.
-            // 증거: validation/baseline_evidence/FINDINGS.md (D3)
+            // 증거: validation/baseline_evidence/FINDINGS.md
             if (node->m_row_state.find(addr_vec[m_levels["row"]]) != node->m_row_state.end()) {
               Node* rank = node->m_parent_node->m_parent_node;
               if (rank->m_final_synced_cycle < clk) {
@@ -3278,7 +3250,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_preqs[m_levels["bank"]][m_commands["PRE"]] = Lambdas::Preq::Bank::RequireBankClosed<LPDDR5X>;
 
       /**********************************************************************
-       * [P7-09] **PD / SR 복귀는 preq 가 자동으로 낸다.**
+       * **PD / SR 복귀는 preq 가 자동으로 낸다.**
        *
        * `PDX` / `SRX` 를 정책이 발행하지 않는 이유: 컨트롤러가 요청을 스케줄할 때
        * `get_preq_command` 로 "이 커맨드 앞에 무엇이 필요한가" 를 묻는다. ACT 가
@@ -3305,11 +3277,10 @@ class LPDDR5X : public IDRAM, public Implementation {
        * PD/SR 요청의 주소는 rank 까지만 지정돼 있고 bankgroup/bank 가 -1 이므로,
        * 랭크에서 멈추지 않으면 `m_child_nodes[-1]` 을 읽어 **세그폴트**한다.
        * (실측: clock_ratio 32 에서 core dump. 낮은 듀티에서만 정책이 발동하므로
-       *  고듀티 실행에서는 증상이 전혀 안 보였다 — 가장 나쁜 형태다.)
+       *  고듀티 실행에서는 증상이 전혀 보이지 않는다 — 가장 나쁜 형태다.)
        *
-       * upstream 이 이 문제를 어떻게 피하는지가 힌트였다: `RequireAllBanksClosed` 는
-       * 마지막에 **-1 이 아니라 `cmd` 를 돌려준다.** 랭크 스코프 커맨드의 preq 는
-       * 항상 그렇게 끝나야 한다.
+       * upstream 의 `RequireAllBanksClosed` 도 마지막에 **-1 이 아니라 `cmd` 를
+       * 돌려준다.** 랭크 스코프 커맨드의 preq 는 항상 그렇게 끝나야 한다.
        *
        *   PDE : 조건 없음 — active PD 는 bank 가 열린 채로도 들어간다 (IDD3P).
        *   SRE : **all-bank precharge 필요** -> RequireAllBanksClosed (PREA 를 앞세운다).
@@ -3350,7 +3321,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_rowhits.resize(m_levels.size(), std::vector<RowhitFunc_t<Node>>(m_commands.size()));
 
       /********************************************************************
-       * [P4-00/CODE-01] **CRITICAL 수리** — Pre-Opened 상태를 처리한다.
+       * **CRITICAL 수리** — Pre-Opened 상태를 처리한다.
        *
        * upstream 의 `Lambdas::RowHit::Bank::RDWR` 는 switch 에 Closed/Opened/
        * Refreshing 만 있고 `default:` 가 `std::exit(-1)` 이다. LPDDR5X 는 2단 ACT
@@ -3358,7 +3329,7 @@ class LPDDR5X : public IDRAM, public Implementation {
        * 일어나면 시뮬레이터가 즉사한다.
        *   실측: write 가 2% 만 섞인 무작위 트레이스에서 rc=255,
        *         "[RowHit::Bank] Invalid bank state for an RD/WR command!"
-       * 검증 트레이스 9종이 전부 100% read 이거나 순차라 이 결함이 P3 까지 숨어 있었다.
+       * ⚠ 100 % read 이거나 순차인 트레이스만으로는 이 결함이 드러나지 않는다.
        *
        * ⚠ 공유 헤더(rowhit.h/rowopen.h)에 case 를 추가하면 안 된다 —
        *   DDR3/DDR4x3/DDR5x3/HBM2/HBM3 인스턴스화가 전부
@@ -3387,7 +3358,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     void set_rowopens() {
       m_rowopens.resize(m_levels.size(), std::vector<RowhitFunc_t<Node>>(m_commands.size()));
 
-      // [P4-00/CODE-01] rowhit 과 동일한 이유. "어떤 row 가 열려 있는가" 이므로
+      // rowhit 과 동일한 이유. "어떤 row 가 열려 있는가" 이므로
       //   Pre-Opened 도 열린 것으로 센다 (row conflict 판정에 쓰인다).
       auto lp5x_rowopen = [] (Node* node, int cmd, int target_id, Clk_t clk) -> bool {
         switch (node->m_state) {
@@ -3404,7 +3375,7 @@ class LPDDR5X : public IDRAM, public Implementation {
 
 
     /**********************************************************************
-     * [P4-05/08] 4-rail 전력 모델 배선.
+     * 4-rail 전력 모델 배선.
      *
      * ⚠ **공유 `lambdas/power.h` 를 고치지 않는다.** 그 헤더는 DDR3/DDR4x3/DDR5x3/
      *   HBM2/HBM3 가 함께 인스턴스화하며, LPDDR5X 전용 상태(`Pre-Opened`)를 넣으면
@@ -3430,8 +3401,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     //   커맨드 적용 **직전**의 상태다. PRE 람다가 `open_bank_count(n)` 만 보면
     //   **이미 닫힌 bank 에 대한 PRE** 도 세어 버린다 — ClosedRowPolicy(cap=1) 는
     //   실제로 그런 중복 PRE 를 내보내고, 실측에서 n_PRE 가 n_ACT 를 302 건 초과했다.
-    //   상속 헤더 `lambdas/power.h` 는 이 지점에 TODO 를 남겨 두었고, 우리는 그
-    //   TODO 를 복사하지 않았다.
+    //   상속 헤더 `lambdas/power.h` 는 이 지점을 TODO 로 남겨 두므로 그대로 쓰지 않는다.
     static bool bank_is_open(Node* bank) {
       return bank->m_state == m_states["Opened"] || bank->m_state == m_states["Pre-Opened"];
     }
@@ -3458,7 +3428,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_powers.resize(m_levels.size(), std::vector<PowerFunc_t<Node>>(m_commands.size()));
       m_drampower_enable = param<bool>("drampower_enable").default_val(false);
       /*******************************************************************
-       * [B-1 교차검증 SR-03] **구조/프로토콜 stat 은 전력 게이트 앞에서 등록한다.**
+       * **구조/프로토콜 stat 은 전력 게이트 앞에서 등록한다.**
        *   아래 stat 들은 전력 모델과 무관하다 (커맨드 수, 예약, org 크기).
        *   그런데 `set_powers()` 의 `if (!m_drampower_enable) return;` **뒤에**
        *   있어서, 기본 구성(drampower_enable: false)에서 **전부 사라졌다.**
@@ -3474,30 +3444,30 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(s_reserve_blocked_cycles).name("refpb_reserve_blocked_cycles");
       register_stat(s_reserve_leaked).name("refpb_reserve_leaked");
       register_stat(s_refpb_bank_timing).name("refpb_bank_timing_applied");
-      // ⚠ [B-1 교차검증 CD-4] 미지정(-1) REFpb 검사의 기대값이 상수 16 으로 하드코딩됐던
-      //   것은 참조하던 stat 이 **존재하지 않았기** 때문이다. 그 stat 을 낸다.
-      //   ⚠⚠ 이 등록을 한 번 유실한 적이 있다 — 변이시험이 도는 중에 이 파일을 편집했고
-      //     하네스가 .mutbak 으로 복원하며 덮어썼다. 그런데 불변식 파일은 SRCS 가 아니라
-      //     살아남아, **불변식이 없는 stat 을 assert 하는** 상태로 V-10 이 RED 가 됐다.
-      //     (그 상태에서 prove_cross_derivation.py 는 기준선을 확인하지 않으므로 모든
-      //      변이를 "검출" 로 세어 7/7 을 찍었다 — 검출력 0 인데 100% 보고.)
+      // ⚠ 이 stat 이 있어야 미지정(-1) REFpb 검사가 기대값을 **상수 16 으로 박지 않고**
+      //   실제 bank 수에서 얻는다.
+      //   ⚠⚠ **변이시험이 도는 중에 이 파일을 편집하지 말 것.** 하네스가 `.mutbak` 으로
+      //     복원하며 편집을 덮어쓰는데, 불변식 파일은 SRCS 가 아니라 살아남으므로
+      //     **없는 stat 을 assert 하는** 상태가 된다. 그 상태에서 교차도출 하네스는
+      //     기준선을 확인하지 않으면 모든 변이를 "검출" 로 세어 검출력 0 을 100 % 로
+      //     보고한다.
       m_bank_per_rank = banks_per_rank();
       register_stat(m_bank_per_rank).name("org_bank_per_rank");
-      // [B-1 교차검증 HC-07] 쌍 크기도 낸다 — 불변식이 2 를 리터럴로 박지 않게 한다.
+      // 쌍 크기도 낸다 — 불변식이 2 를 리터럴로 박지 않게 한다.
       m_pair_size_stat = m_pair_size;
       register_stat(m_pair_size_stat).name("org_pair_size");
       // [P7] 배수를 stat 으로 낸다 — 결과가 어느 refresh 주기로 나왔는지 스스로 설명한다.
       register_stat(s_refresh_rate_multiplier).name("refresh_rate_multiplier");
-      // [WEB-23] IDD6 basis 비율과 실제 적용 스케일. 1.0/1.0 이면 종전과 동일.
+      // IDD6 basis 비율과 실제 적용 스케일. 1.0/1.0 이면 전량 스케일이다.
       //   0 < fraction < 1 이면 혼합 구간이고, 그 실행의 idd6_* 는 [EST] 다.
       register_stat(s_idd6_basis_max_fraction).name("idd6_basis_max_fraction");
       register_stat(s_idd6_scale_applied).name("idd6_scale_applied");
-      // [P7-04] 되먹임이 배수를 **실제로** 바꿨는가. 0 이면 폐루프가 열려 있다 —
+      // 되먹임이 배수를 **실제로** 바꿨는가. 0 이면 폐루프가 열려 있다 —
       //   되먹임을 켰다는 config 만으로 닫혔다고 믿지 못하게 한다.
       register_stat(s_refresh_mult_changes).name("refresh_mult_changes");
-      // [P7-09] PD/SR 전이. ⚠ **전력 게이트 앞에 둔다** — 프로토콜 카운터이므로
-      //   `drampower_enable: false` 에서도 정책이 동작했는지 보여야 한다 (SR-03).
-      /*** [P7-09] **세 배경 요율을 분리 관측 가능하게 만든다.**
+      // PD/SR 전이. ⚠ **전력 게이트 앞에 둔다** — 프로토콜 카운터이므로
+      //   `drampower_enable: false` 에서도 정책이 동작했는지 보여야 한다.
+      /*** **세 배경 요율을 분리 관측 가능하게 만든다.**
        *
        * P4-H4 트립와이어가 요구한 첫 항목이 이것이다 —
        *   "ΣV·IDD2P = 5.415 mW / ΣV·IDD3P = 17.58 mW / ΣV·IDD2N = 32.22 mW
@@ -3514,7 +3484,7 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(s_bg_rate_idd2p).name("bg_rate_mW_IDD2P");
       register_stat(s_bg_rate_idd3n).name("bg_rate_mW_IDD3N");
       register_stat(s_bg_rate_idd3p).name("bg_rate_mW_IDD3P");
-      // [P5-07] RAAMMT hard block. 0 이면 그 상한이 이 실행에서 **구속하지 않았다**.
+      // RAAMMT hard block. 0 이면 그 상한이 이 실행에서 **구속하지 않았다**.
       register_stat(s_raa_block_cycles).name("raa_hard_block_cycles");
       register_stat(s_raa_block_engaged).name("raa_hard_block_engaged");
       register_stat(s_pde_issued).name("n_PDE");
@@ -3566,11 +3536,11 @@ class LPDDR5X : public IDRAM, public Implementation {
         ps.cmd_counters[m_cmds_counted("WR")]++;
         if (cmd == m_commands["WR16A"]) ps.cmd_counters[m_cmds_counted("PRE")]++;
       };
-      // [F7] auto-precharge 는 대상 bank 를 닫는다. 그것이 랭크의 **마지막** 개방이면
+      // auto-precharge 는 대상 bank 를 닫는다. 그것이 랭크의 **마지막** 개방이면
       //   랭크가 IDLE 로 내려가야 하는데, rank 레벨 람다가 없어 ACTIVE 에 갇혔다.
       //   오늘 도달 불가다 — 어떤 RowPolicy 도 RD16A/WR16A 를 생성하지 않는다.
-      //   그러나 H-3 이 정확히 그 형태(도달 불가라 안 보이던 결함)로 SIGSEGV 였으므로
-      //   미루지 않는다. 명시 PRE 와 **같은 술어**를 쓴다 (비대칭이 곧 결함이었다).
+      //   그러나 도달 불가라 보이지 않던 결함이 SIGSEGV 로 발현한 전례가 있는 형태이므로
+      //   미루지 않는다. 명시 PRE 와 **같은 술어**를 쓴다 — 비대칭 자체가 결함이다.
       auto rank_autopre = [] (Node* n, int, const AddrVec_t& addr, Clk_t clk) {
         const int bg = addr[m_levels["bankgroup"]];
         const int bk = addr[m_levels["bank"]];
@@ -3603,8 +3573,8 @@ class LPDDR5X : public IDRAM, public Implementation {
         //   요청을 만들고(all_bank_refresh.cpp:46-48), REFpb preq(위 1872행)는 그
         //   형태를 **명시적으로 지원**하며 `m_commands["PRE"]` 를 반환한다.
         //   그것을 -1 검사 없이 인덱싱하면 wild read 후 SIGSEGV 다.
-        //   오늘은 per-bank refresh 매니저가 없어 도달하지 않지만, P5-01 이 착지하는
-        //   순간 발현한다 (P4 마무리 교차검증 H-3).
+        //   오늘은 per-bank refresh 매니저가 없어 도달하지 않지만, 그것이 들어오는
+        //   순간 발현한다.
         const int bg = addr[m_levels["bankgroup"]];
         const int bk = addr[m_levels["bank"]];
         if (bg < 0 || bk < 0) {
@@ -3635,7 +3605,7 @@ class LPDDR5X : public IDRAM, public Implementation {
                     PowerStats::PowerState::IDLE, clk);
       };
       /*********************************************************************
-       * [P7-09] power-down / self-refresh **전력 상태**
+       * power-down / self-refresh **전력 상태**
        *
        * ⚠ **PDE 의 목적지는 열린 bank 수가 정한다** — 그것이 IDD3P(active PD)와
        *   IDD2P(precharge PD)를 가르는 유일한 축이다. 하나로 합치면 두 IDD 항 중
@@ -3703,12 +3673,12 @@ class LPDDR5X : public IDRAM, public Implementation {
       register_stat(s_neg_delta_clamped).name("idd_negative_delta_clamped");
       // [M6] 앵커 전제가 실제로 성립했는지 — 주석이 아니라 출력으로.
       register_stat(m_power_anchor_valid).name("power_anchor_valid");
-      // [P4-15] max->typical 스케일. 1.0 이 아니면 절대값이 [EST] 다 (V-06 (b)).
+      // max->typical 스케일. 1.0 이 아니면 절대값이 [EST] 다 (V-06 (b)).
       register_stat(m_idd_scale).name("idd_scale_applied");
       register_stat(s_refpb_energy_unvalidated).name("refpb_energy_unvalidated");
       register_stat(m_idd_set_edvfsc).name("idd_set_is_edvfsc");
       register_stat(s_refab_amplitude_borrowed).name("rfm_amplitude_borrowed_from_idd5");
-      // [P4-11] 항별 에너지 분해 (nJ). P4-17 열 계산과 논문 breakdown 의 입력.
+      // 항별 에너지 분해 (nJ). 후처리 열 계산과 논문 breakdown 의 입력.
       register_stat(s_e_background).name("energy_nJ_background");
       register_stat(s_e_refab).name("energy_nJ_refab");
       register_stat(s_e_act).name("energy_nJ_act");
@@ -3719,18 +3689,18 @@ class LPDDR5X : public IDRAM, public Implementation {
       // [H3] 어느 die 계수가 실제로 적용됐는지 — 84% 차이를 내는 선택이므로 노출한다.
       register_stat(m_dies_per_rank).name("dies_per_rank_applied");
       register_stat(m_k_bg).name("die_scale_background");
-      // [R-02] 실제로 쓴 IDD 세트의 die 폭. 결과 파일에 남아야 한다 —
+      // 실제로 쓴 IDD 세트의 die 폭. 결과 파일에 남아야 한다 —
       //   x8 세트와 x16 세트는 access 전력이 24~33 % 다르고, 어느 쪽을 썼는지
       //   모르면 그 차이가 "그냥 다른 숫자" 로 읽힌다.
       register_stat(m_idd_bus_width).name("idd_bus_width");
       register_stat(m_k_cmd).name("die_scale_access");
       // [H4] 온도가 IDD6 에 어떻게 반영됐는지. 에너지 항은 도달 불가지만 보간
-      //   자체는 이 stat 으로 게이트할 수 있다 (P4-10 DoD).
+      //   자체는 이 stat 으로 게이트할 수 있다.
       for (int i = 0; i < m_voltages.size(); i++)
         register_stat(s_idd6_mA[i]).name("idd6_mA_{}", std::string(m_voltages(i)));
       for (int i = 0; i < m_voltages.size(); i++)
         register_stat(s_rail_energy[i]).name("rail_energy_nJ_{}", std::string(m_voltages(i)));
-      // [P4-11] 에너지 항을 구동하는 커맨드 수. 이것이 없어서 교차검증이 n_ACT/n_PRE 를
+      // 에너지 항을 구동하는 커맨드 수. 이것이 없어서 교차검증이 n_ACT/n_PRE 를
       //   에너지 잔차의 정수 피팅으로 복원해야 했다. 어떤 항이 "구동 카운터 0" 이라
       //   검증되지 않았는지를 결과 파일만 보고 판정할 수 있어야 한다.
       for (auto& ps : m_power_stats) {
@@ -3741,13 +3711,13 @@ class LPDDR5X : public IDRAM, public Implementation {
         register_stat(ps.active_cycles).name("active_cycles_rank{}", ps.rank_id);
         register_stat(ps.idle_cycles).name("idle_cycles_rank{}", ps.rank_id);
         register_stat(ps.refreshing_cycles).name("refreshing_cycles_rank{}", ps.rank_id);
-        /*** [P7-09] `_not_modeled` 접미사를 **떼었다.**
+        /*** `_not_modeled` 접미사를 **떼었다.**
          *
          * 원래 주석: "아래 셋은 현재 구조적으로 0 이다 (H4: PDE/PDX/SRE/SRX 미선언).
          *   '랭크가 PD 에 안 갔다' 와 'PD 가 미구현이다' 를 독자가 구분할 수 있도록
          *   이름에 not_modeled 를 박는다. P7 에서 구현되면 이름을 바꿀 것."
          *
-         * PD 두 항은 P7-09 로 **구현됐다** — `RankPowerDown` 정책이 PDE 를 내고
+         * PD 두 항은 **구현돼 있다** — `RankPowerDown` 정책이 PDE 를 내고
          * 장치가 열린 bank 수에 따라 ACTIVE_PD / PRECHARGE_PD 로 나눈다.
          *
          * ⚠ **self-refresh 는 다르다.** SRE 커맨드는 구현했지만 **컨트롤러와의
@@ -3764,13 +3734,13 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
 
     /**********************************************************************
-     * [P4-05] 전압 로드. 레일별 오버라이드 허용 (voltage.VDD2H: 1.0 등).
+     * 전압 로드. 레일별 오버라이드 허용 (voltage.VDD2H: 1.0 등).
      *********************************************************************/
     void load_voltages() {
       m_voltage_vals.resize(m_voltages.size(), -1);
 
-      // [LOW-J] v_min/v_max 는 파싱되고도 아무도 읽지 않았다 -> 범위 가드가 없어
-      //   `voltage.VDD2H: -1.0` 이 **음수 전력**(-291.96 mW)을 경고 없이 인쇄했다.
+      // v_min/v_max 로 범위를 가드한다 — 없으면 `voltage.VDD2H: -1.0` 이
+      //   **음수 전력**(-291.96 mW)을 경고 없이 인쇄한다.
       //   동시에 전압 코너를 1급 sweep 축으로 만든다: 전 레일 min<->max 는 +-5.3% 밴드다.
       const std::string corner = param_group("voltage").param<std::string>("corner")
                                .default_val(std::string("typ"));
@@ -3816,7 +3786,7 @@ class LPDDR5X : public IDRAM, public Implementation {
     };
 
     /**********************************************************************
-     * [P4-05/09] IDD 로드 + **window 검증**.
+     * IDD 로드 + **window 검증**.
      *
      * `window` 는 데이터가 들고 있는 "이 전류를 어느 시간 창에 곱하는가" 다.
      * 로더가 그것을 에너지 식의 기대와 대조하므로, `IDD5AB x nRFCab` 같은
@@ -3836,9 +3806,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       // [M5] **동작점 대조.** window 컬럼은 "이 전류를 어느 시간 창에 곱하는가" 를
-      //   지키지만, 그 전류가 애초에 이 구성의 값인지는 아무도 확인하지 않았다.
-      //   실측: 9600 BG 세트를 3200 16B E-DVFSC config 에 물려도 경고 하나 없이
-      //   528.32 mW / 10.319 pJ/bit 이 나왔다.
+      //   지킬 뿐, 그 전류가 이 구성의 값인지는 보지 않는다. 이 대조가 없으면
+      //   9600 BG 세트를 3200 16B E-DVFSC config 에 물려도 경고 하나 없이
+      //   528.32 mW / 10.319 pJ/bit 이 나온다.
       {
         auto mit = idd_set_meta.find(set_id);
         if (mit == idd_set_meta.end()) {
@@ -3861,10 +3831,10 @@ class LPDDR5X : public IDRAM, public Implementation {
           bad.push_back(fmt::format("density {} Mb vs config {} Mb",
                                     meta.density_Mb, cfg_density));
 
-        // ─── [R-02 / ERRATA E-15] 버스 폭 대조 + k_cmd 확정 ─────────────────
+        // ─── 버스 폭 대조 + k_cmd 확정 ─────────────────
         //   ⚠ config 쪽 대응값은 `org.dq` 가 **아니다**. byte_slice 에서 `org.dq` 는
         //     **채널** 폭이고 die 폭은 그것을 die 수로 나눈 값이다. 그 구별을 놓치면
-        //     x8 세트를 dies=2 구성에 물릴 때 "16 vs 8 불일치" 로 오판한다.
+        //     x8 세트를 dies=2 구성에 물릴 때 "16 vs 8 불일치" 라는 거짓 경보가 난다.
         const int cfg_die_width = (m_die_arrangement == "byte_slice")
                                 ? m_organization.dq / m_dies_per_rank
                                 : m_organization.dq;
@@ -3877,24 +3847,24 @@ class LPDDR5X : public IDRAM, public Implementation {
         m_idd_bus_width = meta.bus_width;
 
         // `k_cmd` 를 **여기서** 확정한다 — set_organization() 시점에는 preset 을
-        //   모르므로 정할 수 없다 (읽기-순서 버그를 다섯 번 겪은 자리).
+        //   모르므로 정할 수 없다 — 읽기 순서에 민감한 자리다.
         if (m_die_arrangement == "byte_slice" && !m_k_cmd_resolved) {
           if (meta.bus_width == 8) {
             // ★ x8 세트는 **die 1 개**의 전류다. die 가 채널을 나눠 덮으므로 배경도
             //   접근도 **똑같이** die 수만큼 곱한다 — 스칼라 보정이 불필요해진다.
-            //   이것이 R-02 의 요점이다: 종전엔 x16 표에 `k_cmd = 1` 을 두어
-            //   VDD2H 를 24~33 %, VDD1 을 60~89 % 과소평가했다 (E-15 (2)).
+            //   ⚠ 여기서 `k_cmd = 1` 로 두면 VDD2H 를 24~33 %, VDD1 을 60~89 %
+            //   과소평가한다 — die 1 개의 전류로 rank 전체를 대표하게 되기 때문이다.
             m_k_cmd = (double)m_dies_per_rank;
           } else {
             // x16 세트 + byte_slice = **폭 불일치**다. 위 `bad` 에 이미 들어갔으므로
             //   `allow_operating_point_mismatch` 없이는 여기 도달하지 않는다.
-            //   도달했다면 사용자가 명시적으로 허용한 것이므로 종전 해석(k_cmd=1)을
-            //   유지하되, 그 값이 **틀렸다는 것**을 경고문이 말한다.
+            //   도달했다면 사용자가 명시적으로 허용한 것이므로 `k_cmd = 1` 로 진행하되,
+            //   그 값이 **맞지 않는다는 것**을 경고문이 말한다.
             m_k_cmd = 1.0;
           }
           m_k_cmd_resolved = true;
         }
-        // [F6] `edvfsc` / `temp_grade` 는 저장만 하고 아무도 대조하지 않았다.
+        // `edvfsc` / `temp_grade` 는 저장만 하고 대조하지 않는다.
         //   config 에 대응 필드가 없으므로 자동 대조는 불가하지만, **어떤 세트를
         //   썼는지는 결과 파일에 남아야 한다** — E-DVFSC 세트는 전혀 다른 DVFS
         //   동작점의 값이고, 그것을 모르고 인용하면 3배 낮은 전력이 그냥 낮은 전력으로
@@ -3959,7 +3929,7 @@ class LPDDR5X : public IDRAM, public Implementation {
           }();
           if (known.count(key)) {
             m_current_vals(key) = entry.current_mA;
-            // [P4-15] 데이터시트 max 인지 기록한다 — max->typical 스케일의 적용 대상.
+            // 데이터시트 max 인지 기록한다 — max->typical 스케일의 적용 대상.
             m_current_is_max[m_currents(key)] = entry.is_max ? 1 : 0;
           }
         }
@@ -3996,8 +3966,7 @@ class LPDDR5X : public IDRAM, public Implementation {
         if (rit == t6->second.end()) {
           // 표에 그 레일의 온도 계열이 없으면 IDD2N 플로어를 쓴다. 두 경우가 있다:
           //   (a) [DS-C] automotive 표는 그 두 레일의 **온도 계열을 주지 않는다.**
-          //       ⚠ **[2026-08-27 정정]** 종전 주석은 "표에 **아예 없다**" 였고 그것은
-          //       거짓이다: Table 9 는 25 C 행에서만 `(See Note 4)` 로 비우고
+          //       ⚠ **"표에 아예 없다" 가 아니다**: Table 9 는 25 C 행에서만 `(See Note 4)` 로 비우고
           //       **95/105/125 C 행에는 `IDD62L VDD2L = 0.20` / `IDD6Q VDDQ = 0.60` 을
           //       인쇄한다.** 그런데 같은 표의 Note 4 는 축자로 "VDD2L and VDDQ power
           //       rails are not used during power-down self refresh." 다 — **데이터시트가
@@ -4016,25 +3985,21 @@ class LPDDR5X : public IDRAM, public Implementation {
         m_current_vals(key) = interp_idd6(rit->second, m_temperature_C, rail, t6_set, mode);
       }
       /**********************************************************************
-       * [WEB-23 / 감사 AUD-IT-03] IDD6 의 **basis 는 온도에 따라 다르다.**
+       * IDD6 의 **basis 는 온도에 따라 다르다.**
        *
-       * ⚠ 이 자리에 한때 다음이 있었다:
-       *     // IDD6 도 같은 데이터시트 max 전제에서 온 값이다 (P4-15 스케일 대상).
-       *     m_current_is_max[m_currents(key)] = 1;      // <- 온도 무조건 1
-       *   **그 주석은 T < 85 C 에서 거짓이다.** [DS-A] Table 18/21 Note 1 축자:
+       * ⚠ **`m_current_is_max[...] = 1` 로 온도와 무관하게 세우지 말 것.**
+       *   그 전제는 T < 85 C 에서 거짓이다. [DS-A] Table 18/21 Note 1 축자:
        *     "IDD6 **25/45/65 C is the typical value** in the distribution with nominal
        *      VDD and a **reference-only** value. IDD6 **85 C is the maximum** IDD
        *      guaranteed value considering the worst-case conditions of process,
        *      temperature, and voltage."
-       *   즉 T <= 65 의 IDD6 는 **이미 typical** 이다. 거기에 P4-15 의 max->typical
-       *   스케일(k)을 곱하면 **이중 할인**이다 — `IDD4RQ` 에서 고친 것과 **같은 결함**이
-       *   IDD6 에 남아 있었다. 실측으로 확인: `temperature_C=25, idd_scale=0.8` 에서
-       *   `idd6_mA_VDD2H` 가 0.42 -> **0.336** (데이터시트 typical 값의 0.8배).
+       *   즉 T <= 65 의 IDD6 는 **이미 typical** 이다. 거기에 max->typical 스케일(k)을
+       *   곱하면 **이중 할인**이 된다 (`temperature_C=25, idd_scale=0.8` 에서
+       *   `idd6_mA_VDD2H` 가 0.42 -> 0.336, 즉 데이터시트 typical 의 0.8 배).
        *
-       *   ⚠ 골든이 구조적으로 못 잡았다: `lp5x_power_temp35` 는 `temperature_C: 35` 인데
-       *     `idd_scale` 이 없고, `lp5x_power_idd_scale08` 은 `idd_scale: 0.8` 인데
-       *     temperature 가 기본 85 다. **두 축을 동시에 켠 골든이 없었다.**
-       *     -> `lp5x_power_temp25_scale08` 신설 + 아래 stat 으로 노출한다.
+       *   ⚠ **온도 축과 스케일 축을 동시에 켠 골든이 있어야 이 결함이 잡힌다.**
+       *     한 축만 켠 골든(온도만 / idd_scale 만)은 구조적으로 통과시킨다 —
+       *     `lp5x_power_temp25_scale08` 이 그 교차점을 지킨다.
        *
        * ## 어떻게 고치는가 — 비율 스케일
        *
@@ -4052,12 +4017,12 @@ class LPDDR5X : public IDRAM, public Implementation {
        *
        *   ⚠ f 를 stat 으로 낸다 (`idd6_basis_max_fraction`). 혼합 구간에서 조용히
        *     부분 스케일하는 것이 가장 위험하다 — 그 사실이 결과 파일에 남아야 한다.
-       *   ⚠ basis 미확인 세트(`{-1,-1}`, 예: [DS-C] automotive)는 **보수적으로 f=1**
-       *     (종전 동작 = 전량 스케일)로 두고 stat 으로 구분한다. 데이터시트에서 basis 를
-       *     확인하면 CSV 에 적으면 된다.
+       *   ⚠ basis 미확인 세트(`{-1;-1}`, 예: [DS-C] automotive)는 **보수적으로 f=1**
+       *     (전량 스케일)로 두고 stat 으로 구분한다. 데이터시트에서 basis 를 확인하면
+       *     CSV 에 적으면 된다.
        *********************************************************************/
       {
-        double f = 1.0;                     // 기본: basis 미확인 -> 종전 동작
+        double f = 1.0;                     // 기본: basis 미확인 -> 전량 스케일
         auto bit = idd6_basis.find(t6_set);
         if (bit != idd6_basis.end()) {
           const int t_typ_hi = bit->second.first;
@@ -4076,34 +4041,33 @@ class LPDDR5X : public IDRAM, public Implementation {
           }
         }
         // ⚠⚠ **여기서 스케일을 적용하면 안 된다.** 이 지점은 `set_powers()` 안이고
-        //   `m_idd_scale` 은 **아직 읽히지 않았다** (그 param 은 아래 P4-15 블록에서
-        //   읽는다). 처음에 여기서 곱했더니 `scale6` 이 항상 1.0 이었다 —
-        //   **이 저장소에서 네 번째로 나온 같은 계열의 순서 버그**다
-        //   (MR4 param / I7-PD 배치 / m_blocked 초기화 / 이것).
-        //   여기서는 **f 만 확정**하고, 실제 곱셈은 P4-15 블록에서 한다.
+        //   `m_idd_scale` 은 **아직 읽히지 않았다** (그 param 은 아래 IDD 스케일 블록에서
+        //   읽는다). 여기서 곱하면 `scale6` 이 항상 1.0 이 된다 — param 을 읽기 전에
+        //   쓰는 **순서 오류**이고, 값이 0 이 아니라 중립값이라 침묵한다.
+        //   여기서는 **f 만 확정**하고, 실제 곱셈은 IDD 스케일 블록에서 한다.
         s_idd6_basis_max_fraction = f;
-        // ⚠ **아래 basis 경고문이 온도를 인용한다.** 종전 판은 `[DS-A] Table 18/21 Note 1:
-        //   25/45/65 C are typical ..., 85 C is the maximum` 을 **하드코딩**했다. 그래서
-        //   `idd6_preset=DSC_16Gb_AUT` (basis {25, 95}) 로 돌리면 경고가 **틀린 사실을
-        //   말했다** — DS-A 의 온도를 DSC 실행에 인쇄했다. 실제 사다리를 넘겨 준다.
+        // ⚠ **아래 basis 경고문이 온도를 인용하므로 그 온도를 하드코딩하지 말 것.**
+        //   `[DS-A] Table 18/21` 의 `25/45/65 C typical, 85 C max` 를 문자열에 박으면
+        //   basis 가 다른 세트(예: `DSC_16Gb_AUT` = {25, 95})로 돌릴 때 경고가 **그 실행에
+        //   없는 온도를 인쇄한다.** 실제로 쓰인 사다리를 stat 으로 넘겨 준다.
         s_idd6_basis_t_typ = (bit != idd6_basis.end()) ? bit->second.first  : -1;
         s_idd6_basis_t_max = (bit != idd6_basis.end()) ? bit->second.second : -1;
         s_idd6_basis_set   = t6_set;
         for (int i = 0; i < m_voltages.size(); i++) {
           const std::string key = "IDD6_" + std::string(m_voltages(i));
-          // 일반 스케일 루프에서 **제외**한다 — P4-15 블록이 basis 가중으로 직접 적용한다.
+          // 일반 스케일 루프에서 **제외**한다 — IDD 스케일 블록이 basis 가중으로 직접 적용한다.
           m_current_is_max[m_currents(key)] = 0;
           s_idd6_mA[i] = m_current_vals(key);
         }
       }
 
-      // [P7-09] 배경 요율 ΣV·IDD (단일 die, mW). 트립와이어가 요구한 분리 관측.
-      //   ⚠ **여기서 계산한다** — IDD 스케일(P4-15)과 코너 보정 **전**의 값이므로,
+      // 배경 요율 ΣV·IDD (단일 die, mW). 트립와이어가 요구한 분리 관측.
+      //   ⚠ **여기서 계산한다** — IDD 스케일과 코너 보정 **전**의 값이므로,
       //   `idd_scale != 1` 이나 voltage corner 를 켜면 실제 에너지의 요율과
       //   갈라진다. 그 경우 아래 s_* 는 **명목 요율**이고 검산에 쓸 수 없다.
       //   -> 스케일 적용 후에 다시 계산하도록 아래로 미룬다. 여기서는 안 한다.
 
-      // 전 항목이 채워졌는지 — -1 방치는 D4 계열의 조용한 오류다
+      // 전 항목이 채워졌는지 — -1 을 방치하면 그 항이 조용히 0 이 된다
       for (int i = 0; i < m_currents.size(); i++) {
         if (m_current_vals(i) < 0) {
           throw ConfigurationError(
@@ -4114,16 +4078,15 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /********************************************************************
-       * [P4-15] IDD max -> typical 스케일.
+       * IDD max -> typical 스케일.
        *
        * [REF] §0.2 가 경고하듯 데이터시트 IDD 는 **worst-case max** 다
        * (IDD4RQ 제외).
-       * ⚠ 한때 이 주석이 *"params/idd.csv 의 432 행이 전부 `is_max=true` 다"* 라고
-       *   적었고 그것이 사실이었는데, **그 사실 자체가 결함이었다** (2026-08-23, X-08).
+       * ⚠ **`params/idd.csv` 의 모든 행이 `is_max=true` 이면 그 자체가 결함이다.**
        *   데이터시트 Note 4 는 IDD4RQ 를 *"reference only. **Typical value**"* 로 적으므로
-       *   IDD4R/VDDQ 는 처음부터 `is_max=false` 여야 했다 — 아래 스케일 로직이
-       *   `is_max=false` 를 "이미 typical 이므로 제외" 로 쓰기 때문에, `true` 인 동안은
-       *   `idd_scale=0.8` 이 그 값에 **이중 적용**됐다. 현재 528 행 중 11 행이 false 다.
+       *   IDD4R/VDDQ 행은 `is_max=false` 여야 한다 — 아래 스케일 로직이 `is_max=false` 를
+       *   "이미 typical 이므로 제외" 로 쓰기 때문에, `true` 이면 `idd_scale` 이 그 값에
+       *   **이중 적용**된다. 현재 528 행 중 11 행이 false 다.
        * "max IDD ~= 실제 typical 소비" 라는 상쇄가 우연히 맞은 것일 수 있으므로,
        * Grace 앵커 일치의 해석 전체가 이 계수에 걸려 있다.
        *
@@ -4166,9 +4129,9 @@ class LPDDR5X : public IDRAM, public Implementation {
           m_current_vals(i) *= m_idd_scale;
           m_n_scaled_currents++;
         }
-        // [WEB-23] IDD6 는 **basis 가중**으로 스케일한다 — 일반 루프는 위에서
+        // IDD6 는 **basis 가중**으로 스케일한다 — 일반 루프는 위에서
         //   `m_current_is_max[IDD6_*] = 0` 으로 제외했다. 이유와 유도는 set_powers()
-        //   안의 `idd6_basis` 블록 주석 참조 (감사 AUD-IT-03).
+        //   안의 `idd6_basis` 블록 주석 참조.
         {
           const double f6 = s_idd6_basis_max_fraction;
           const double scale6 = 1.0 + f6 * (m_idd_scale - 1.0);
@@ -4204,9 +4167,9 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
 
       /********************************************************************
-       * [P7-09] 배경 요율 ΣV·IDD (단일 die, mW).
+       * 배경 요율 ΣV·IDD (단일 die, mW).
        *
-       * ⚠ **IDD 스케일(P4-15) 과 전압 코너 보정이 끝난 뒤에 계산한다.** 앞에서
+       * ⚠ **IDD 스케일 과 전압 코너 보정이 끝난 뒤에 계산한다.** 앞에서
        *   계산하면 `idd_scale != 1` 이나 voltage corner 를 켠 실행에서 이 요율이
        *   실제 에너지의 요율과 갈라지고, 그러면 "에너지 = 요율 x 잔류시간 x tCK"
        *   검산이 조용히 틀린 답을 낸다.
@@ -4235,7 +4198,7 @@ class LPDDR5X : public IDRAM, public Implementation {
      *   가장 가파르고, 그것으로 125C 를 외삽하면 VDD2H 85.75 mA 가 나온다 —
      *   [DS-C] automotive 실측 45.00 대비 **+90.6%** 다. `params/idd6_temp.csv` 는
      *   "DS-A 의 B 로 외삽하면 125C 를 과대평가하므로 DS-C 고온 구간 B 를 쓰라"고
-     *   명시하는데, 구현은 그보다 **더 가파른** 값을 쓰고 있었다.
+     *   명시한다 — 마지막 구간 B 는 그보다 **더 가파르다.**
      *   게다가 이 오차의 방향은 논문의 SOCAMM 열 논거를 **강화**한다 —
      *   자기이익적 오차이므로 조용히 넘어가서는 안 된다.
      *
@@ -4249,7 +4212,7 @@ class LPDDR5X : public IDRAM, public Implementation {
      *
      *   VDD2H 는 global_B 가 낫고 **VDD1 은 last_segment_B 가 낫다.**
      *   어느 정책도 두 레일을 동시에 만족시키지 못한다 — 그것이 4점 외삽의
-     *   실제 불확실도다 (3차 검증 F-06). 레일별로 따로 보고할 것.
+     *   실제 불확실도다. 레일별로 따로 보고할 것.
      *********************************************************************/
     enum class Idd6Extrap { Reject, Clamp, GlobalB, LastSegmentB };
     Idd6Extrap m_idd6_extrap = Idd6Extrap::Reject;
@@ -4265,9 +4228,9 @@ class LPDDR5X : public IDRAM, public Implementation {
             "current of zero would silently remove all self-refresh energy for that rail.",
             get_name(), set_id, rail);
       }
-      // ⚠ [F13] 아래쪽 끝도 **측정 범위 밖**이다. 한때 위쪽만 정책을 적용하고
-      //   아래쪽은 경고도 없이 조용히 클램프했다 — `temperature_C=-40` 이 25 C 값을
-      //   말없이 썼다. 저온 외삽은 고온만큼 위험하지는 않지만(누설이 줄어드는 방향),
+      // ⚠ 아래쪽 끝도 **측정 범위 밖**이므로 위쪽과 **같은 정책**을 적용한다.
+      //   아래쪽만 조용히 클램프하면 `temperature_C=-40` 이 25 C 값을 말없이 쓴다.
+      //   저온 외삽은 고온만큼 위험하지는 않지만(누설이 줄어드는 방향),
       //   "정책이 적용되고 있다" 는 인상을 주면서 실제로는 아닌 상태가 문제다.
       if (T < pts.front().first) {
         if (m_idd6_extrap == Idd6Extrap::Reject) {
@@ -4283,14 +4246,14 @@ class LPDDR5X : public IDRAM, public Implementation {
       }
       if (T == pts.front().first) return pts.front().second;
 
-      // [D6] 계단 보간 (zero-order hold): 그 온도 이하 **최대 측정점**의 값을 유지한다.
+      // 계단 보간 (zero-order hold): 그 온도 이하 **최대 측정점**의 값을 유지한다.
       //   VDD2L/VDDQ 가 이 모드다 — 0.01/0.03 은 데이터시트 **표기 하한**이고 85 C 의
       //   0.2/0.6 은 IDD2N 과 같은 플로어라, 그 사이를 잇는 곡선은 측정된 물리가 아니라
       //   표기 해상도의 산물이다. 지수로 이으면 B=0.1498/C 로 125 C 에서 VDDQ 240 mA
       //   (플로어의 400배)를 예측한다.
       //   ⚠ 이 규칙을 "행을 지워 IDD2N 플로어로 폴백" 으로 구현했던 적이 있는데,
       //     IDD2N 이 온도 무관이라 25/45/65 C 에서도 85 C 값을 보고했다 —
-      //     데이터시트 0.01/0.03 대비 **20배 과대**. 계단이 아니라 상수였다 (2차 D6).
+      //     데이터시트 0.01/0.03 대비 **20배 과대**. 계단이 아니라 상수가 된다.
       if (mode == "step") {
         double v = pts.front().second;
         for (const auto& [t, i] : pts) { if (T >= t) v = i; else break; }
