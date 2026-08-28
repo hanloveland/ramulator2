@@ -8,10 +8,10 @@
 namespace Ramulator {
 
 // ===========================================================================
-// [P5-10] Table 239 — REFRESH Command Timing Constraints (기계 판독 가능판)
+// Table 239 — REFRESH Command Timing Constraints (기계 판독 가능판)
 //
-// ⚠⚠ **[2026-08-28 / D2] 출처의 범주를 명시한다 — 한 라운드가 "코퍼스에 근거가 0 줄" 이라고
-// 지적했고
+// ⚠⚠ **출처의 범주를 명시한다 — 이 표를 모듈 표준 문서에서 찾으면 0 건이 나오는데
+// 그것은 근거 부재가 아니라 범주 오류다.**
 // 측정: `CAMM Spec` 12 문서 + Micron 데이터시트 3 종에서 `Table 239` **0 회**
 // `postpone` **0 회**
 // 그러나 `Table 239` 는 **DRAM 소자 표준(JESD209-5C)의 표**이고
@@ -23,18 +23,18 @@ namespace Ramulator {
 // `[DS-SKX]` 의 축자를 **여기서 재검증할 수 없다.** 값이 지어낸 것이라는 근거는 없고
 // (ERRATA 가 축자를 인용한다) 등급도 `[DS-SKX]` 로 문서를 특정하고 있으나
 // **재현 가능성이 없는 상태**다.
-// -> X 과제: `[DS-SKX]` 또는 `JESD209-5C` 확보. 그때까지 이 파일의 값을 논문에 인용할 때는
+// -> X 과제: `[DS-SKX]` 또는 `JESD209-5C` 확보. 확보 전까지 이 파일의 값을 논문에 인용할 때는
 // **"SK hynix 데이터시트의 JESD209-5C 재수록 경유"** 라고 출처 경로를 밝힐 것.
-// ⚠ 같은 지적이 `params/timing_refresh.csv` 의 `tRFMab`/`tRFMpb` 에도 걸린다 (R3-COMP-07) —
+// ⚠ 같은 제약이 `params/timing_refresh.csv` 의 `tRFMab`/`tRFMpb` 에도 걸린다 —
 // 그 두 컬럼은 Micron 3 종이 **아예 인쇄하지 않는다**. 그쪽은 별 항목으로 표시한다.
 // ===========================================================================
 //
 // ## 왜 이 파일이 필요한가
 //
-// 이 사다리는 그동안 `params/timing_refresh.csv` 의 **산문 주석에만** 있었다
-// (ERRATA E-12 (5)). 그래서 코드는 `max_postpone` 을 **자유 파라미터**로 두고 기본값 0
-// 을 썼고
-// **"산문에만 두면 스크립트가 쓸 수 없다"** 유형이다.
+// 이 사다리가 `params/timing_refresh.csv` 의 **산문 주석에만** 있으면
+// `max_postpone` 을 **자유 파라미터**로 두고 기본값 0 을 쓰게 된다 — 그 값은 어떤
+// 배수에서도 스펙 값이 아니다.
+// **산문에만 둔 규범은 스크립트가 쓸 수 없다.**
 //
 // ## 컬럼
 //
@@ -42,12 +42,12 @@ namespace Ramulator {
 // rm_interval              Refresh Multiplier — **간격(interval) 배수**다.
 // tREFIe = tREFI x rm_interval. (Table 70 NOTE 1)
 // rate_mult                우리 파라미터 `refresh_rate_multiplier` 의 값 = 1/rm_interval.
-// ⚠ **두 규약이 역수 관계다** (ERRATA E-7 (3b)). 이 컬럼이
+// ⚠ **두 규약이 역수 관계다.** 이 컬럼이
 // 그 변환을 한 자리에 고정한다 — 코드가 매번 뒤집지 않게.
 // max_pulled_or_postponed  ★ **pulled-in 과 postponed 의 합산 한도**다. 원문 컬럼 제목이
 // "Max. No. of pulled-in **or** postponed REFab" 이므로 둘을
-// 따로 세는 것이 아니다. 초판 문서가 "postpone 8 / pull-in 8" 로
-// 적었던 것은 오독이었다 (E-12 (5)).
+// 따로 세는 것이 아니다 — "postpone 8 / pull-in 8" 로 읽으면
+// 한도를 2 배로 잡는다.
 // max_interval_multiple    REFab 두 개 사이 최대 간격 = 이 값 x **tREFIe** (tREFI 아님).
 // ★ 전 행에서 `= max_pulled_or_postponed + 1` 이다 —
 // `family_refresh_budget()` 불변식이 그것을 고정한다.
@@ -77,9 +77,9 @@ namespace Ramulator {
 //
 // 출처: [DS-SKX] LPDDR5X Spec Rev 1.0 (JEDEC C 반영) §7.5.1 **Table 239** — 원문 직접 확인.
 // ⚠ 이 문서는 JEDEC 재수록본이다. 인용은 `... (via [DS-SKX])` 로 병기할 것 —
-// LPDDR5 JEDEC 1 차 원문은 코퍼스에 없다 (E-16 / R-04 (c)).
+// LPDDR5 JEDEC 1 차 원문은 코퍼스에 없다.
 // ⚠ 원문 오타: `00010B` 행의 Refresh Interval 이 `6 x tRFFI` 로 인쇄돼 있다 (`tREFI` 오타).
-// 같은 열의 다른 12 행은 전부 `tREFI` 다. E-16 (1).
+// 같은 열의 다른 12 행은 전부 `tREFI` 다.
 // ---------------------------------------------------------------------------
 
 struct RefreshBudget {
