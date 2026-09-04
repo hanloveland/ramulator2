@@ -27,9 +27,9 @@ class DDR5VRR : public IDRAM, public Implementation {
 
     inline static const std::map<std::string, std::vector<int>> timing_presets = {
       //   name         rate   nBL  nCL nRCD   nRP  nRAS   nRC   nWR  nRTP nCWL nPPD nCCDS nCCDS_WR nCCDS_WTR nCCDL nCCDL_WR nCCDL_WTR nRRDS nRRDL nFAW nRFC1 nRFC2 nRFCsb nREFI nREFSBRD nRFM1 nRFM2 nRFMsb nDRFMab nDRFMsb nVRR nCS, tCK_ps
-      {"DDR5_3200AN",  {3200,   8,  24,  24,   24,   52,   75,   48,   12,  22,  2,    8,     8,     22+8+4,    8,     16,    22+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     30,    -1,   -1,   -1,     -1,     -1,    -1,  2,   625}},
-      {"DDR5_3200BN",  {3200,   8,  26,  26,   26,   52,   77,   48,   12,  24,  2,    8,     8,     24+8+4,    8,     16,    24+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     30,    -1,   -1,   -1,     -1,     -1,    -1,  2,   625}},
-      {"DDR5_3200C",   {3200,   8,  28,  28,   28,   52,   79,   48,   12,  26,  2,    8,     8,     26+8+4,    8,     16,    26+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     30,    -1,   -1,   -1,     -1,     -1,    -1,  2,   625}},
+      {"DDR5_3200AN",  {3200,   8,  24,  24,   24,   52,   75,   48,   12,  22,  2,    8,     8,     22+8+4,    8,     32,    22+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     48,    -1,   -1,   -1,     -1,     -1,    -1,  2,   625}},
+      {"DDR5_3200BN",  {3200,   8,  26,  26,   26,   52,   77,   48,   12,  24,  2,    8,     8,     24+8+4,    8,     32,    24+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     48,    -1,   -1,   -1,     -1,     -1,    -1,  2,   625}},
+      {"DDR5_3200C",   {3200,   8,  28,  28,   28,   52,   79,   48,   12,  26,  2,    8,     8,     26+8+4,    8,     32,    26+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     48,    -1,   -1,   -1,     -1,     -1,    -1,  2,   625}},
     };
 
     inline static const std::map<std::string, std::vector<double>> voltage_presets = {
@@ -437,17 +437,20 @@ class DDR5VRR : public IDRAM, public Implementation {
         }
       }(m_timing_vals("rate"));
 
-      constexpr int nRRDL_TABLE[3][1] = {
+            // ⚠ 이 파일은 `DDR5.cpp` 의 클론이다. 아래 값들은 그쪽과 같은 근거로 정정됐고
+      //   `scripts/check_ddr5_timing.py` (게이트 V-12) 가 세 파일을 함께 대조한다.
+      //   ⚠ 이 impl 을 쓰는 **골든이 없다** — 회귀 검사가 아니라 그 스펙 대조가 유일한 방어선이다.
+constexpr int nRRDL_TABLE[3][1] = {
       // 3200  
-        { 5, },  // x4
-        { 5, },  // x8
-        { 5, },  // x16
+        { 8, },  // x4   tRRD_L = max(8nCK, 5ns)
+        { 8, },  // x8
+        { 8, },  // x16
       };
       constexpr int nFAW_TABLE[3][1] = {
       // 3200  
-        { 40, },  // x4
-        { 32, },  // x8
-        { 32, },  // x16
+        { 32, },  // x4   1KB page
+        { 32, },  // x8   1KB page
+        { 40, },  // x16  2KB page
       };
 
       if (dq_id != -1 && rate_id != -1) {
@@ -455,14 +458,9 @@ class DDR5VRR : public IDRAM, public Implementation {
         m_timing_vals("nFAW")  = nFAW_TABLE [dq_id][rate_id];
       }
 
-      // tCCD_L_WR2 (with RMW) table
-      constexpr int nCCD_L_WR2_TABLE[1] = {
-      // 3200  
-        32,
-      };
-      if (dq_id == 0) {
-        m_timing_vals("nCCDL_WR") = nCCD_L_WR2_TABLE[rate_id];
-      }
+      // tCCD_L_WR2 (= max(16nCK,10ns)) 는 넣지 않는다 — "두 번째 WRITE 가 RMW 가 아닐 때"
+      //   적용되는데 이 모델은 RMW 를 구분하지 않는다 (`Request::Type` 이 Read/Write 둘뿐).
+      //   폭으로 대신하면 x4 의 WRITE 간격이 스펙의 절반이 된다.
 
       // Refresh timings
       // tRFC table (unit is nanosecond!)
@@ -498,7 +496,9 @@ class DDR5VRR : public IDRAM, public Implementation {
 
       m_timing_vals("nRFM1")  = m_timing_vals("nRFC1");
       m_timing_vals("nRFM2")  = m_timing_vals("nRFC2");
-      m_timing_vals("nRFMsb") = m_timing_vals("nRFCsb") * m_RH_radius;
+      // [DS-C] Table 249: tRFMsb (MIN) = tRFCsb (MIN). RH_radius 는 row-hammer
+      //   플러그인 노브이고 JEDEC tRFM 정의와 무관하다.
+      m_timing_vals("nRFMsb") = m_timing_vals("nRFCsb");
 
       const int nVRR_base_ns = 60;   // Taken from DDR5 DRFM
       m_timing_vals("nVRR") = JEDEC_rounding_DDR5(nVRR_base_ns * m_RH_radius * 2, tCK_ps);

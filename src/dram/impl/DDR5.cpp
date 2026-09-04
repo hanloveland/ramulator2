@@ -6,7 +6,6 @@ namespace Ramulator {
 class DDR5 : public IDRAM, public Implementation {
   RAMULATOR_REGISTER_IMPLEMENTATION(IDRAM, DDR5, "DDR5", "DDR5 Device Model")
   private:
-    int m_RH_radius = -1;
 
 
   public:
@@ -28,9 +27,9 @@ class DDR5 : public IDRAM, public Implementation {
 
     inline static const std::map<std::string, std::vector<int>> timing_presets = {
       //   name         rate   nBL  nCL nRCD   nRP  nRAS   nRC   nWR  nRTP nCWL nPPD nCCDS nCCDS_WR nCCDS_WTR nCCDL nCCDL_WR nCCDL_WTR nRRDS nRRDL nFAW nRFC1 nRFC2 nRFCsb nREFI nREFSBRD nRFM1 nRFM2 nRFMsb nDRFMab nDRFMsb nCS, tCK_ps
-      {"DDR5_3200AN",  {3200,   8,  24,  24,   24,   52,   75,   48,   12,  22,  2,    8,     8,     22+8+4,    8,     16,    22+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     30,    -1,   -1,   -1,     -1,     -1,    2,   625}},
-      {"DDR5_3200BN",  {3200,   8,  26,  26,   26,   52,   77,   48,   12,  24,  2,    8,     8,     24+8+4,    8,     16,    24+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     30,    -1,   -1,   -1,     -1,     -1,    2,   625}},
-      {"DDR5_3200C",   {3200,   8,  28,  28,   28,   52,   79,   48,   12,  26,  2,    8,     8,     26+8+4,    8,     16,    26+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     30,    -1,   -1,   -1,     -1,     -1,    2,   625}},
+      {"DDR5_3200AN",  {3200,   8,  24,  24,   24,   52,   75,   48,   12,  22,  2,    8,     8,     22+8+4,    8,     32,    22+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     48,    -1,   -1,   -1,     -1,     -1,    2,   625}},
+      {"DDR5_3200BN",  {3200,   8,  26,  26,   26,   52,   77,   48,   12,  24,  2,    8,     8,     24+8+4,    8,     32,    24+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     48,    -1,   -1,   -1,     -1,     -1,    2,   625}},
+      {"DDR5_3200C",   {3200,   8,  28,  28,   28,   52,   79,   48,   12,  26,  2,    8,     8,     26+8+4,    8,     32,    26+8+16,   8,   -1,   -1,  -1,   -1,   -1,    -1,     48,    -1,   -1,   -1,     -1,     -1,    2,   625}},
     };
 
     inline static const std::map<std::string, std::vector<double>> voltage_presets = {
@@ -375,6 +374,16 @@ class DDR5 : public IDRAM, public Implementation {
       bool preset_provided = false;
       if (auto preset_name = param_group("timing").param<std::string>("preset").optional()) {
         if (timing_presets.count(*preset_name) > 0) {
+          // ⚠ preset 벡터가 `m_timings` 보다 짧으면 **조용히 배열 밖을 읽는다**
+          //   (`SpecLUT` 의 경계 검사가 실제 벡터 길이가 아니라 ImplDef 크기를 보기 때문 —
+          //   spec.h:205, :223). 그리고 이 defect class 는 여기서 **실제로 세 번 일어났다**:
+          //   `m_timings` 가 DDR5 32 · DDR5-VRR 33 · DDR5-RVRR 35 로 갈라져 있다.
+          if (timing_presets.at(*preset_name).size() != m_timings.size()) {
+            throw ConfigurationError(
+                "Timing preset \"{}\" has {} values but {} declares {} timings!",
+                *preset_name, timing_presets.at(*preset_name).size(),
+                get_name(), m_timings.size());
+          }
           m_timing_vals = timing_presets.at(*preset_name);
           preset_provided = true;
         } else {
@@ -409,32 +418,58 @@ class DDR5 : public IDRAM, public Implementation {
         }
       }(m_timing_vals("rate"));
 
+      // tRRD_L = max(8nCK, 5ns) (JESD79-5 Table 406 "ACTIVATE to ACTIVATE command
+      //   delay to same bank group"). 3200 에서 5 ns / 0.625 ns = 8 nCK 이므로 8 이다.
+      //   ⚠ 이 표는 **사이클** 단위다. ns 숫자를 그대로 넣으면 1.6 배 낙관이 된다.
+      //   ⚠ 그리고 그 오류는 워크로드로 관측되지 않는다 — bankgroup 레벨 nRRDL 이
+      //     rank 레벨 nRRDS(8) 에 가려지기 때문이다. 그래서 아래 check_timing_anchors()
+      //     의 절대 시간 앵커가 유일한 방어선이다.
       constexpr int nRRDL_TABLE[3][1] = {
       // 3200  
-        { 5, },  // x4
-        { 5, },  // x8
-        { 5, },  // x16
+        { 8, },  // x4
+        { 8, },  // x8
+        { 8, },  // x16
       };
-      constexpr int nFAW_TABLE[3][1] = {
-      // 3200  
-        { 40, },  // x4
-        { 32, },  // x8
-        { 32, },  // x16
-      };
+      // tFAW,1K = max(32nCK, ...) / tFAW,2K = max(40nCK, ...) (JESD79-5 Table 406).
+      //
+      //   ⚠ **키는 폭이 아니라 page size 다.** 표준 org preset 에서는 둘이 일치하지만
+      //     (x4/x8 = 1KB, x16 = 2KB — Micron 16Gb Rev A Table 2 / 24Gb Rev C Table 2),
+      //     `column` 은 YAML 로 자유롭게 줄 수 있으므로 **일치가 보장되지 않는다.**
+      //     실측: `dq:4, column:4096`(= 2KB) 을 폭으로 가르면 13.2 % 낙관,
+      //           `dq:16, column:512`(= 1KB) 은 14.0 % 비관이 된다.
+      //     -> page size 를 org 에서 직접 유도한다. 위 density 정합 검사가 쓰는 것과 같은 곱이다.
+      const long page_bytes =
+          (long)m_organization.count[m_levels["column"]] * m_organization.dq / 8;
+      if (page_bytes != 1024 && page_bytes != 2048) {
+        throw ConfigurationError(
+            "In \"{}\", derived page size {} B (column {} x dq {} / 8) is neither 1KB nor 2KB. "
+            "JEDEC DDR5 defines tFAW and tRRD for those two page sizes only.",
+            get_name(), page_bytes, m_organization.count[m_levels["column"]], m_organization.dq);
+      }
+      constexpr int nFAW_BY_PAGE[2] = { 32, 40 };   // [0] = 1KB, [1] = 2KB
 
       if (dq_id != -1 && rate_id != -1) {
         m_timing_vals("nRRDL") = nRRDL_TABLE[dq_id][rate_id];
-        m_timing_vals("nFAW")  = nFAW_TABLE [dq_id][rate_id];
       }
+      // nFAW 는 rate 표가 아니라 page size 가 정하므로 rate_id 와 무관하게 채운다.
+      m_timing_vals("nFAW") = nFAW_BY_PAGE[page_bytes == 2048 ? 1 : 0];
 
-      // tCCD_L_WR2 (with RMW) table
-      constexpr int nCCD_L_WR2_TABLE[1] = {
-      // 3200  
-        32,
-      };
-      if (dq_id == 0) {
-        m_timing_vals("nCCDL_WR") = nCCD_L_WR2_TABLE[rate_id];
-      }
+      // ⚠ **`tCCD_L_WR2` 는 이 모델에 넣지 않는다.**
+      //
+      //   JESD79-5 Table 406 은 두 파라미터를 따로 준다:
+      //       tCCD_L_WR  = max(32nCK, 20ns)   — WRITE -> WRITE, same bank group
+      //       tCCD_L_WR2 = max(16nCK, 10ns)   — **두 번째 WRITE 가 RMW 가 아닐 때**
+      //   `:588` 의 `{bankgroup, WR/WRA -> WR/WRA}` 제약이 구동하는 것은 **전자**다.
+      //
+      //   후자를 x4 에만 대입하던 코드가 있었다 (x4 는 Write DM 을 지원하지 않으므로
+      //   RMW 가 없다는 해석). 그러나 **이 모델은 RMW 를 구분하지 않는다** —
+      //   `Request::Type` 이 `Read`/`Write` 둘뿐이고 트리 어디에도 RMW 개념이 없다.
+      //   구분되지 않는 조건을 폭으로 대신할 수는 없으므로, 그 대입은 x4 의
+      //   WRITE 간격을 스펙의 **절반**으로 만드는 것과 같다 (10 ns vs 20 ns).
+      //   아래 절대 시간 앵커가 정확히 그것을 잡는다.
+      //
+      //   -> x4 도 preset 의 `nCCDL_WR`(= tCCD_L_WR)을 그대로 쓴다.
+      //      RMW 를 실제로 구분하게 되면 그때 `nCCDL_WR2` 필드를 따로 만들 것.
 
       // Refresh timings
       // tRFC table (unit is nanosecond!)
@@ -461,7 +496,24 @@ class DDR5 : public IDRAM, public Implementation {
         }
       }(m_organization.density);
 
-      m_RH_radius = param<int>("RH_radius").desc("The number of rows to refresh on each side").default_val(2);
+      m_BRC = param_group("RFM").param<int>("BRC").default_val(2);
+
+      // ⚠ 아래 refresh 표 조회는 전부 `density_id` 로 인덱싱한다. 표에 없는 밀도는 -1 이므로
+      //   검사 없이 쓰면 배열 밖을 읽고, 그 값이 그대로 refresh 타이밍이 된다 — 오류도 경고도
+      //   없어서 4 Gb / 24 Gb / 64 Gb 가 **같은 사이클 수**를 낸다 (실측).
+      //
+      //   ⚠⚠ 그렇다고 여기서 **던지면 안 된다.** 사용자 오버라이드 루프는 30 줄 아래에 있고,
+      //     `params/ddr5_timing.csv` 의 24 Gb 행처럼 refresh 타이밍을 **전부 YAML 로 주는**
+      //     정당한 구성이 실재한다. 여기서 던지면 그 구성이 죽는다.
+      //     -> 표에 없으면 **채우지 않고 -1 로 남긴다.** 사용자가 주면 그 값이 쓰이고,
+      //        안 주면 아래의 "timing ... is not specified!" 검사가 정확한 이름으로 잡는다.
+      if (density_id == -1) {
+        std::cout << fmt::format(
+            "[{}] Density {} Mb is not in the JEDEC refresh table "
+            "(8/16/32 Gb). nRFC1/nRFC2/nRFCsb/nREFI/nDRFMab/nDRFMsb must be given "
+            "under `timing:` or initialization will fail.\n",
+            get_name(), m_organization.density);
+      } else {
 
       m_timing_vals("nRFC1")  = JEDEC_rounding_DDR5(tRFC_TABLE[0][density_id], tCK_ps);
       m_timing_vals("nRFC2")  = JEDEC_rounding_DDR5(tRFC_TABLE[1][density_id], tCK_ps);
@@ -470,7 +522,13 @@ class DDR5 : public IDRAM, public Implementation {
 
       m_timing_vals("nRFM1")  = m_timing_vals("nRFC1");
       m_timing_vals("nRFM2")  = m_timing_vals("nRFC2");
-      m_timing_vals("nRFMsb") = m_timing_vals("nRFCsb") * m_RH_radius;
+      // JESD79-5 Table 249 "tRFM Parameters": tRFMsb (MIN) = tRFCsb (MIN).
+      //   위 두 줄(nRFM1/nRFM2)과 같은 규칙이다.
+      //   이전 판은 여기에 `RH_radius` 를 곱했다 — 그것은 row-hammer 축의 노브이고
+      //   JEDEC 의 tRFM 정의와 무관하다. 곱을 없애면서 그 파라미터를 읽는 곳이 이 impl 에
+      //   하나도 남지 않으므로 선언과 `param<int>("RH_radius")` 도 함께 제거했다
+      //   (값만 받고 아무 일도 하지 않는 노브를 남기지 않기 위해).
+      m_timing_vals("nRFMsb") = m_timing_vals("nRFCsb");
 
       // tRRF table (unit is nanosecond!)
       constexpr int tRRFsb_TABLE[2][3] = {
@@ -478,9 +536,9 @@ class DDR5 : public IDRAM, public Implementation {
         { 70,  70,  70 }, // tRRFab
         { 60,  60,  60 }, // tRRFsb
       };
-      m_BRC = param_group("RFM").param<int>("BRC").default_val(2);
       m_timing_vals("nDRFMab") = 2 * m_BRC * JEDEC_rounding_DDR5(tRRFsb_TABLE[0][density_id], tCK_ps);
       m_timing_vals("nDRFMsb") = 2 * m_BRC * JEDEC_rounding_DDR5(tRRFsb_TABLE[1][density_id], tCK_ps);
+      }   // density_id != -1
 
 
       // Overwrite timing parameters with any user-provided value
@@ -503,6 +561,39 @@ class DDR5 : public IDRAM, public Implementation {
           throw ConfigurationError("In \"{}\", timing {} is not specified!", get_name(), m_timings(i));
         }
       }      
+
+      // ---- 절대 시간 앵커 --------------------------------------------------
+      //
+      // ⚠⚠ **관계식 불변식(nRRDL >= nRRDS 같은)은 스케일 불변이라, ns 숫자를 사이클
+      //   필드에 넣은 결함을 잡지 못한다.** 이 파일에 그 결함이 실제로 셋 있었다:
+      //   `nRRDL` 에 5, `nREFSBRD` 에 30, `nCCDL_WR` 에 16(= 다른 파라미터의 값).
+      //   그리고 그중 `nRRDL` 은 rank 레벨 `nRRDS` 에 가려져 **어떤 워크로드로도
+      //   관측되지 않았다** — 5/8/16/32 가 전부 같은 사이클 수를 냈다.
+      //   관측 불가능한 값은 골든으로도 지킬 수 없으므로, 유일한 방어선은
+      //   "이 사이클 수가 스펙의 ns 하한을 만족하는가" 를 직접 보는 것이다.
+      //
+      // 비교 기준은 `tCK_ps` 를 곱한 **피코초**이고, 하한에 JEDEC 의 보정 계수
+      // 0.997 을 적용한다 — 규격 tCK 가 1 ps 로 내림된 값이라 정확히 그만큼의
+      // 여유가 필요하기 때문이다 (`JEDEC_rounding_DDR5` 와 같은 규약).
+      {
+        auto anchor = [&](const char* name, float min_ns) {
+          const long got_ps  = (long)m_timing_vals(name) * tCK_ps;
+          const long want_ps = (long)(min_ns * 1000) * 997 / 1000;
+          if (got_ps < want_ps) {
+            throw ConfigurationError(
+                "In \"{}\", {} = {} nCK is {} ps at tCK {} ps, below the JEDEC minimum "
+                "{} ns. A nanosecond value in a cycle field produces exactly this.",
+                get_name(), name, m_timing_vals(name), got_ps, tCK_ps, min_ns);
+          }
+        };
+        anchor("nRRDL",    5.0f);    // tRRD_L    = max(8nCK,  5ns)
+        anchor("nCCDL",    5.0f);    // tCCD_L    = max(8nCK,  5ns)
+        anchor("nCCDL_WR", 20.0f);   // tCCD_L_WR = max(32nCK, 20ns)
+        anchor("nRTP",     7.5f);    // tRTP      = max(12nCK, 7.5ns)
+        anchor("nWR",      30.0f);   // tWR       = 30 ns
+        anchor("nREFSBRD", 30.0f);   // tREFSBRD  = 30 ns
+        anchor("nRAS",     32.0f);   // tRAS(min) = 32 ns  (전 speed bin 공통)
+      }
 
       // Set read latency
       m_read_latency = m_timing_vals("nCL") + m_timing_vals("nBL");
@@ -657,6 +748,18 @@ class DDR5 : public IDRAM, public Implementation {
 
       if (auto preset_name = param_group("voltage").param<std::string>("preset").optional()) {
         if (voltage_presets.count(*preset_name) > 0) {
+          // ⚠ preset 벡터가 `m_voltages` 보다 짧으면 **조용히 배열 밖을 읽는다.**
+          //   `SpecLUT::operator=` 는 preset 길이로 `assign` 하는데
+          //   `SpecLUT::operator[](int)` 의 경계 검사는 실제 벡터 길이가 아니라
+          //   `m_key_def->size()`(= ImplDef 크기)를 보기 때문이다 (spec.h:205, :223).
+          //   이름 조회 경로(`operator[](string_view)`)는 경계 검사조차 없다.
+          //   -> 레일을 추가하고 preset 을 안 늘리면 예외도 경고도 없이 힙 밖을 읽는다.
+          if (voltage_presets.at(*preset_name).size() != m_voltages.size()) {
+            throw ConfigurationError(
+                "Voltage preset \"{}\" has {} values but {} declares {} rails!",
+                *preset_name, voltage_presets.at(*preset_name).size(),
+                get_name(), m_voltages.size());
+          }
           m_voltage_vals = voltage_presets.at(*preset_name);
         } else {
           throw ConfigurationError("Unrecognized voltage preset \"{}\" in {}!", *preset_name, get_name());
@@ -667,9 +770,38 @@ class DDR5 : public IDRAM, public Implementation {
 
       if (auto preset_name = param_group("current").param<std::string>("preset").optional()) {
         if (current_presets.count(*preset_name) > 0) {
+          // 위 전압 preset 과 같은 이유의 길이 검사 (spec.h:205, :223).
+          if (current_presets.at(*preset_name).size() != m_currents.size()) {
+            throw ConfigurationError(
+                "Current preset \"{}\" has {} values but {} declares {} current terms!",
+                *preset_name, current_presets.at(*preset_name).size(),
+                get_name(), m_currents.size());
+          }
           m_current_vals = current_presets.at(*preset_name);
         } else {
           throw ConfigurationError("Unrecognized current preset \"{}\" in {}!", *preset_name, get_name());
+        }
+      }
+
+      // ⚠ preset 을 주지 않으면 `m_voltage_vals`/`m_current_vals` 가 **전부 -1 로 남는다.**
+      //   그리고 `(-1 V) x (-1 mA)` 는 **양수**라 결과가 그럴듯해 보인다 (실측: total_energy 가
+      //   정상의 1/80). 타이밍 쪽에는 `-1 -> "is not specified!"` 검사가 있는데 전력 쪽에는
+      //   없었다 — 이름 조회 경로(`SpecLUT::operator[](string_view)`)는 경계 검사조차 없으므로
+      //   개별 값을 YAML 로 주는 것도 불가능하다 (조용히 무시된다).
+      for (int i = 0; i < m_voltage_vals.size(); i++) {
+        if (m_voltage_vals(i) == -1) {
+          throw ConfigurationError(
+              "In \"{}\", drampower is enabled but voltage {} is unset. "
+              "Set `voltage: {{preset: ...}}` — individual values are not read.",
+              get_name(), m_voltages(i));
+        }
+      }
+      for (int i = 0; i < m_current_vals.size(); i++) {
+        if (m_current_vals(i) == -1) {
+          throw ConfigurationError(
+              "In \"{}\", drampower is enabled but current {} is unset. "
+              "Set `current: {{preset: ...}}` — individual values are not read.",
+              get_name(), m_currents(i));
         }
       }
 
