@@ -63,6 +63,29 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     //   히스토그램으로 쌓아 분위수를 낸다.
     // ⚠ 고정 폭(1 cycle) 버킷이다 — 샘플링이 아니라 **전수 집계**이므로
     //   분위수가 근사값이 아니다 (범위 밖은 마지막 버킷에 쌓을 뿐).
+    // ---- 버퍼드 DIMM (RDIMM / LRDIMM / MRDIMM) 의 버퍼 지연 -------------------
+    //
+    // 모듈 위의 버퍼는 두 경로에 각각 붙는다:
+    //   RCD  (RDIMM · LRDIMM · MRDIMM 전부)  — 명령/주소 경로
+    //   DB   (LRDIMM) · MDB (MRDIMM)          — 데이터 경로
+    // 두 지연은 **모든 명령과 모든 데이터에 균일하게** 걸린다. 균일한 지연은
+    // 명령 사이의 **상대** 타이밍(tRCD·tRP·tCCD·tRRD·tFAW)을 바꾸지 않으므로
+    // 뱅크 충돌·행 정책·스케줄러 동작이 전부 불변이고, 따라서 **대역폭에 영향이 없다.**
+    // 바뀌는 것은 요청 하나의 왕복 지연뿐이다 — 읽기는 RCD 로 나가서 DB 로 돌아온다.
+    //
+    // ⚠ 그래서 이 모델은 두 지연을 **반환 시점에 더하는 상수 하나**로 합친다.
+    //   명령을 실제로 늦게 발행하지 않는다 — 균일 지연에서는 그것이 관측 불가능한
+    //   차이이고(전 명령이 같이 밀린다), 늦게 발행하면 오히려 refresh 정렬 같은
+    //   절대 시각 의존 동작에 인공적인 차이를 만든다.
+    //   -> **대역폭 중립 · 지연 정확**이 이 근사의 정확한 성격이다.
+    //
+    // ⚠ 기본값 0 이다. 버퍼 없는 모듈(UDIMM · SODIMM · SOCAMM)이 기본이고,
+    //   버퍼를 모델링하려면 config 가 **명시적으로** 값을 줘야 한다.
+    float m_rcd_delay_ns = 0.0f;      // C/A 경로 (RCD / MRCD)
+    float m_db_delay_ns = 0.0f;       // 데이터 경로 (DB / MDB). 버퍼 없는 RDIMM 은 0
+    Clk_t m_buffer_delay = 0;         // 위 둘의 합을 사이클로 올림한 값
+    size_t s_buffer_delay = 0;        // stat — 결과 파일만 보고도 버퍼 유무를 알 수 있게
+
     static constexpr size_t LAT_BUCKETS = 4096;
     std::vector<uint32_t> m_lat_hist;
     size_t s_lat_overflow = 0;      // 범위를 넘어 마지막 버킷에 쌓인 수
@@ -79,6 +102,18 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           .desc("Stall the whole channel when the priority buffer head is not ready "
                 "(upstream behaviour). Set false to evaluate per-bank maintenance.")
           .default_val(true);
+
+      // ⚠ 단위는 **ns** 다. 버퍼 전파지연은 실리콘 특성이라 데이터율과 무관한 절대 시간이고
+      //   (Samsung DDR5 RDIMM Table 9: tPDM 0.95~1.25 ns), 사이클로 주면 rate 를 바꿀 때마다
+      //   손으로 환산해야 해서 `nRRDL` 에 ns 를 넣었던 것과 같은 실수를 부른다.
+      m_rcd_delay_ns = param<float>("rcd_delay_ns")
+          .desc("Registering clock driver propagation delay on the command/address path, "
+                "in ns. 0 = no buffer (UDIMM/SODIMM/SOCAMM).")
+          .default_val(0.0f);
+      m_db_delay_ns = param<float>("db_delay_ns")
+          .desc("Data buffer propagation delay on the data path, in ns. 0 for RDIMM "
+                "(register only); nonzero for LRDIMM (DB) and MRDIMM (MDB).")
+          .default_val(0.0f);
 
       m_scheduler = create_child_ifce<IScheduler>();
       m_refresh = create_child_ifce<IRefreshManager>();    
@@ -102,6 +137,18 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       s_read_row_hits_per_core.resize(m_num_cores, 0);
       s_read_row_misses_per_core.resize(m_num_cores, 0);
       s_read_row_conflicts_per_core.resize(m_num_cores, 0);
+
+      // ns -> 사이클. **올림**이다 — 지연은 하한이므로 모자라게 잡으면 안 된다.
+      //   ⚠ JEDEC 의 0.997 보정 반올림을 쓰지 않는다. 그 보정은 규격 tCK 를 1 ps 로
+      //     내림한 데서 오는 오차를 상쇄하려는 것이고 **JEDEC 이 정의한 DRAM 타이밍**에만
+      //     적용된다. 버퍼 전파지연은 부품 데이터시트의 실측 상한이지 규격 타이밍이 아니다.
+      if (m_rcd_delay_ns > 0.0f || m_db_delay_ns > 0.0f) {
+        const int tCK_ps = m_dram->m_timing_vals("tCK_ps");
+        const double total_ps = (double)(m_rcd_delay_ns + m_db_delay_ns) * 1000.0;
+        m_buffer_delay = (Clk_t)std::ceil(total_ps / (double)tCK_ps);
+      }
+      s_buffer_delay = (size_t)m_buffer_delay;
+      register_stat(s_buffer_delay).name("buffer_delay_cycles_{}", m_channel_id);
 
       register_stat(s_prio_block_cycles).name("prio_block_cycles_{}", m_channel_id);
 
@@ -239,7 +286,9 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         // If we are issuing the last command, set depart clock cycle and move the request to the pending queue
         if (req_it->command == req_it->final_command) {
           if (req_it->type_id == Request::Type::Read) {
-            req_it->depart = m_clk + m_dram->m_read_latency;
+            // + m_buffer_delay: 명령이 RCD 를, 데이터가 DB/MDB 를 통과하는 왕복 상수.
+            //   버퍼가 없으면 0 이므로 기존 동작과 **비트 동일**하다.
+            req_it->depart = m_clk + m_dram->m_read_latency + m_buffer_delay;
             pending.push_back(*req_it);
           } else if (req_it->type_id == Request::Type::Write) {
             // TODO: Add code to update statistics
