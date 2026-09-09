@@ -417,6 +417,17 @@ inline static const std::map<int, RefreshSpec> refresh_by_density = {
   { 32768, { 380,  190,  90,  380,  260}},  // [DS] JESD209-5C T240 (via [DS-SKX] SK hynix H58G56CK8BX146 Rev 1.0 2024-03 (Jedec C 재수록)) — ⚠ **채널당 32 Gb** 행이다 — 이 행에 대응하는 출하 부품은 아직 없다. ⚠ 'monolithic 32Gb 샘플 출하' 같은 부품 발표를 이 행의 근거로 쓰지 말 것 — 그런 부품은 **32 Gb/package** 이고 채널당은 8 Gb 다 (org.csv:46 LPDDR5X_pkg_x64_4ch_1r_8Gb). 실물 대조: [DS-A] Y52Q 512M64 = 32 Gb/package -> Table 4 'Density per channel 8Gb' -> Table 5 tRFCab **210**. [DS-D] Y5BP 768M32 = 24 Gb/package -> die 12 Gb -> tRFCab **280**. 그 발표를 근거로 삼으면 refresh 비용을 380/210 = **1.81 배** 과대계상한다. ⚠ 채널 구성(x16 1ch vs x32 2ch)이 380 vs 280 을 가르는 부분은 [EST] 다
 };
 
+// E-DVFSC 활성 시의 표 (Table 240 NOTE 5). 정상 표와 **같은 밀도를 다른 값으로**
+//   준다 — 그래서 별도 맵이다. 8/12/16/24/32 Gb 만 있고 그 아래는 원문에 없다.
+inline static const std::map<int, RefreshSpec> refresh_by_density_edvfsc = {
+  //  density_Mb   tRFCab tRFCpb tPBR2PBR  tRFMab tRFMpb
+  {  8192, { 230,  130, 100,  230,  170}},  // [DS] [DS-SKX] JESD209-5C Table 240 NOTE 5 — tRFMpb 만 정상 표와 동일
+  { 12288, { 300,  150, 100,  300,  190}},  // [DS] [DS-SKX] JESD209-5C Table 240 NOTE 5
+  { 16384, { 300,  150, 100,  300,  190}},  // [DS] [DS-SKX] JESD209-5C Table 240 NOTE 5
+  { 24576, { 410,  205, 100,  410,  260}},  // [DS] [DS-SKX] JESD209-5C Table 240 NOTE 5
+  { 32768, { 410,  205, 100,  410,  260}},  // [DS] [DS-SKX] JESD209-5C Table 240 NOTE 5 — ⚠ 32 Gb 행의 단서는 정상 표 32768 행과 같다
+};
+
 // --- 데이터율 x WCK:CK 조합 — params/timing_speedpoint.csv ---------------
 // ---------------------------------------------------------------------------
 // 데이터율 + WCK:CK 조합. 코어 타이밍은 timing_core.csv 에서 파생되므로

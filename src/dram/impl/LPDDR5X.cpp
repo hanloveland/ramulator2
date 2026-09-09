@@ -232,6 +232,11 @@ class LPDDR5X : public IDRAM, public Implementation {
     bool   m_voltage_overridden = false;
     bool   m_operating_point_mismatch = false;
     int    m_idd_set_edvfsc = 0;
+    // refresh 표 변이. `timing.refresh_variant` 가 정한다 (nominal | edvfsc).
+    //   ⚠ IDD preset 의 E-DVFSC 여부는 `set_powers()` 에서야 정해지는데 refresh 타이밍은
+    //     그보다 앞선 `set_timing_vals()` 에서 필요하다. 그래서 **추론하지 않고 명시로 받는다** —
+    //     그리고 둘이 어긋나면 아래 AUD-CODE-05 검사가 잡는다.
+    int    m_refresh_variant_edvfsc = 0;
     // E-DVFSC + refresh 조합의 명시적 탈출구.
     //   기본 false — 켜면 그 실행의 refresh 수치는 전부 [EST] 다.
     bool   m_allow_edvfsc_refresh = false;
@@ -940,22 +945,19 @@ class LPDDR5X : public IDRAM, public Implementation {
        *******************************************************************/
       // 술어는 **실제 refresh 구간이 생겼는가** 다 (`refreshing_cycles`). 횟수 카운터는
       //   `PowerStats` 에 없고, 어차피 "구간이 생겼다" 가 정확히 우리가 막으려는 조건이다.
-      if (m_idd_set_edvfsc && !m_allow_edvfsc_refresh && ps.refreshing_cycles > 0) {
+      if (ps.refreshing_cycles > 0 && !m_allow_edvfsc_refresh
+          && m_idd_set_edvfsc != m_refresh_variant_edvfsc) {
         throw ConfigurationError(
-            "{} [AUD-CODE-05]: rank {} spent {} cycles in refresh while using the "
-            "Enhanced DVFSC IDD preset. E-DVFSC has its OWN refresh timings and they are "
-            "NOT in params/timing_refresh.csv - only in its header comment. This run used "
-            "the non-E-DVFSC table and therefore understates refresh cost by 8.7 % "
-            "(tRFCab 210 vs 230 ns), 7.7 % (tRFCpb 120 vs 130) and 10 % (tPBR2PBR 90 vs "
-            "100). The E-DVFSC values are tRFCab 230/300/300/410/410, tRFCpb "
-            "130/150/150/205/205, tPBR2PBR 100, tRFMab 230/300/300/410/410, tRFMpb "
-            "170/190/190/260/260 ns for 8/12/16/24/32 Gb ([DS-SKX] Table 240 NOTE 5 rows). "
-            "Either use RefreshManager: NoRefresh (what the lp5x_power_edvfsc golden does), "
-            "or add a variant column to timing_refresh.csv and load those rows. "
+            "{} [AUD-CODE-05]: rank {} spent {} cycles in refresh with mismatched operating "
+            "points - the IDD preset is {}E-DVFSC but timing.refresh_variant is '{}'. "
+            "E-DVFSC has its own refresh timings (JESD209-5C Table 240 NOTE 5): at 8 Gb "
+            "tRFCab 230 vs 210 ns, tRFCpb 130 vs 120, tPBR2PBR 100 vs 90 - so the wrong "
+            "table misstates refresh cost by 8.7 / 7.7 / 10 %. Set BOTH to the same operating "
+            "point: an E-DVFSC current preset with timing.refresh_variant: edvfsc, or neither. "
             "current.allow_edvfsc_refresh_mismatch: true overrides this and makes every "
             "refresh figure from the run [EST].",
-            get_name(), ps.rank_id,
-            (long long)ps.refreshing_cycles);
+            get_name(), ps.rank_id, (long long)ps.refreshing_cycles,
+            m_idd_set_edvfsc ? "" : "not ", m_refresh_variant_edvfsc ? "edvfsc" : "nominal");
       }
 
       if (ps.self_refresh_cycles) {
@@ -2227,16 +2229,34 @@ class LPDDR5X : public IDRAM, public Implementation {
       m_tREFI_ns_base   = tREFI_ns;
       m_tREFIpb_ns_base = tREFIpb_ns;
 
-      auto ref_it = refresh_by_density.find(m_organization.density);
-      if (ref_it == refresh_by_density.end()) {
+      // refresh 표 변이 선택. E-DVFSC 는 **같은 밀도를 다른 값으로** 주므로 별도 맵이다
+      //   (Table 240 NOTE 5, `params/timing_refresh.csv` 의 `variant` 컬럼).
+      const std::string rv =
+          param_group("timing").param<std::string>("refresh_variant")
+              .desc("Refresh timing table variant: 'nominal' or 'edvfsc' "
+                    "(JESD209-5C Table 240 NOTE 5, applied when Enhanced DVFSC is enabled).")
+              .default_val(std::string("nominal"));
+      if (rv != "nominal" && rv != "edvfsc") {
+        throw ConfigurationError(
+            "{}: timing.refresh_variant must be 'nominal' or 'edvfsc', got \"{}\"",
+            get_name(), rv);
+      }
+      m_refresh_variant_edvfsc = (rv == "edvfsc") ? 1 : 0;
+      const auto& ref_map = m_refresh_variant_edvfsc ? refresh_by_density_edvfsc
+                                                     : refresh_by_density;
+
+      auto ref_it = ref_map.find(m_organization.density);
+      if (ref_it == ref_map.end()) {
         // -1 반환 금지: 이전 구현은 배열 음수 인덱싱으로 조용히 UB 가 되었다.
+        //   ⚠ E-DVFSC 표는 8/12/16/24/32 Gb 만 있다. 그 아래 밀도로 edvfsc 를 고르면
+        //     여기서 실패해야 한다 — 정상 표로 조용히 되돌아가면 과소계상이 재발한다.
         std::string supported;
-        for (const auto& [d, _] : refresh_by_density) {
+        for (const auto& [d, _] : ref_map) {
           supported += (supported.empty() ? "" : "/") + std::to_string(d);
         }
         throw ConfigurationError(
-            "{}: unsupported chip density {} Mb (supported: {})",
-            get_name(), m_organization.density, supported);
+            "{}: unsupported chip density {} Mb for refresh_variant '{}' (supported: {})",
+            get_name(), m_organization.density, rv, supported);
       }
       const auto& rs = ref_it->second;
 
