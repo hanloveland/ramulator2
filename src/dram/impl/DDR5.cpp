@@ -35,11 +35,21 @@ class DDR5 : public IDRAM, public Implementation {
     inline static const std::map<std::string, std::vector<double>> voltage_presets = {
       //   name          VDD      VPP
       {"Default",       {1.1,     1.8}},
+// `params/ddr5_idd.csv` 에서 생성된 [DS] preset. Default 는 upstream 값 그대로 둔다.
+#define DDR5_POWER_PRESET_VOLTAGE
+#include "dram/impl/DDR5_power_presets.inc"
+#undef DDR5_POWER_PRESET_VOLTAGE
     };
 
     inline static const std::map<std::string, std::vector<double>> current_presets = {
       // name           IDD0  IDD2N   IDD3N   IDD4R   IDD4W   IDD5B   IPP0  IPP2N  IPP3N  IPP4R  IPP4W  IPP5B
+      // ⚠ upstream 의 유일한 preset. **어느 데이터시트와도 맞지 않는다** —
+      //   같은 항목의 [DS] 값(24Gb x4 @6400)은 IDD3N 90 / IDD4R 248 / IPP4W 22 다.
+      //   골든이 이 값을 고정하고 있으므로 그대로 두고, 아래에 [DS] 를 **추가**한다.
       {"Default",       {60,   50,     55,     145,    145,    362,     3,    3,     3,     3,     3,     48}},
+#define DDR5_POWER_PRESET_CURRENT
+#include "dram/impl/DDR5_power_presets.inc"
+#undef DDR5_POWER_PRESET_CURRENT
     };
   /************************************************
    *                Organization
