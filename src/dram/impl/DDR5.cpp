@@ -844,6 +844,12 @@ class DDR5 : public IDRAM, public Implementation {
 
       m_powers[m_levels["rank"]][m_commands["ACT"]] = Lambdas::Power::Rank::ACT<DDR5>;
       m_powers[m_levels["rank"]][m_commands["PRE"]] = Lambdas::Power::Rank::PRE<DDR5>;
+      // [E-37] RDA/WRA 는 자동 precharge 로 뱅크를 닫는다
+      //   (`m_actions[bank][RDA] = Action::Bank::PRE`). 랭크 전력 람다가 없으면
+      //   closed-row 정책에서 랭크가 **영원히 active 로 남아** 배경이 과다 계상된다.
+      //   기존 골든은 전부 OpenRowPolicy 라 값이 바뀌지 않는다.
+      m_powers[m_levels["rank"]][m_commands["RDA"]] = Lambdas::Power::Rank::PRE<DDR5>;
+      m_powers[m_levels["rank"]][m_commands["WRA"]] = Lambdas::Power::Rank::PRE<DDR5>;
       m_powers[m_levels["rank"]][m_commands["PREA"]] = Lambdas::Power::Rank::PREA<DDR5>;
       m_powers[m_levels["rank"]][m_commands["REFab"]] = Lambdas::Power::Rank::REFab<DDR5>;
       m_powers[m_levels["rank"]][m_commands["REFab_end"]] = Lambdas::Power::Rank::REFab_end<DDR5>;
@@ -866,6 +872,10 @@ class DDR5 : public IDRAM, public Implementation {
         register_stat(power_stat.total_cmd_energy).name("total_cmd_energy_rank{}", power_stat.rank_id);
         register_stat(power_stat.total_energy).name("total_energy_rank{}", power_stat.rank_id);
         register_stat(power_stat.act_background_energy).name("act_background_energy_rank{}", power_stat.rank_id);
+        // [E-37] 새 모델의 입력을 **보이게 둔다.** 조건부로 등록하지 않는다 —
+        //   값이 결과 파일에 있어야 "0 이다" 와 "이 stat 을 모르는 옛 바이너리다" 가
+        //   구분된다 (`buffer_delay_cycles` 와 같은 규약).
+        register_stat(power_stat.open_bank_cycles).name("open_bank_cycles_rank{}", power_stat.rank_id);
         register_stat(power_stat.pre_background_energy).name("pre_background_energy_rank{}", power_stat.rank_id);
         register_stat(power_stat.active_cycles).name("active_cycles_rank{}", power_stat.rank_id);
         register_stat(power_stat.idle_cycles).name("idle_cycles_rank{}", power_stat.rank_id);
@@ -905,18 +915,74 @@ class DDR5 : public IDRAM, public Implementation {
 
       double tCK_ns = (double) TS("tCK_ps") / 1000.0;
 
-      rank_stats.act_background_energy = (VE("VDD") * CE("IDD3N") + VE("VPP") * CE("IPP3N")) 
-                                            * rank_stats.active_cycles * tCK_ns / 1E3;
+      // ---- [E-37] 측정 조건에 맞춘 배경/ACT 분해 -----------------------------
+      //
+      // JESD79-5 / Micron core spec Rev. D `Table 387` 축자:
+      //   IDD2N : "Bank Activity: **All banks closed**"
+      //   IDD3N : "Bank Activity: **All banks open**"
+      //   IDD0  : "Cycling with **one bank active at a time**"
+      //
+      // 종전 식은 배경을 `IDD3N x active_cycles` 로 물었다 — `active_cycles` 는
+      // "뱅크가 하나라도 열렸는가" 이므로 **뱅크 하나가 열린 구간에 32 뱅크 조건의
+      // 전류**를 물린 것이다. 그리고 ACT 를 `(IDD0 - IDD3N)` 잔차로 셌는데, IDD0 은
+      // 나머지 31 뱅크가 **닫힌** 루프라 기준선이 애초에 IDD2N 이어야 한다.
+      // 실제 데이터시트 값에서 IDD0 < IDD3N 이므로 그 잔차는 **음수**가 됐다.
+      //
+      // 바꾼 모델 (두 데이터시트 앵커를 모두 정확히 재현한다):
+      //   P(t) = P2N + (P3N - P2N) x (열린 뱅크 수 / N)
+      //        열린 수 0  -> P2N   (IDD2N 조건)
+      //        열린 수 N  -> P3N   (IDD3N 조건)
+      //   ACT-PRE 한 쌍 = P0 x tRC - [ P2N x tRC + (P3N - P2N) x tRAS / N ]
+      //        = IDD0 루프의 실측 에너지에서, 그 루프 동안 이 모델이 이미 문 배경을 뺀 값.
+      //   -> nACT == nPRE 이면 위 두 항의 합이 정확히 그 값이 된다 (아래 분할).
+      //
+      // ⚠ RD/WR 은 **그대로 둔다.** IDD4R/IDD4W 의 조건이 축자로 "All banks open" 이므로
+      //   그 증분의 기준선은 IDD3N 이 맞다.
+      // ⚠ REF 도 그대로 둔다. `REFab`~`REFab_end` 구간은 active/idle 어느 쪽에도
+      //   들어가지 않으므로 (power.h) IDD5B 를 생으로 무는 것이 이중 계상이 아니다.
+      const double N_banks = (double) m_organization.count[m_levels["bank"]]
+                           * (double) m_organization.count[m_levels["bankgroup"]];
+      const double P2N = VE("VDD") * CE("IDD2N") + VE("VPP") * CE("IPP2N");
+      const double P3N = VE("VDD") * CE("IDD3N") + VE("VPP") * CE("IPP3N");
+      const double P0  = VE("VDD") * CE("IDD0")  + VE("VPP") * CE("IPP0");
+      const double total_cycles = (double)(rank_stats.active_cycles + rank_stats.idle_cycles);
 
-      rank_stats.pre_background_energy = (VE("VDD") * CE("IDD2N") + VE("VPP") * CE("IPP2N")) 
-                                            * rank_stats.idle_cycles * tCK_ns / 1E3;
+      // 불변식: 랭크가 활성인 동안 최소 1 뱅크는 열려 있고 최대 N 뱅크다.
+      //   위반 = 열린 수를 바꾸는 명령에 랭크 전력 람다가 **안 걸렸다**는 뜻이다.
+      //   그 누락은 조용하고, 결과는 배경 에너지가 틀린 채 그럴듯한 값이 된다.
+      if (rank_stats.open_bank_cycles < (double)rank_stats.active_cycles - 1e-6 ||
+          rank_stats.open_bank_cycles > (double)rank_stats.active_cycles * N_banks + 1e-6) {
+        throw ConfigurationError(
+            "In \"{}\", open_bank_cycles {:.0f} is outside [active_cycles {}, "
+            "active_cycles x banks {:.0f}] for rank {}. A command that changes the open "
+            "bank count has no rank-level power lambda registered.",
+            get_name(), rank_stats.open_bank_cycles, rank_stats.active_cycles,
+            (double)rank_stats.active_cycles * N_banks, rank_stats.rank_id);
+      }
 
+      // 바닥: 전 구간 all-banks-closed 조건
+      rank_stats.pre_background_energy = P2N * total_cycles * tCK_ns / 1E3;
+      // 증분: 열린 뱅크 비율에 비례
+      rank_stats.act_background_energy = (P3N - P2N)
+                                            * (rank_stats.open_bank_cycles / N_banks)
+                                            * tCK_ns / 1E3;
 
-      double act_cmd_energy  = (VE("VDD") * (CE("IDD0") - CE("IDD3N")) + VE("VPP") * (CE("IPP0") - CE("IPP3N"))) 
+      // ACT-PRE 쌍 에너지를 nRAS / nRP 로 나눠 싣는다. 합은 위 주석의 식과 같다.
+      double act_cmd_energy  = ((P0 - P2N) - (P3N - P2N) / N_banks)
                                       * rank_stats.cmd_counters[m_cmds_counted("ACT")] * TS("nRAS") * tCK_ns / 1E3;
 
-      double pre_cmd_energy  = (VE("VDD") * (CE("IDD0") - CE("IDD2N")) + VE("VPP") * (CE("IPP0") - CE("IPP2N"))) 
+      double pre_cmd_energy  = (P0 - P2N)
                                       * rank_stats.cmd_counters[m_cmds_counted("PRE")] * TS("nRP")  * tCK_ns / 1E3;
+
+      // 이 저장소가 쓰는 모든 [DS] preset 에서 두 계수는 양수다. 음수면 새 부품이
+      // 또 다른 전제를 깬 것이므로 **조용히 넘기지 않는다** (E-37 이 그렇게 발견됐다).
+      if ((P0 - P2N) - (P3N - P2N) / N_banks < 0 || (P0 - P2N) < 0) {
+        throw ConfigurationError(
+            "In \"{}\", ACT/PRE command energy would be negative (P0 {:.2f}, P2N {:.2f}, "
+            "P3N {:.2f} mW, {} banks/rank). IDD0 is measured with one bank active and the "
+            "rest closed, so it must exceed the all-banks-closed standby IDD2N.",
+            get_name(), P0, P2N, P3N, (int)N_banks);
+      }
 
       double rd_cmd_energy   = (VE("VDD") * (CE("IDD4R") - CE("IDD3N")) + VE("VPP") * (CE("IPP4R") - CE("IPP3N"))) 
                                       * rank_stats.cmd_counters[m_cmds_counted("RD")] * TS("nBL") * tCK_ns / 1E3;
@@ -927,7 +993,8 @@ class DDR5 : public IDRAM, public Implementation {
       double ref_cmd_energy  = (VE("VDD") * (CE("IDD5B")) + VE("VPP") * (CE("IPP5B"))) 
                                       * rank_stats.cmd_counters[m_cmds_counted("REF")] * TS("nRFC1") * tCK_ns / 1E3;
 
-      double rfm_cmd_energy = (VE("VDD") * (CE("IDD0") - CE("IDD3N")) + VE("VPP") * (CE("IPP0") - CE("IPP3N"))) * num_bankgroups
+      // [E-37] ACT 와 같은 기준선. 종전 `(IDD0 - IDD3N)` 은 같은 이유로 음수였다.
+      double rfm_cmd_energy = ((P0 - P2N) - (P3N - P2N) / N_banks) * num_bankgroups
                                       * rank_stats.cmd_counters[m_cmds_counted("RFM")] * TS("nRFMsb") * tCK_ns / 1E3;
 
       rank_stats.total_background_energy = rank_stats.act_background_energy + rank_stats.pre_background_energy;

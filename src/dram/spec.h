@@ -325,6 +325,16 @@ struct PowerStats {
     Clk_t active_start_cycle = -1; // initially rank is not active
     Clk_t idle_start_cycle = 0;
 
+    // [E-37] 열린 뱅크 수의 **시간 적분** — Sigma (열린 뱅크 수) x 사이클.
+    //   ⚠ 왜 필요한가: `active_cycles` 는 "뱅크가 하나라도 열렸는가" 만 센다. 그 위에
+    //     IDD3N 을 물리면 데이터시트가 **모든 뱅크를 연** 조건에서 잰 전류를 뱅크 하나에
+    //     대해 물리는 것이 된다. DDR5 는 랭크당 뱅크가 32 개라 그 과다분이 크고
+    //     (IDD3N - IDD2N = 50 mA), 그것이 ACT 잔차를 음수로 만든 원인이다.
+    //   -> 배경을 IDD2N 과 IDD3N 사이에서 **열린 비율로 보간**하는 데 쓴다.
+    //   ⚠ 적분은 사건 시각에 **직전 구간의 열린 수**로 누적한다 (사후 상태로 소급하지 않음).
+    double open_bank_cycles = 0;
+    Clk_t  open_last_clk = 0;
+
     // [P4-06] 추가 상태의 누적 사이클. **기존 필드는 건드리지 않는다** —
     //   DDR4/DDR5 골든이 active_cycles/idle_cycles 를 그대로 보고하므로.
     //   불변식: active + idle + refreshing + precharge_pd + active_pd + self_refresh == m_clk

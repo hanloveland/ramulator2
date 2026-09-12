@@ -135,9 +135,29 @@ namespace Rank {
     return bank_count;
   }
 
+  // [E-37] 열린 뱅크 수를 시간 적분한다.
+  //
+  //   ⚠ **이 함수는 상태를 추적하지 않는다.** 랭크 전력 람다는 전부 뱅크 상태가 바뀌기
+  //     **전에** 호출되므로 (`Rank::ACT` 가 `get_open_bank_count() == 0` 으로 "직전까지
+  //     idle 이었는가" 를 판정하는 것이 그 증거다), 지금 읽은 값이 **방금 끝난 구간 동안
+  //     유지된 값**이다. 그래서 자체 카운터를 두지 않는다 — 두면 어긋날 수 있고,
+  //     어긋남은 조용하다.
+  //
+  //   ⚠ 열린 수를 바꾸는 **모든** 명령에서 불려야 한다. RDA/WRA 는 자동 precharge 로
+  //     뱅크를 닫으므로 (`m_actions[bank][RDA] = Action::Bank::PRE`) 그쪽에도
+  //     랭크 람다가 등록되어야 한다 — 등록 전에는 `active_cycles` 자체가 closed-row
+  //     정책에서 틀렸다. 누락은 `finalize` 의 불변식이 잡는다.
+  template <class T>
+  void integrate_open_banks(typename T::Node* node, Clk_t clk) {
+    auto& ps = node->m_spec->m_power_stats[Rank::get_flat_rank_id<T>(node)];
+    ps.open_bank_cycles += (double)get_open_bank_count<T>(node) * (double)(clk - ps.open_last_clk);
+    ps.open_last_clk = clk;
+  }
+
   template <class T>
   void ACT(typename T::Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
     Rank::debug<T>(node, "------ACT------", clk);
+    Rank::integrate_open_banks<T>(node, clk);
     auto& cur_power_stats = node->m_spec->m_power_stats[Rank::get_flat_rank_id<T>(node)];
     bool is_rank_idle = get_open_bank_count<T>(node) == 0 && get_refreshing_bank_count<T>(node) == 0;
     
@@ -153,6 +173,7 @@ namespace Rank {
   template <class T>
   void PRE(typename T::Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
     Rank::debug<T>(node, "------PRE------", clk);
+    Rank::integrate_open_banks<T>(node, clk);
     auto& cur_power_stats = node->m_spec->m_power_stats[Rank::get_flat_rank_id<T>(node)];
     bool is_rank_going_idle = get_open_bank_count<T>(node) == 1 && get_refreshing_bank_count<T>(node) == 0; // TODO: AND this PRE is targetting the active bank
 
@@ -168,6 +189,7 @@ namespace Rank {
   template <class T>
   void PREA(typename T::Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
     Rank::debug<T>(node, "------PREA------", clk);
+    Rank::integrate_open_banks<T>(node, clk);
     auto& cur_power_stats = node->m_spec->m_power_stats[Rank::get_flat_rank_id<T>(node)];
     bool is_rank_idle = get_open_bank_count<T>(node) == 0 && get_refreshing_bank_count<T>(node) == 0;
 
@@ -187,6 +209,7 @@ namespace Rank {
   template <class T>
   void REFab(typename T::Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
     Rank::debug<T>(node, "------REFab------", clk);
+    Rank::integrate_open_banks<T>(node, clk);
     auto& cur_power_stats = node->m_spec->m_power_stats[Rank::get_flat_rank_id<T>(node)];
     cur_power_stats.cmd_counters[T::m_cmds_counted("REF")]++;
 
@@ -201,6 +224,7 @@ namespace Rank {
   template <class T>
   void REFab_end(typename T::Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
     Rank::debug<T>(node, "------REFab_end------", clk);
+    Rank::integrate_open_banks<T>(node, clk);
     auto& cur_power_stats = node->m_spec->m_power_stats[Rank::get_flat_rank_id<T>(node)];
 
     cur_power_stats.idle_start_cycle = clk;
@@ -242,6 +266,7 @@ namespace Rank {
   template <class T>
   void RFMsb(typename T::Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
     Rank::debug<T>(node, "------RFMsb------", clk);
+    Rank::integrate_open_banks<T>(node, clk);
     auto& cur_power_stats = node->m_spec->m_power_stats[Rank::get_flat_rank_id<T>(node)];
     bool is_rank_idle = get_open_bank_count<T>(node) == 0 && get_refreshing_bank_count<T>(node) == 0;
 
@@ -258,6 +283,7 @@ namespace Rank {
   template <class T>
   void RFMsb_end(typename T::Node* node, int cmd, const AddrVec_t& addr_vec, Clk_t clk) {
     Rank::debug<T>(node, "------RFMsb_end------", clk);
+    Rank::integrate_open_banks<T>(node, clk);
     auto& cur_power_stats = node->m_spec->m_power_stats[Rank::get_flat_rank_id<T>(node)];
     size_t num_bankgroups = node->m_child_nodes.size();
     bool is_rank_going_idle = get_open_bank_count<T>(node) == 0 && get_refreshing_bank_count<T>(node) == num_bankgroups;
@@ -343,6 +369,14 @@ namespace Rank {
     } else if (cur_power_stats.cur_power_state == PowerStats::PowerState::REFRESHING) {
       // do nothing
     }
+
+    // [E-37] 마지막 사건 이후의 꼬리 구간을 적분한다.
+    Rank::integrate_open_banks<T>(node, clk);
+
+    // ⚠ 불변식(open_bank_cycles in [active, active x N])은 **여기 두지 않는다.**
+    //   이 람다는 DDR4/DDR5 와 각 VRR/RVRR 변종 6 개가 공유하는데, 그중 일부는
+    //   열린 수를 바꾸는 명령에 랭크 람다가 등록되어 있지 않다. 공용 지점에서 던지면
+    //   **이 수정과 무관한 골든이 죽는다.** 검사는 값을 실제로 쓰는 DDR5 쪽에 둔다.
   }
 
 }       // namespace Rank
