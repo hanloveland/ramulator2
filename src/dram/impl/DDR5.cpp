@@ -34,7 +34,8 @@ class DDR5 : public IDRAM, public Implementation {
 
     inline static const std::map<std::string, std::vector<double>> voltage_presets = {
       //   name          VDD      VPP
-      {"Default",       {1.1,     1.8}},
+      //   ⚠ upstream 값 + VDDQ 1.1 V (규격 nominal). 골든이 이 항목을 고정한다.
+      {"Default",       {1.1,     1.8,    1.1}},
 // `params/ddr5_idd.csv` 에서 생성된 [DS] preset. Default 는 upstream 값 그대로 둔다.
 #define DDR5_POWER_PRESET_VOLTAGE
 #include "dram/impl/DDR5_power_presets.inc"
@@ -46,7 +47,10 @@ class DDR5 : public IDRAM, public Implementation {
       // ⚠ upstream 의 유일한 preset. **어느 데이터시트와도 맞지 않는다** —
       //   같은 항목의 [DS] 값(24Gb x4 @6400)은 IDD3N 90 / IDD4R 248 / IPP4W 22 다.
       //   골든이 이 값을 고정하고 있으므로 그대로 두고, 아래에 [DS] 를 **추가**한다.
-      {"Default",       {60,   50,     55,     145,    145,    362,     3,    3,     3,     3,     3,     48}},
+      //   ⚠ upstream 은 IDDQ 를 주지 않는다. **0 으로 둔다** — 없는 값을 지어내지 않고,
+      //     "이 preset 은 IO 를 세지 않는다" 를 0 으로 명시한다. [DS] preset 은 실제 값을 싣는다.
+      {"Default",       {60,   50,     55,     145,    145,    362,     3,    3,     3,     3,     3,     48,
+                          0,    0,      0,       0,      0,      0}},
 #define DDR5_POWER_PRESET_CURRENT
 #include "dram/impl/DDR5_power_presets.inc"
 #undef DDR5_POWER_PRESET_CURRENT
@@ -149,13 +153,20 @@ class DDR5 : public IDRAM, public Implementation {
   /************************************************
    *                   Power
    ***********************************************/
+    // [E-38] VDDQ 추가. DDR5 는 레일이 셋인데 모델에 둘뿐이었다 —
+    //   DQ 드라이버/수신기와 ODT 가 통째로 빠져 있었다.
+    //   축자: core spec Rev. D "VDD = VDDQ = 1.1V (nom)" / "VDDQ Supply - DQ power supply".
     inline static constexpr ImplDef m_voltages = {
-      "VDD", "VPP"
+      "VDD", "VPP", "VDDQ"
     };
     
+    // [E-38] IDDQ 계열 추가. 측정 조건은 대응 IDD 와 **동일**하다 —
+    //   core spec Table 387 축자: "Same conditions as IDD4R, however measuring IDDQ
+    //   current instead of IDD current". 그래서 E-37 의 분해 구조를 그대로 확장한다.
     inline static constexpr ImplDef m_currents = {
       "IDD0", "IDD2N", "IDD3N", "IDD4R", "IDD4W", "IDD5B",
-      "IPP0", "IPP2N", "IPP3N", "IPP4R", "IPP4W", "IPP5B"
+      "IPP0", "IPP2N", "IPP3N", "IPP4R", "IPP4W", "IPP5B",
+      "IDDQ0", "IDDQ2N", "IDDQ3N", "IDDQ4R", "IDDQ4W", "IDDQ5B"
     };
 
     inline static constexpr ImplDef m_cmds_counted = {
@@ -942,9 +953,15 @@ class DDR5 : public IDRAM, public Implementation {
       //   들어가지 않으므로 (power.h) IDD5B 를 생으로 무는 것이 이중 계상이 아니다.
       const double N_banks = (double) m_organization.count[m_levels["bank"]]
                            * (double) m_organization.count[m_levels["bankgroup"]];
-      const double P2N = VE("VDD") * CE("IDD2N") + VE("VPP") * CE("IPP2N");
-      const double P3N = VE("VDD") * CE("IDD3N") + VE("VPP") * CE("IPP3N");
-      const double P0  = VE("VDD") * CE("IDD0")  + VE("VPP") * CE("IPP0");
+      // [E-38] 세 레일을 함께 센다. IDDQ 의 측정 조건이 대응 IDD 와 같으므로
+      //   (Table 387 "Same conditions as ..."), 상태별 전력에 VDDQ 항을 더하기만 하면
+      //   E-37 의 분해가 그대로 성립한다 — 기준선도, 창도 바뀌지 않는다.
+      const double P2N = VE("VDD") * CE("IDD2N") + VE("VPP") * CE("IPP2N")
+                       + VE("VDDQ") * CE("IDDQ2N");
+      const double P3N = VE("VDD") * CE("IDD3N") + VE("VPP") * CE("IPP3N")
+                       + VE("VDDQ") * CE("IDDQ3N");
+      const double P0  = VE("VDD") * CE("IDD0")  + VE("VPP") * CE("IPP0")
+                       + VE("VDDQ") * CE("IDDQ0");
       const double total_cycles = (double)(rank_stats.active_cycles + rank_stats.idle_cycles);
 
       // 불변식: 랭크가 활성인 동안 최소 1 뱅크는 열려 있고 최대 N 뱅크다.
@@ -984,13 +1001,16 @@ class DDR5 : public IDRAM, public Implementation {
             get_name(), P0, P2N, P3N, (int)N_banks);
       }
 
-      double rd_cmd_energy   = (VE("VDD") * (CE("IDD4R") - CE("IDD3N")) + VE("VPP") * (CE("IPP4R") - CE("IPP3N"))) 
+      double rd_cmd_energy   = (VE("VDD") * (CE("IDD4R") - CE("IDD3N")) + VE("VPP") * (CE("IPP4R") - CE("IPP3N"))
+                                + VE("VDDQ") * (CE("IDDQ4R") - CE("IDDQ3N"))) 
                                       * rank_stats.cmd_counters[m_cmds_counted("RD")] * TS("nBL") * tCK_ns / 1E3;
 
-      double wr_cmd_energy   = (VE("VDD") * (CE("IDD4W") - CE("IDD3N")) + VE("VPP") * (CE("IPP4W") - CE("IPP3N"))) 
+      double wr_cmd_energy   = (VE("VDD") * (CE("IDD4W") - CE("IDD3N")) + VE("VPP") * (CE("IPP4W") - CE("IPP3N"))
+                                + VE("VDDQ") * (CE("IDDQ4W") - CE("IDDQ3N"))) 
                                       * rank_stats.cmd_counters[m_cmds_counted("WR")] * TS("nBL") * tCK_ns / 1E3;
 
-      double ref_cmd_energy  = (VE("VDD") * (CE("IDD5B")) + VE("VPP") * (CE("IPP5B"))) 
+      double ref_cmd_energy  = (VE("VDD") * (CE("IDD5B")) + VE("VPP") * (CE("IPP5B"))
+                                + VE("VDDQ") * (CE("IDDQ5B"))) 
                                       * rank_stats.cmd_counters[m_cmds_counted("REF")] * TS("nRFC1") * tCK_ns / 1E3;
 
       // [E-37] ACT 와 같은 기준선. 종전 `(IDD0 - IDD3N)` 은 같은 이유로 음수였다.

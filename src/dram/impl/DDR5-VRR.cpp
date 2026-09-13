@@ -34,7 +34,8 @@ class DDR5VRR : public IDRAM, public Implementation {
 
     inline static const std::map<std::string, std::vector<double>> voltage_presets = {
       //   name          VDD      VPP
-      {"Default",       {1.1,     1.8}},
+      //   ⚠ upstream 값 + VDDQ 1.1 V (규격 nominal). 골든이 이 항목을 고정한다.
+      {"Default",       {1.1,     1.8,    1.1}},
 // `params/ddr5_idd.csv` 에서 생성된 [DS] preset. Default 는 upstream 값 그대로 둔다.
 #define DDR5_POWER_PRESET_VOLTAGE
 #include "dram/impl/DDR5_power_presets.inc"
@@ -46,7 +47,10 @@ class DDR5VRR : public IDRAM, public Implementation {
       // ⚠ upstream 의 유일한 preset. **어느 데이터시트와도 맞지 않는다** —
       //   같은 항목의 [DS] 값(24Gb x4 @6400)은 IDD3N 90 / IDD4R 248 / IPP4W 22 다.
       //   골든이 이 값을 고정하고 있으므로 그대로 두고, 아래에 [DS] 를 **추가**한다.
-      {"Default",       {60,   50,     55,     145,    145,    362,     3,    3,     3,     3,     3,     48}},
+      //   ⚠ upstream 은 IDDQ 를 주지 않는다. **0 으로 둔다** — 없는 값을 지어내지 않고,
+      //     "이 preset 은 IO 를 세지 않는다" 를 0 으로 명시한다. [DS] preset 은 실제 값을 싣는다.
+      {"Default",       {60,   50,     55,     145,    145,    362,     3,    3,     3,     3,     3,     48,
+                          0,    0,      0,       0,      0,      0}},
 #define DDR5_POWER_PRESET_CURRENT
 #include "dram/impl/DDR5_power_presets.inc"
 #undef DDR5_POWER_PRESET_CURRENT
@@ -156,13 +160,20 @@ class DDR5VRR : public IDRAM, public Implementation {
 /************************************************
    *                   Power
    ***********************************************/
+    // [E-38] VDDQ 추가. DDR5 는 레일이 셋인데 모델에 둘뿐이었다 —
+    //   DQ 드라이버/수신기와 ODT 가 통째로 빠져 있었다.
+    //   축자: core spec Rev. D "VDD = VDDQ = 1.1V (nom)" / "VDDQ Supply - DQ power supply".
     inline static constexpr ImplDef m_voltages = {
-      "VDD", "VPP"
+      "VDD", "VPP", "VDDQ"
     };
     
+    // [E-38] IDDQ 계열 추가. 측정 조건은 대응 IDD 와 **동일**하다 —
+    //   core spec Table 387 축자: "Same conditions as IDD4R, however measuring IDDQ
+    //   current instead of IDD current". 그래서 E-37 의 분해 구조를 그대로 확장한다.
     inline static constexpr ImplDef m_currents = {
       "IDD0", "IDD2N", "IDD3N", "IDD4R", "IDD4W", "IDD5B",
-      "IPP0", "IPP2N", "IPP3N", "IPP4R", "IPP4W", "IPP5B"
+      "IPP0", "IPP2N", "IPP3N", "IPP4R", "IPP4W", "IPP5B",
+      "IDDQ0", "IDDQ2N", "IDDQ3N", "IDDQ4R", "IDDQ4W", "IDDQ5B"
     };
 
     inline static constexpr ImplDef m_cmds_counted = {
