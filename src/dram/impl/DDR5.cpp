@@ -204,6 +204,12 @@ class DDR5 : public IDRAM, public Implementation {
     FuncMatrix<PowerFunc_t<Node>>   m_powers;
 
     double s_total_rfm_energy = 0.0;
+    // [E-38] 레일별 에너지. LPDDR5X 의 `rail_energy_nJ_*` 와 같은 규약이다 —
+    //   레일을 추가했는데 그 기여가 **보이지 않으면** 추가했는지조차 확인할 수 없다.
+    //   ⚠ 스크립트가 모델 식을 베껴 다시 계산하면 같은 양에 두 진실이 생긴다 (초고 §6-A).
+    double s_rail_energy_VDD  = 0.0;
+    double s_rail_energy_VPP  = 0.0;
+    double s_rail_energy_VDDQ = 0.0;
 
     std::vector<size_t> s_total_rfm_cycles;
 
@@ -876,6 +882,9 @@ class DDR5 : public IDRAM, public Implementation {
       register_stat(s_total_cmd_energy).name("total_cmd_energy");
       register_stat(s_total_energy).name("total_energy");
       register_stat(s_total_rfm_energy).name("total_rfm_energy");
+      register_stat(s_rail_energy_VDD).name("rail_energy_nJ_VDD");
+      register_stat(s_rail_energy_VPP).name("rail_energy_nJ_VPP");
+      register_stat(s_rail_energy_VDDQ).name("rail_energy_nJ_VDDQ");
 
             
       for (auto& power_stat : m_power_stats){
@@ -977,19 +986,57 @@ class DDR5 : public IDRAM, public Implementation {
             (double)rank_stats.active_cycles * N_banks, rank_stats.rank_id);
       }
 
-      // 바닥: 전 구간 all-banks-closed 조건
-      rank_stats.pre_background_energy = P2N * total_cycles * tCK_ns / 1E3;
-      // 증분: 열린 뱅크 비율에 비례
-      rank_stats.act_background_energy = (P3N - P2N)
-                                            * (rank_stats.open_bank_cycles / N_banks)
-                                            * tCK_ns / 1E3;
+      // ---- [E-38] 레일별로 **같은 식을 돈다.** 합이 총합이다. ----------------
+      //   식이 한 곳에만 존재하도록 루프로 만들었다. 레일 기여를 스크립트가 따로
+      //   계산하면 같은 양에 두 진실이 생긴다 (초고 §6-A 가 그 사례다).
+      //   모든 항이 레일에 대해 **선형**이므로 (V x I 형태) 분해가 정확하다.
+      static constexpr const char* RAIL_V[3] = {"VDD", "VPP", "VDDQ"};
+      static constexpr const char* RAIL_I[3] = {"IDD", "IPP", "IDDQ"};
+      double rail_e[3] = {0.0, 0.0, 0.0};
+      double pre_bg = 0.0, act_bg = 0.0, cmd_e = 0.0, rfm_e = 0.0;
 
-      // ACT-PRE 쌍 에너지를 nRAS / nRP 로 나눠 싣는다. 합은 위 주석의 식과 같다.
-      double act_cmd_energy  = ((P0 - P2N) - (P3N - P2N) / N_banks)
-                                      * rank_stats.cmd_counters[m_cmds_counted("ACT")] * TS("nRAS") * tCK_ns / 1E3;
+      const double n_act = (double) rank_stats.cmd_counters[m_cmds_counted("ACT")];
+      const double n_pre = (double) rank_stats.cmd_counters[m_cmds_counted("PRE")];
+      const double n_rd  = (double) rank_stats.cmd_counters[m_cmds_counted("RD")];
+      const double n_wr  = (double) rank_stats.cmd_counters[m_cmds_counted("WR")];
+      const double n_ref = (double) rank_stats.cmd_counters[m_cmds_counted("REF")];
+      const double n_rfm = (double) rank_stats.cmd_counters[m_cmds_counted("RFM")];
 
-      double pre_cmd_energy  = (P0 - P2N)
-                                      * rank_stats.cmd_counters[m_cmds_counted("PRE")] * TS("nRP")  * tCK_ns / 1E3;
+      for (int r = 0; r < 3; r++) {
+        const double V = VE(RAIL_V[r]);
+        auto C = [&](const char* state) {
+          return m_current_vals(std::string(RAIL_I[r]) + state);
+        };
+        const double p2n = V * C("2N");
+        const double p3n = V * C("3N");
+        const double p0  = V * C("0");
+        const double k_act = (p0 - p2n) - (p3n - p2n) / N_banks;
+
+        const double e_pre_bg = p2n * total_cycles * tCK_ns / 1E3;
+        const double e_act_bg = (p3n - p2n) * (rank_stats.open_bank_cycles / N_banks)
+                                  * tCK_ns / 1E3;
+        const double e_act = k_act      * n_act * TS("nRAS")   * tCK_ns / 1E3;
+        const double e_pre = (p0 - p2n) * n_pre * TS("nRP")    * tCK_ns / 1E3;
+        const double e_rd  = V * (C("4R") - C("3N")) * n_rd  * TS("nBL")    * tCK_ns / 1E3;
+        const double e_wr  = V * (C("4W") - C("3N")) * n_wr  * TS("nBL")    * tCK_ns / 1E3;
+        const double e_ref = V * C("5B")             * n_ref * TS("nRFC1")  * tCK_ns / 1E3;
+        const double e_rfm = k_act * num_bankgroups  * n_rfm * TS("nRFMsb") * tCK_ns / 1E3;
+
+        pre_bg += e_pre_bg;
+        act_bg += e_act_bg;
+        cmd_e  += e_act + e_pre + e_rd + e_wr + e_ref + e_rfm;
+        rfm_e  += e_rfm;
+        rail_e[r] = e_pre_bg + e_act_bg + e_act + e_pre + e_rd + e_wr + e_ref + e_rfm;
+      }
+
+      rank_stats.pre_background_energy = pre_bg;   // 바닥: all-banks-closed 조건
+      rank_stats.act_background_energy = act_bg;   // 증분: 열린 뱅크 비율
+      rank_stats.total_background_energy = act_bg + pre_bg;
+      rank_stats.total_cmd_energy = cmd_e;
+
+      s_rail_energy_VDD  += rail_e[0];
+      s_rail_energy_VPP  += rail_e[1];
+      s_rail_energy_VDDQ += rail_e[2];
 
       // 이 저장소가 쓰는 모든 [DS] preset 에서 두 계수는 양수다. 음수면 새 부품이
       // 또 다른 전제를 깬 것이므로 **조용히 넘기지 않는다** (E-37 이 그렇게 발견됐다).
@@ -1001,36 +1048,12 @@ class DDR5 : public IDRAM, public Implementation {
             get_name(), P0, P2N, P3N, (int)N_banks);
       }
 
-      double rd_cmd_energy   = (VE("VDD") * (CE("IDD4R") - CE("IDD3N")) + VE("VPP") * (CE("IPP4R") - CE("IPP3N"))
-                                + VE("VDDQ") * (CE("IDDQ4R") - CE("IDDQ3N"))) 
-                                      * rank_stats.cmd_counters[m_cmds_counted("RD")] * TS("nBL") * tCK_ns / 1E3;
-
-      double wr_cmd_energy   = (VE("VDD") * (CE("IDD4W") - CE("IDD3N")) + VE("VPP") * (CE("IPP4W") - CE("IPP3N"))
-                                + VE("VDDQ") * (CE("IDDQ4W") - CE("IDDQ3N"))) 
-                                      * rank_stats.cmd_counters[m_cmds_counted("WR")] * TS("nBL") * tCK_ns / 1E3;
-
-      double ref_cmd_energy  = (VE("VDD") * (CE("IDD5B")) + VE("VPP") * (CE("IPP5B"))
-                                + VE("VDDQ") * (CE("IDDQ5B"))) 
-                                      * rank_stats.cmd_counters[m_cmds_counted("REF")] * TS("nRFC1") * tCK_ns / 1E3;
-
-      // [E-37] ACT 와 같은 기준선. 종전 `(IDD0 - IDD3N)` 은 같은 이유로 음수였다.
-      double rfm_cmd_energy = ((P0 - P2N) - (P3N - P2N) / N_banks) * num_bankgroups
-                                      * rank_stats.cmd_counters[m_cmds_counted("RFM")] * TS("nRFMsb") * tCK_ns / 1E3;
-
-      rank_stats.total_background_energy = rank_stats.act_background_energy + rank_stats.pre_background_energy;
-      rank_stats.total_cmd_energy = act_cmd_energy 
-                                    + pre_cmd_energy 
-                                    + rd_cmd_energy
-                                    + wr_cmd_energy 
-                                    + ref_cmd_energy
-                                    + rfm_cmd_energy;
-
       rank_stats.total_energy = rank_stats.total_background_energy + rank_stats.total_cmd_energy;
 
       s_total_background_energy += rank_stats.total_background_energy;
       s_total_cmd_energy += rank_stats.total_cmd_energy;
       s_total_energy += rank_stats.total_energy;
-      s_total_rfm_energy += rfm_cmd_energy;
+      s_total_rfm_energy += rfm_e;
 
       s_total_rfm_cycles[rank_stats.rank_id] = rank_stats.cmd_counters[m_cmds_counted("RFM")] * TS("nRFMsb");
     }
