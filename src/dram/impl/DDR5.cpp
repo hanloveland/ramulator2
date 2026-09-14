@@ -210,6 +210,12 @@ class DDR5 : public IDRAM, public Implementation {
     double s_rail_energy_VDD  = 0.0;
     double s_rail_energy_VPP  = 0.0;
     double s_rail_energy_VDDQ = 0.0;
+    // [E-39] 레일별 **버스트(RD/WR 증분) 에너지**. 링크 세그먼트 에너지(pJ/bit, 전송 비트당)와
+    //   겹치는 것은 다이 IO 의 **전송 몫**뿐이다. 레일 총량에는 종단 대기 전류(IDDQ3N/2N x 시간)가
+    //   섞여 있어 그것을 빼면 **과대 차감**이 된다. 모델이 직접 내게 한다 — 스크립트가 식을 베끼지 않도록.
+    double s_rail_burst_VDD  = 0.0;
+    double s_rail_burst_VPP  = 0.0;
+    double s_rail_burst_VDDQ = 0.0;
 
     std::vector<size_t> s_total_rfm_cycles;
 
@@ -885,6 +891,9 @@ class DDR5 : public IDRAM, public Implementation {
       register_stat(s_rail_energy_VDD).name("rail_energy_nJ_VDD");
       register_stat(s_rail_energy_VPP).name("rail_energy_nJ_VPP");
       register_stat(s_rail_energy_VDDQ).name("rail_energy_nJ_VDDQ");
+      register_stat(s_rail_burst_VDD).name("rail_burst_energy_nJ_VDD");
+      register_stat(s_rail_burst_VPP).name("rail_burst_energy_nJ_VPP");
+      register_stat(s_rail_burst_VDDQ).name("rail_burst_energy_nJ_VDDQ");
 
             
       for (auto& power_stat : m_power_stats){
@@ -993,6 +1002,7 @@ class DDR5 : public IDRAM, public Implementation {
       static constexpr const char* RAIL_V[3] = {"VDD", "VPP", "VDDQ"};
       static constexpr const char* RAIL_I[3] = {"IDD", "IPP", "IDDQ"};
       double rail_e[3] = {0.0, 0.0, 0.0};
+      double rail_burst[3] = {0.0, 0.0, 0.0};
       double pre_bg = 0.0, act_bg = 0.0, cmd_e = 0.0, rfm_e = 0.0;
 
       const double n_act = (double) rank_stats.cmd_counters[m_cmds_counted("ACT")];
@@ -1027,6 +1037,7 @@ class DDR5 : public IDRAM, public Implementation {
         cmd_e  += e_act + e_pre + e_rd + e_wr + e_ref + e_rfm;
         rfm_e  += e_rfm;
         rail_e[r] = e_pre_bg + e_act_bg + e_act + e_pre + e_rd + e_wr + e_ref + e_rfm;
+        rail_burst[r] = e_rd + e_wr;
       }
 
       rank_stats.pre_background_energy = pre_bg;   // 바닥: all-banks-closed 조건
@@ -1037,6 +1048,9 @@ class DDR5 : public IDRAM, public Implementation {
       s_rail_energy_VDD  += rail_e[0];
       s_rail_energy_VPP  += rail_e[1];
       s_rail_energy_VDDQ += rail_e[2];
+      s_rail_burst_VDD  += rail_burst[0];
+      s_rail_burst_VPP  += rail_burst[1];
+      s_rail_burst_VDDQ += rail_burst[2];
 
       // 이 저장소가 쓰는 모든 [DS] preset 에서 두 계수는 양수다. 음수면 새 부품이
       // 또 다른 전제를 깬 것이므로 **조용히 넘기지 않는다** (E-37 이 그렇게 발견됐다).
